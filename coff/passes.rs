@@ -1,0 +1,1633 @@
+//! Layout, relocation, and parallel output-writing passes for PE/COFF.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use mold_common::bits::align_to;
+use mold_common::fatal;
+use mold_common::output_file::{OutputFile, split_ranges};
+use mold_common::parallel::rayon::prelude::*;
+
+use crate::arch::Target;
+use crate::chunks::{
+    build_base_relocs, build_delay_rdata, build_edata, build_idata, total_headers_size,
+    write_pe_checksum, write_pe_headers,
+};
+use crate::context::{Context, DelayDllLayout, GuardTarget, OutputSection, RangeIsland};
+use crate::input_files::RelocTarget;
+use crate::pe::*;
+use crate::rsrc::build_rsrc_section;
+use crate::symbol::{FileId, SymbolKind};
+
+fn resolve_merge_target<'a>(
+    name: &'a [u8],
+    merges: &'a [(Vec<u8>, Vec<u8>)],
+    mingw: bool,
+) -> &'a [u8] {
+    let mut cur = name;
+    for _ in 0..8 {
+        if let Some((_, to)) = merges.iter().find(|(from, _)| from.as_slice() == cur) {
+            cur = to.as_slice();
+        } else {
+            break;
+        }
+    }
+    if mingw && (is_ctor_sec(cur) || is_dtor_sec(cur)) {
+        return b".rdata";
+    }
+    cur
+}
+
+#[inline]
+fn is_ctor_sec(name: &[u8]) -> bool {
+    name == b".ctors" || name.starts_with(b".ctors.")
+}
+
+#[inline]
+fn is_dtor_sec(name: &[u8]) -> bool {
+    name == b".dtors" || name.starts_with(b".dtors.")
+}
+
+fn section_order_rank(name: &[u8], chars: u32) -> (u8, &[u8]) {
+    let cat = if name == b".text" || (chars & IMAGE_SCN_MEM_EXECUTE) != 0 {
+        0
+    } else if name == b".rdata" {
+        1
+    } else if name == b".data" {
+        2
+    } else if name == b".pdata" {
+        3
+    } else if (chars & IMAGE_SCN_MEM_WRITE) == 0 {
+        4
+    } else {
+        5
+    };
+    (cat, name)
+}
+
+pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
+    let _t = ctx.timer("layout_sections");
+
+    // Build merge map: user /MERGE: plus implicit .CRT->.rdata and .bss->.data.
+    let mut merges: Vec<(Vec<u8>, Vec<u8>)> = ctx
+        .args
+        .merges
+        .iter()
+        .map(|(f, t)| (f.as_bytes().to_vec(), t.as_bytes().to_vec()))
+        .collect();
+    if !merges.iter().any(|(f, _)| f == b".CRT") {
+        merges.push((b".CRT".to_vec(), b".rdata".to_vec()));
+    }
+    if !merges.iter().any(|(f, _)| f == b".bss") {
+        merges.push((b".bss".to_vec(), b".data".to_vec()));
+    }
+    if !merges.iter().any(|(f, _)| f == b".xdata") {
+        merges.push((b".xdata".to_vec(), b".rdata".to_vec()));
+    }
+    if ctx.args.mingw {
+        if !merges.iter().any(|(f, _)| f == b".ctors") {
+            merges.push((b".ctors".to_vec(), b".rdata".to_vec()));
+        }
+        if !merges.iter().any(|(f, _)| f == b".dtors") {
+            merges.push((b".dtors".to_vec(), b".rdata".to_vec()));
+        }
+    }
+
+    let mut grouped: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut osecs: Vec<OutputSection> = Vec::new();
+
+    let mut ensure_osec = |name: &[u8], chars: u32, osecs: &mut Vec<OutputSection>| -> usize {
+        if let Some(&idx) = grouped.get(name) {
+            osecs[idx].characteristics |= chars;
+            idx
+        } else {
+            let idx = osecs.len();
+            grouped.insert(name.to_vec(), idx);
+            osecs.push(OutputSection {
+                name: name.to_vec(),
+                characteristics: chars,
+                rva: 0,
+                vsize: 0,
+                file_off: 0,
+                raw_size: 0,
+                members: Vec::new(),
+                thunk_offset: 0,
+                thunk_size: 0,
+                bss_size: 0,
+                bss_offset: 0,
+            });
+            idx
+        }
+    };
+
+    for (obj_idx, obj) in ctx.objs.iter().enumerate() {
+        for (sec_idx, sec) in obj.sections.iter().enumerate() {
+            if !sec.live {
+                continue;
+            }
+            let target_name = resolve_merge_target(sec.base_name, &merges, ctx.args.mingw);
+            let clean_chars = sec.characteristics
+                & !(IMAGE_SCN_ALIGN_MASK | IMAGE_SCN_LNK_COMDAT | IMAGE_SCN_LNK_INFO);
+            let osec_idx = ensure_osec(target_name, clean_chars, &mut osecs);
+            osecs[osec_idx].members.push((obj_idx as u32, sec_idx as u32));
+        }
+    }
+
+    // Reserve import thunks in `.text` if any direct-call import thunks are needed.
+    let thunk_count = ctx.imports.iter().filter(|i| i.needs_thunk).count() as u32;
+    let has_delay = ctx.imports.iter().any(|i| i.is_delay);
+    if thunk_count > 0 || has_delay {
+        let text_idx = ensure_osec(
+            b".text",
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+            &mut osecs,
+        );
+        osecs[text_idx].thunk_size = thunk_count * E::IMPORT_THUNK_SIZE;
+    }
+
+    if has_delay {
+        let mut by_delay_dll: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, imp) in ctx.imports.iter().enumerate() {
+            if imp.is_delay {
+                let key = String::from_utf8_lossy(imp.dll_name).to_ascii_lowercase();
+                by_delay_dll.entry(key).or_default().push(idx);
+            }
+        }
+        ctx.delay.dlls = by_delay_dll
+            .into_values()
+            .map(|indices| DelayDllLayout {
+                dll_name: ctx.imports[indices[0]].dll_name.to_vec(),
+                import_indices: indices,
+                ..DelayDllLayout::default()
+            })
+            .collect();
+        build_delay_rdata(ctx, 0, 0);
+        let n_delay_imports: u32 =
+            ctx.delay.dlls.iter().map(|d| d.import_indices.len() as u32).sum();
+        let n_delay_dlls = ctx.delay.dlls.len() as u32;
+        let slot_sz = if E::IS_64 { 8u32 } else { 4u32 };
+        ctx.delay.text_size =
+            n_delay_imports * E::DELAY_THUNK_SIZE + n_delay_dlls * E::DELAY_TAIL_MERGE_SIZE;
+        ctx.delay.data_size = (n_delay_dlls + n_delay_imports) * slot_sz;
+
+        ensure_osec(
+            b".rdata",
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            &mut osecs,
+        );
+        ensure_osec(
+            b".data",
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+            &mut osecs,
+        );
+    }
+
+    // Check if any COMMON symbols exist and reserve them in `.data` (bss tail).
+    let mut common_syms: Vec<u32> = Vec::new();
+    for (id, sym) in ctx.symbols.syms.iter().enumerate() {
+        if sym.kind == SymbolKind::DefinedCommon {
+            common_syms.push(id as u32);
+        }
+    }
+    let has_bss_members = osecs.iter().any(|o| {
+        o.members.iter().any(|&(oi, si)| ctx.objs[oi as usize].sections[si as usize].is_bss())
+    });
+    if !common_syms.is_empty() || has_bss_members {
+        ensure_osec(
+            b".data",
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+            &mut osecs,
+        );
+    }
+
+    let need_mingw_rdata = ctx.args.mingw
+        && (!ctx.mingw.pseudo_relocs.is_empty()
+            || ctx.symbols.lookup(b"__CTOR_LIST__").is_some_and(|id| ctx.symbols.syms[id as usize].is_referenced())
+            || ctx.symbols.lookup(b"__DTOR_LIST__").is_some_and(|id| ctx.symbols.syms[id as usize].is_referenced())
+            || osecs.iter().any(|o| {
+                o.members.iter().any(|&(oi, si)| {
+                    let bn = ctx.objs[oi as usize].sections[si as usize].base_name;
+                    is_ctor_sec(bn) || is_dtor_sec(bn)
+                })
+            }));
+    let has_safeseh = !E::IS_64 && ctx.args.safeseh != Some(false) && !ctx.guard.safeseh.is_empty();
+    let has_guard_tables = has_safeseh
+        || (ctx.args.guard_cf
+            && (!ctx.guard.fids.is_empty()
+                || !ctx.guard.longjmp.is_empty()
+                || !ctx.guard.iat.is_empty()
+                || !ctx.guard.ehcont.is_empty()));
+    let has_debug_dir = ctx.args.cet_compat || ctx.args.brepro;
+    let need_rdata = need_mingw_rdata || has_delay || has_guard_tables || has_debug_dir;
+    if need_rdata {
+        ensure_osec(
+            b".rdata",
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            &mut osecs,
+        );
+    }
+
+    // Sort members within each output section: initialized before BSS, then by
+    // original base name (keeping `.CRT$XCA`..`.CRT$XCZ` contiguous!), then `$`-suffix.
+    // For MinGW `.rdata`, place normal `.rdata`/`.CRT`/`.xdata` first, then `.ctors*`, then `.dtors*`.
+    for osec in &mut osecs {
+        let is_mingw_rdata = ctx.args.mingw && osec.name == b".rdata";
+        osec.members.sort_by(|&(ao, as_idx), &(bo, bs_idx)| {
+            let sa = &ctx.objs[ao as usize].sections[as_idx as usize];
+            let sb = &ctx.objs[bo as usize].sections[bs_idx as usize];
+            let group_rank = |base: &[u8]| -> u8 {
+                if !is_mingw_rdata {
+                    0
+                } else if is_ctor_sec(base) {
+                    1
+                } else if is_dtor_sec(base) {
+                    2
+                } else {
+                    0
+                }
+            };
+            let a_other = sa.base_name != osec.name.as_slice();
+            let b_other = sb.base_name != osec.name.as_slice();
+            sa.is_bss()
+                .cmp(&sb.is_bss())
+                .then(group_rank(sa.base_name).cmp(&group_rank(sb.base_name)))
+                .then(a_other.cmp(&b_other))
+                .then(sa.base_name.cmp(sb.base_name))
+                .then(sa.suffix.cmp(sb.suffix))
+                .then(ao.cmp(&bo))
+                .then(as_idx.cmp(&bs_idx))
+        });
+    }
+
+    // Sort output sections into canonical PE order.
+    osecs.sort_by(|a, b| {
+        section_order_rank(&a.name, a.characteristics)
+            .cmp(&section_order_rank(&b.name, b.characteristics))
+    });
+
+    // Drop empty output sections (Windows PE loader rejects VirtualSize == 0)
+    // before assigning intra-section offsets and appending `.idata` / `.edata`.
+    osecs.retain(|o| {
+        o.thunk_size > 0
+            || (o.name == b".text" && has_delay)
+            || (o.name == b".data" && (!common_syms.is_empty() || has_delay))
+            || (o.name == b".rdata" && (need_mingw_rdata || has_delay || has_guard_tables || has_debug_dir))
+            || o.members
+                .iter()
+                .any(|&(oi, si)| {
+                    let s = &ctx.objs[oi as usize].sections[si as usize];
+                    !s.data.is_empty() || s.raw_size > 0
+                })
+    });
+
+    // Determine whether `.idata` is needed (excluding delay-loaded imports).
+    let has_imports = ctx.imports.iter().any(|imp| {
+        !imp.is_delay && (imp.needs_thunk || ctx.symbols.syms[imp.imp_sym_id as usize].is_referenced())
+    });
+    if has_imports {
+        ctx.idata.sec_idx = Some(osecs.len());
+        osecs.push(OutputSection {
+            name: b".idata".to_vec(),
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA
+                | IMAGE_SCN_MEM_READ
+                | IMAGE_SCN_MEM_WRITE,
+            rva: 0,
+            vsize: 0,
+            file_off: 0,
+            raw_size: 0,
+            members: Vec::new(),
+            thunk_offset: 0,
+            thunk_size: 0,
+            bss_size: 0,
+            bss_offset: 0,
+        });
+    }
+
+    if !ctx.exports.is_empty() {
+        build_edata(ctx, 0);
+        let len = ctx.edata.bytes.len() as u32;
+        ctx.edata.sec_idx = Some(osecs.len());
+        osecs.push(OutputSection {
+            name: b".edata".to_vec(),
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            rva: 0,
+            vsize: len,
+            file_off: 0,
+            raw_size: align_to(u64::from(len), u64::from(ctx.args.file_align)) as u32,
+            members: Vec::new(),
+            thunk_offset: 0,
+            thunk_size: 0,
+            bss_size: 0,
+            bss_offset: 0,
+        });
+    }
+
+    if !ctx.resources.is_empty() {
+        let initial = build_rsrc_section(&ctx.resources, 0, ctx.args.timestamp);
+        let len = initial.len() as u32;
+        ctx.rsrc.bytes = initial;
+        ctx.rsrc.sec_idx = Some(osecs.len());
+        osecs.push(OutputSection {
+            name: b".rsrc".to_vec(),
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            rva: 0,
+            vsize: len,
+            file_off: 0,
+            raw_size: align_to(u64::from(len), u64::from(ctx.args.file_align)) as u32,
+            members: Vec::new(),
+            thunk_offset: 0,
+            thunk_size: 0,
+            bss_size: 0,
+            bss_offset: 0,
+        });
+    }
+
+    // Compute intra-section offsets for all input sections, thunks, and COMMON symbols.
+    for (osec_idx, osec) in osecs.iter_mut().enumerate() {
+        if Some(osec_idx) == ctx.idata.sec_idx
+            || Some(osec_idx) == ctx.edata.sec_idx
+            || Some(osec_idx) == ctx.rsrc.sec_idx
+        {
+            continue;
+        }
+        let mut init_off: u64 = 0;
+        let mut has_init = false;
+        let mut has_bss = false;
+        let is_mingw_rdata = ctx.args.mingw && osec.name == b".rdata";
+        let mut in_ctors = false;
+        let mut in_dtors = false;
+
+        let slot_sz = if E::IS_64 { 8u64 } else { 4u64 };
+        for (m_pos, &(obj_idx, sec_idx)) in osec.members.iter().enumerate() {
+            let sec = &mut ctx.objs[obj_idx as usize].sections[sec_idx as usize];
+            if sec.is_bss() {
+                continue;
+            }
+            if is_mingw_rdata {
+                if is_ctor_sec(sec.base_name) && !in_ctors {
+                    in_ctors = true;
+                    init_off = align_to(init_off, slot_sz);
+                    ctx.mingw.ctor_header_off = Some(init_off as u32);
+                    init_off += slot_sz;
+                } else if is_dtor_sec(sec.base_name) && !in_dtors {
+                    if !in_ctors {
+                        in_ctors = true;
+                        init_off = align_to(init_off, slot_sz);
+                        ctx.mingw.ctor_header_off = Some(init_off as u32);
+                        init_off += slot_sz;
+                    }
+                    if ctx.mingw.ctor_trailer_off.is_none() {
+                        init_off = align_to(init_off, slot_sz);
+                        ctx.mingw.ctor_trailer_off = Some(init_off as u32);
+                        init_off += slot_sz;
+                    }
+                    in_dtors = true;
+                    init_off = align_to(init_off, slot_sz);
+                    ctx.mingw.dtor_header_off = Some(init_off as u32);
+                    init_off += slot_sz;
+                }
+            }
+            has_init = true;
+            let align = u64::from(sec.align.max(1));
+            sec.out_sec_idx = osec_idx as u32;
+            init_off = align_to(init_off, align);
+            sec.out_offset = init_off;
+            init_off += sec.data.len() as u64;
+            let _ = m_pos;
+        }
+
+        if is_mingw_rdata && need_mingw_rdata {
+            ctx.mingw.rdata_sec_idx = Some(osec_idx);
+            has_init = true;
+            if !in_ctors {
+                init_off = align_to(init_off, slot_sz);
+                ctx.mingw.ctor_header_off = Some(init_off as u32);
+                init_off += slot_sz;
+            }
+            if ctx.mingw.ctor_trailer_off.is_none() {
+                init_off = align_to(init_off, slot_sz);
+                ctx.mingw.ctor_trailer_off = Some(init_off as u32);
+                init_off += slot_sz;
+            }
+            if !in_dtors {
+                init_off = align_to(init_off, slot_sz);
+                ctx.mingw.dtor_header_off = Some(init_off as u32);
+                init_off += slot_sz;
+            }
+            if ctx.mingw.dtor_trailer_off.is_none() {
+                init_off = align_to(init_off, slot_sz);
+                ctx.mingw.dtor_trailer_off = Some(init_off as u32);
+                init_off += slot_sz;
+            }
+            init_off = align_to(init_off, 4);
+            ctx.mingw.pseudo_off = init_off as u32;
+            if !ctx.mingw.pseudo_relocs.is_empty() {
+                init_off += 12 + (ctx.mingw.pseudo_relocs.len() as u64) * 12;
+            }
+        }
+
+        if osec.name == b".rdata" && has_delay {
+            has_init = true;
+            init_off = align_to(init_off, 4);
+            ctx.delay.rdata_off = init_off as u32;
+            init_off += u64::from(ctx.delay.rdata_size);
+        }
+
+        if osec.name == b".rdata" && has_guard_tables {
+            has_init = true;
+            init_off = align_to(init_off, 4);
+            ctx.guard.rdata_off = init_off as u32;
+            let mut total_entries = if ctx.args.guard_cf {
+                ctx.guard.fids.len()
+                    + ctx.guard.longjmp.len()
+                    + ctx.guard.iat.len()
+                    + ctx.guard.ehcont.len()
+            } else {
+                0
+            };
+            if has_safeseh {
+                total_entries += ctx.guard.safeseh.len();
+            }
+            init_off += (total_entries * 4) as u64;
+        }
+
+        if osec.name == b".rdata" && has_debug_dir {
+            has_init = true;
+            init_off = align_to(init_off, 4);
+            ctx.debug.dir_off = init_off as u32;
+            let n_entries = usize::from(ctx.args.cet_compat) + usize::from(ctx.args.brepro);
+            let ex_payload = if ctx.args.cet_compat { 4 } else { 0 };
+            ctx.debug.dir_size = (n_entries * size_of::<DebugDirectoryEntry>()) as u32;
+            init_off += (n_entries * size_of::<DebugDirectoryEntry>() + ex_payload) as u64;
+        }
+
+        if osec.name == b".data" && has_delay {
+            has_init = true;
+            init_off = align_to(init_off, slot_sz);
+            ctx.delay.data_off = init_off as u32;
+            for dll in &mut ctx.delay.dlls {
+                dll.module_handle_off = init_off as u32;
+                init_off += slot_sz;
+                dll.iat_off = init_off as u32;
+                init_off += (dll.import_indices.len() as u64) * slot_sz;
+            }
+        }
+
+        if osec.thunk_size > 0 {
+            has_init = true;
+            init_off = align_to(init_off, 16);
+            osec.thunk_offset = init_off as u32;
+            init_off += u64::from(osec.thunk_size);
+        }
+
+        if osec.name == b".text" && ctx.delay.text_size > 0 {
+            has_init = true;
+            init_off = align_to(init_off, 4);
+            ctx.delay.text_off = init_off as u32;
+            init_off += u64::from(ctx.delay.text_size);
+        }
+
+        let mut bss_cursor = init_off;
+        for &(obj_idx, sec_idx) in &osec.members {
+            let sec = &mut ctx.objs[obj_idx as usize].sections[sec_idx as usize];
+            if !sec.is_bss() {
+                continue;
+            }
+            has_bss = true;
+            let align = u64::from(sec.align.max(1));
+            sec.out_sec_idx = osec_idx as u32;
+            bss_cursor = align_to(bss_cursor, align);
+            sec.out_offset = bss_cursor;
+            bss_cursor += u64::from(sec.raw_size);
+        }
+
+        if osec.name == b".data" && !common_syms.is_empty() {
+            has_bss = true;
+            for &sym_id in &common_syms {
+                let sym = &mut ctx.symbols.syms[sym_id as usize];
+                let sz = sym.value;
+                bss_cursor = align_to(bss_cursor, u64::from(sym.common_align.max(1)));
+                sym.rva = bss_cursor;
+                sym.index = osec_idx as u32;
+                bss_cursor += sz;
+            }
+        }
+
+        osec.bss_offset = init_off as u32;
+        osec.bss_size = (bss_cursor - init_off) as u32;
+        osec.vsize = bss_cursor as u32;
+        osec.raw_size = if init_off == 0 {
+            0
+        } else {
+            align_to(init_off, u64::from(ctx.args.file_align)) as u32
+        };
+
+        if has_init && has_bss {
+            osec.characteristics &= !IMAGE_SCN_CNT_UNINITIALIZED_DATA;
+            osec.characteristics |= IMAGE_SCN_CNT_INITIALIZED_DATA;
+        } else if !has_init && has_bss {
+            osec.characteristics |= IMAGE_SCN_CNT_UNINITIALIZED_DATA;
+            osec.characteristics &= !IMAGE_SCN_CNT_INITIALIZED_DATA;
+        }
+    }
+
+    ctx.output_sections = osecs;
+
+    // Assign tentative RVAs (skipping `.edata`, whose size is already known).
+    let sec_align = u64::from(ctx.args.section_align);
+    let file_align = u64::from(ctx.args.file_align);
+    let mut rva_cursor = align_to(
+        u64::from(total_headers_size(E::IS_64, ctx.output_sections.len(), ctx.args.file_align)),
+        sec_align,
+    );
+    for idx in 0..ctx.output_sections.len() {
+        ctx.output_sections[idx].rva = rva_cursor as u32;
+        if Some(idx) == ctx.idata.sec_idx {
+            let rva = ctx.output_sections[idx].rva;
+            build_idata(ctx, rva);
+            let len = ctx.idata.bytes.len() as u32;
+            ctx.output_sections[idx].vsize = len;
+            ctx.output_sections[idx].raw_size = align_to(u64::from(len), file_align) as u32;
+        }
+        let vsize = ctx.output_sections[idx].vsize;
+        rva_cursor += align_to(u64::from(vsize.max(1)), sec_align);
+    }
+
+    assign_symbol_rvas(ctx);
+    if E::RANGE_THUNK_SIZE > 0 {
+        insert_range_islands(ctx);
+    }
+    if !ctx.delay.dlls.is_empty() {
+        let rdata_rva = ctx.output_sections.iter().find(|o| o.name == b".rdata").map_or(0, |o| o.rva);
+        let data_rva = ctx.output_sections.iter().find(|o| o.name == b".data").map_or(0, |o| o.rva);
+        build_delay_rdata(ctx, rdata_rva, data_rva);
+    }
+    if ctx.args.mingw && !ctx.mingw.pseudo_relocs.is_empty() {
+        build_pseudo_relocs(ctx);
+    }
+
+    // Collect base relocations unless /FIXED.
+    if !ctx.args.fixed {
+        let mut reloc_entries: Vec<(u32, u16)> = ctx
+            .objs
+            .par_iter()
+            .flat_map(|obj| {
+                let mut local = Vec::new();
+                for sec in &obj.sections {
+                    if !sec.live || sec.is_bss() {
+                        continue;
+                    }
+                    let sec_rva =
+                        u64::from(ctx.output_sections[sec.out_sec_idx as usize].rva) + sec.out_offset;
+                    for rel in sec.relocs {
+                        let rty = rel.reloc_type.get();
+                        let Some(base_ty) = E::base_reloc_type(rty) else {
+                            continue;
+                        };
+                        let sym_idx = rel.symbol_table_index.get() as usize;
+                        let is_abs = match obj.reloc_targets.get(sym_idx) {
+                            Some(RelocTarget::Absolute(_)) => true,
+                            Some(RelocTarget::Global(gid)) => {
+                                let resolved = ctx.symbols.resolve_alias(*gid);
+                                ctx.symbols.syms[resolved as usize].is_abs()
+                            }
+                            _ => false,
+                        };
+                        if !is_abs {
+                            local.push(((sec_rva + u64::from(rel.virtual_address.get())) as u32, base_ty));
+                        }
+                    }
+                }
+                local
+            })
+            .collect();
+
+        if let Some(rel_off) = E::IMPORT_THUNK_RELOC_OFFSET {
+            for imp in &ctx.imports {
+                if imp.needs_thunk {
+                    reloc_entries.push((imp.thunk_rva + rel_off, IMAGE_REL_BASED_HIGHLOW));
+                }
+            }
+        }
+
+        if !ctx.delay.dlls.is_empty() {
+            let data_rva =
+                ctx.output_sections.iter().find(|o| o.name == b".data").map_or(0, |o| o.rva);
+            let text_rva =
+                ctx.output_sections.iter().find(|o| o.name == b".text").map_or(0, |o| o.rva);
+            let slot_sz = if E::IS_64 { 8u32 } else { 4u32 };
+            let iat_rel_ty =
+                if E::IS_64 { IMAGE_REL_BASED_DIR64 } else { IMAGE_REL_BASED_HIGHLOW };
+            let mut thunk_cursor_rva = text_rva + ctx.delay.text_off;
+            for dll in &ctx.delay.dlls {
+                for k in 0..dll.import_indices.len() {
+                    reloc_entries
+                        .push((data_rva + dll.iat_off + (k as u32) * slot_sz, iat_rel_ty));
+                    for &off in E::delay_thunk_relocs(thunk_cursor_rva) {
+                        reloc_entries.push((thunk_cursor_rva + off, IMAGE_REL_BASED_HIGHLOW));
+                    }
+                    thunk_cursor_rva += E::DELAY_THUNK_SIZE;
+                }
+                for &off in E::delay_tail_merge_relocs(thunk_cursor_rva) {
+                    reloc_entries.push((thunk_cursor_rva + off, IMAGE_REL_BASED_HIGHLOW));
+                }
+                thunk_cursor_rva += E::DELAY_TAIL_MERGE_SIZE;
+            }
+        }
+
+        let reloc_bytes = build_base_relocs(reloc_entries);
+        if !reloc_bytes.is_empty() {
+            let reloc_idx = ctx.output_sections.len();
+            ctx.reloc.sec_idx = Some(reloc_idx);
+            let vsize = reloc_bytes.len() as u32;
+            ctx.reloc.bytes = reloc_bytes;
+            ctx.output_sections.push(OutputSection {
+                name: b".reloc".to_vec(),
+                characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA
+                    | IMAGE_SCN_MEM_DISCARDABLE
+                    | IMAGE_SCN_MEM_READ,
+                rva: 0,
+                vsize,
+                file_off: 0,
+                raw_size: align_to(u64::from(vsize), file_align) as u32,
+                members: Vec::new(),
+                thunk_offset: 0,
+                thunk_size: 0,
+                bss_size: 0,
+                bss_offset: 0,
+            });
+        }
+    }
+
+    // Finalize RVAs, file offsets, and OptionalHeader summary sizes.
+    let headers_size = total_headers_size(E::IS_64, ctx.output_sections.len(), ctx.args.file_align);
+    ctx.size_of_headers = headers_size;
+    let mut rva_cursor = align_to(u64::from(headers_size), sec_align);
+    let mut file_cursor = u64::from(headers_size);
+
+    ctx.base_of_code = 0;
+    ctx.size_of_code = 0;
+    ctx.size_of_initialized_data = 0;
+    ctx.size_of_uninitialized_data = 0;
+
+    for osec in &mut ctx.output_sections {
+        osec.rva = rva_cursor as u32;
+        osec.file_off = if osec.raw_size == 0 { 0 } else { file_cursor as u32 };
+        rva_cursor += align_to(u64::from(osec.vsize.max(1)), sec_align);
+        file_cursor += u64::from(osec.raw_size);
+
+        if (osec.characteristics & IMAGE_SCN_CNT_CODE) != 0 {
+            if ctx.base_of_code == 0 {
+                ctx.base_of_code = osec.rva;
+            }
+            ctx.size_of_code = ctx.size_of_code.saturating_add(osec.raw_size);
+        }
+        if (osec.characteristics & IMAGE_SCN_CNT_INITIALIZED_DATA) != 0 {
+            ctx.size_of_initialized_data =
+                ctx.size_of_initialized_data.saturating_add(osec.raw_size);
+        }
+        if (osec.characteristics & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0 {
+            ctx.size_of_uninitialized_data =
+                ctx.size_of_uninitialized_data.saturating_add(osec.vsize);
+        }
+    }
+    ctx.size_of_image = rva_cursor as u32;
+
+    // Recompute symbol RVAs with final section RVAs (in case adding `.reloc` shifted header size).
+    if let Some(idata_idx) = ctx.idata.sec_idx {
+        let idata_rva = ctx.output_sections[idata_idx].rva;
+        if idata_rva != ctx.idata.idt_rva {
+            build_idata(ctx, idata_rva);
+        }
+    }
+    assign_symbol_rvas(ctx);
+    if !ctx.delay.dlls.is_empty() {
+        let rdata_rva = ctx.output_sections.iter().find(|o| o.name == b".rdata").map_or(0, |o| o.rva);
+        let data_rva = ctx.output_sections.iter().find(|o| o.name == b".data").map_or(0, |o| o.rva);
+        build_delay_rdata(ctx, rdata_rva, data_rva);
+    }
+    if let Some(edata_idx) = ctx.edata.sec_idx {
+        let edata_rva = ctx.output_sections[edata_idx].rva;
+        build_edata(ctx, edata_rva);
+    }
+    if let Some(rsrc_idx) = ctx.rsrc.sec_idx {
+        let rsrc_sec = &ctx.output_sections[rsrc_idx];
+        ctx.rsrc.rva = rsrc_sec.rva;
+        ctx.rsrc.size = rsrc_sec.vsize;
+        ctx.rsrc.bytes = build_rsrc_section(&ctx.resources, rsrc_sec.rva, ctx.args.timestamp);
+    } else if let Some(rsrc_sec) = ctx.output_sections.iter().find(|o| o.name == b".rsrc") {
+        ctx.rsrc.rva = rsrc_sec.rva;
+        ctx.rsrc.size = rsrc_sec.vsize;
+    }
+    if ctx.args.guard_cf || has_safeseh {
+        build_guard_tables(ctx);
+        assign_symbol_rvas(ctx);
+    }
+    if has_debug_dir {
+        build_debug_directory(ctx);
+    }
+    if ctx.args.mingw && !ctx.mingw.pseudo_relocs.is_empty() {
+        build_pseudo_relocs(ctx);
+    }
+
+    if let Some(entry_id) = ctx.entry_sym {
+        let resolved = ctx.symbols.resolve_alias(entry_id);
+        ctx.entry_rva = ctx.symbols.syms[resolved as usize].rva as u32;
+    }
+
+    let lc_id = ctx
+        .symbols
+        .lookup(b"_load_config_used")
+        .or_else(|| if !E::IS_64 { ctx.symbols.lookup(b"__load_config_used") } else { None });
+    if let Some(lc_id) = lc_id {
+        let resolved = ctx.symbols.resolve_alias(lc_id);
+        let sym = &ctx.symbols.syms[resolved as usize];
+        if sym.kind == SymbolKind::DefinedSection {
+            ctx.load_config_rva = sym.rva as u32;
+            let obj = &ctx.objs[match sym.file.unwrap() {
+                crate::symbol::FileId::Obj(i) => i as usize,
+                _ => 0,
+            }];
+            let sec_data = obj.sections[sym.index as usize].data;
+            let avail = (sec_data.len() as u32).saturating_sub(sym.value as u32);
+            let decl_sz = sec_data
+                .get(sym.value as usize..sym.value as usize + 4)
+                .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            ctx.load_config_size =
+                if decl_sz >= 4 { avail.min(decl_sz).min(320) } else { avail.min(320) };
+        }
+    }
+    let tls_id = ctx
+        .symbols
+        .lookup(b"_tls_used")
+        .or_else(|| if !E::IS_64 { ctx.symbols.lookup(b"__tls_used") } else { None });
+    if let Some(tls_id) = tls_id {
+        let resolved = ctx.symbols.resolve_alias(tls_id);
+        let sym = &ctx.symbols.syms[resolved as usize];
+        if sym.kind == SymbolKind::DefinedSection {
+            ctx.tls_rva = sym.rva as u32;
+            ctx.tls_size = if E::IS_64 { 40 } else { 24 };
+        }
+    }
+    if let Some(pdata) = ctx.output_sections.iter().find(|o| o.name == b".pdata") {
+        ctx.exception_rva = pdata.rva;
+        ctx.exception_size = pdata.vsize;
+    }
+}
+
+fn assign_symbol_rvas<E: Target>(ctx: &mut Context<E>) {
+    // Update import thunk RVAs
+    let mut thunk_cursor = 0u32;
+    let text_rva = ctx
+        .output_sections
+        .iter()
+        .find(|o| o.name == b".text")
+        .map_or(0, |o| o.rva + o.thunk_offset);
+    let text_sec_idx = ctx
+        .output_sections
+        .iter()
+        .position(|o| o.name == b".text")
+        .map_or(0, |i| (i + 1) as u16);
+    let text_sec_rva = ctx.output_sections.iter().find(|o| o.name == b".text").map_or(0, |o| o.rva);
+
+    for imp in &mut ctx.imports {
+        if imp.needs_thunk {
+            imp.thunk_rva = text_rva + thunk_cursor;
+            thunk_cursor += E::IMPORT_THUNK_SIZE;
+        }
+    }
+
+    let rdata_pos = ctx.output_sections.iter().position(|o| o.name == b".rdata");
+    let rdata_rva = rdata_pos.map_or(0, |i| ctx.output_sections[i].rva);
+    let rdata_sec_1based = rdata_pos.map_or(0, |i| (i + 1) as u16);
+    let data_pos = ctx.output_sections.iter().position(|o| o.name == b".data");
+    let data_rva = data_pos.map_or(0, |i| ctx.output_sections[i].rva);
+    let data_sec_1based = data_pos.map_or(0, |i| (i + 1) as u16);
+    let data_bss_off = data_pos.map_or(0, |i| ctx.output_sections[i].bss_offset);
+    let data_vsize = data_pos.map_or(0, |i| ctx.output_sections[i].vsize);
+    let idata_sec_1based = ctx.idata.sec_idx.map_or(0, |i| (i + 1) as u16);
+    let idata_sec_rva = ctx.idata.sec_idx.map_or(0, |i| ctx.output_sections[i].rva);
+
+    // Assign Delay IAT slot RVAs (in `.data`) and tail-merge RVAs (in `.text`).
+    let slot_sz = if E::IS_64 { 8u32 } else { 4u32 };
+    if !ctx.delay.dlls.is_empty() {
+        let mut text_cursor = text_sec_rva + ctx.delay.text_off;
+        for dll in &mut ctx.delay.dlls {
+            for (k, &imp_idx) in dll.import_indices.iter().enumerate() {
+                let slot_rva = data_rva + dll.iat_off + (k as u32) * slot_sz;
+                ctx.imports[imp_idx].iat_rva = slot_rva;
+                let imp_sym_id = ctx.imports[imp_idx].imp_sym_id;
+                ctx.symbols.syms[imp_sym_id as usize].rva = u64::from(slot_rva);
+                ctx.symbols.syms[imp_sym_id as usize].out_sec_idx = data_sec_1based;
+                ctx.symbols.syms[imp_sym_id as usize].out_sec_rva = u64::from(data_rva);
+                text_cursor += E::DELAY_THUNK_SIZE;
+            }
+            dll.tail_merge_rva = text_cursor;
+            text_cursor += E::DELAY_TAIL_MERGE_SIZE;
+        }
+    }
+    let pseudo_len = if ctx.mingw.pseudo_relocs.is_empty() {
+        0u32
+    } else {
+        12 + (ctx.mingw.pseudo_relocs.len() as u32) * 12
+    };
+
+    for sym in &mut ctx.symbols.syms {
+        match sym.kind {
+            SymbolKind::DefinedSection => {
+                if let Some(crate::symbol::FileId::Obj(obj_idx)) = sym.file {
+                    let sec = &ctx.objs[obj_idx as usize].sections[sym.index as usize];
+                    let osec = &ctx.output_sections[sec.out_sec_idx as usize];
+                    sym.rva = u64::from(osec.rva) + sec.out_offset + sym.value;
+                    sym.out_sec_idx = (sec.out_sec_idx + 1) as u16;
+                    sym.out_sec_rva = u64::from(osec.rva);
+                }
+            }
+            SymbolKind::DefinedCommon => {
+                let osec = &ctx.output_sections[sym.index as usize];
+                // Note: for DefinedCommon we stored section-relative offset in `sym.rva` only once;
+                // recompute carefully by tracking `out_sec_rva` so repeated calls stay idempotent!
+                if sym.out_sec_idx == 0 {
+                    sym.rva += u64::from(osec.rva);
+                    sym.out_sec_idx = (sym.index + 1) as u16;
+                    sym.out_sec_rva = u64::from(osec.rva);
+                } else {
+                    let off = sym.rva - sym.out_sec_rva;
+                    sym.rva = u64::from(osec.rva) + off;
+                    sym.out_sec_rva = u64::from(osec.rva);
+                }
+            }
+            SymbolKind::ImportThunk => {
+                let imp = &ctx.imports[sym.index as usize];
+                sym.rva = u64::from(imp.thunk_rva);
+                sym.out_sec_idx = text_sec_idx;
+                sym.out_sec_rva = u64::from(text_sec_rva);
+            }
+            SymbolKind::ImportDataPseudo => {
+                let imp = &ctx.imports[sym.index as usize];
+                sym.rva = u64::from(imp.iat_rva);
+                sym.out_sec_idx = idata_sec_1based;
+                sym.out_sec_rva = u64::from(idata_sec_rva);
+            }
+            SymbolKind::DefinedSynthetic => {
+                let (rva, sec_1based, sec_rva) = match sym.name {
+                    b"__CTOR_LIST__" | b"___CTOR_LIST__" => (
+                        rdata_rva + ctx.mingw.ctor_header_off.unwrap_or(0),
+                        rdata_sec_1based,
+                        rdata_rva,
+                    ),
+                    b"__DTOR_LIST__" | b"___DTOR_LIST__" => (
+                        rdata_rva + ctx.mingw.dtor_header_off.unwrap_or(0),
+                        rdata_sec_1based,
+                        rdata_rva,
+                    ),
+                    b"__RUNTIME_PSEUDO_RELOC_LIST__" => (
+                        rdata_rva + ctx.mingw.pseudo_off,
+                        rdata_sec_1based,
+                        rdata_rva,
+                    ),
+                    b"__RUNTIME_PSEUDO_RELOC_LIST_END__" => (
+                        rdata_rva + ctx.mingw.pseudo_off + pseudo_len,
+                        rdata_sec_1based,
+                        rdata_rva,
+                    ),
+                    b"__guard_fids_table" | b"___guard_fids_table" => {
+                        (ctx.guard.fids_rva, rdata_sec_1based, rdata_rva)
+                    }
+                    b"__guard_longjmp_table" | b"___guard_longjmp_table" => {
+                        (ctx.guard.longjmp_rva, rdata_sec_1based, rdata_rva)
+                    }
+                    b"__guard_iat_table" | b"___guard_iat_table" => {
+                        (ctx.guard.iat_rva, rdata_sec_1based, rdata_rva)
+                    }
+                    b"__guard_eh_cont_table" | b"___guard_eh_cont_table" => {
+                        (ctx.guard.ehcont_rva, rdata_sec_1based, rdata_rva)
+                    }
+                    b"__safe_se_handler_table" | b"___safe_se_handler_table" => {
+                        (ctx.guard.safeseh_rva, rdata_sec_1based, rdata_rva)
+                    }
+                    b"__data_start__" => (data_rva, data_sec_1based, data_rva),
+                    b"__data_end__" | b"__bss_start__" => {
+                        (data_rva + data_bss_off, data_sec_1based, data_rva)
+                    }
+                    b"__bss_end__" => (data_rva + data_vsize, data_sec_1based, data_rva),
+                    b"__end__" | b"_end" => (ctx.size_of_image, 0, 0),
+                    b"__IAT_start__" => (ctx.idata.iat_rva, idata_sec_1based, idata_sec_rva),
+                    b"__IAT_end__" => {
+                        (ctx.idata.iat_rva + ctx.idata.iat_size, idata_sec_1based, idata_sec_rva)
+                    }
+                    _ => (0, 0, 0),
+                };
+                sym.rva = u64::from(rva);
+                sym.out_sec_idx = sec_1based;
+                sym.out_sec_rva = u64::from(sec_rva);
+            }
+            SymbolKind::DefinedAbsolute => {
+                sym.rva = sym.value;
+                sym.out_sec_idx = 0;
+                sym.out_sec_rva = 0;
+            }
+            SymbolKind::DefinedImageBase => {
+                sym.rva = 0;
+                sym.out_sec_idx = 0;
+                sym.out_sec_rva = 0;
+            }
+            SymbolKind::ImportSlot | SymbolKind::Undefined | SymbolKind::WeakExternal | SymbolKind::Alias(_) => {}
+        }
+    }
+}
+
+fn resolve_guard_rvas<E: Target>(ctx: &Context<E>, targets: &[GuardTarget]) -> Vec<u32> {
+    let mut rvas: Vec<u32> = targets
+        .iter()
+        .filter_map(|t| match t.target {
+            RelocTarget::Section { sec_idx, value } => {
+                let sec = &ctx.objs[t.obj_idx as usize].sections[sec_idx as usize];
+                let osec_rva = ctx.output_sections[sec.out_sec_idx as usize].rva;
+                Some(osec_rva + sec.out_offset as u32 + value as u32)
+            }
+            RelocTarget::Global(gid) => {
+                let resolved = ctx.symbols.resolve_alias(gid);
+                Some(ctx.symbols.syms[resolved as usize].rva as u32)
+            }
+            _ => None,
+        })
+        .collect();
+    rvas.sort_unstable();
+    rvas.dedup();
+    rvas
+}
+
+fn build_guard_tables<E: Target>(ctx: &mut Context<E>) {
+    let rdata_rva = ctx.output_sections.iter().find(|o| o.name == b".rdata").map_or(0, |o| o.rva);
+    let fids = if ctx.args.guard_cf { resolve_guard_rvas(ctx, &ctx.guard.fids) } else { Vec::new() };
+    let longjmp =
+        if ctx.args.guard_cf { resolve_guard_rvas(ctx, &ctx.guard.longjmp) } else { Vec::new() };
+    let iat = if ctx.args.guard_cf { resolve_guard_rvas(ctx, &ctx.guard.iat) } else { Vec::new() };
+    let ehcont =
+        if ctx.args.guard_cf { resolve_guard_rvas(ctx, &ctx.guard.ehcont) } else { Vec::new() };
+    let safeseh = if !E::IS_64 && ctx.args.safeseh != Some(false) {
+        resolve_guard_rvas(ctx, &ctx.guard.safeseh)
+    } else {
+        Vec::new()
+    };
+
+    let reserved_bytes = (if ctx.args.guard_cf {
+        ctx.guard.fids.len() + ctx.guard.longjmp.len() + ctx.guard.iat.len() + ctx.guard.ehcont.len()
+    } else {
+        0
+    } + if !E::IS_64 && ctx.args.safeseh != Some(false) {
+        ctx.guard.safeseh.len()
+    } else {
+        0
+    }) * 4;
+    let mut bytes = Vec::with_capacity(reserved_bytes);
+    let base_rva = rdata_rva + ctx.guard.rdata_off;
+
+    let mut push_table = |rvas: &[u32]| -> (u32, u64) {
+        if rvas.is_empty() {
+            (0, 0)
+        } else {
+            let table_rva = base_rva + bytes.len() as u32;
+            for &r in rvas {
+                bytes.extend_from_slice(&r.to_le_bytes());
+            }
+            (table_rva, rvas.len() as u64)
+        }
+    };
+
+    let (fids_rva, fids_count) = push_table(&fids);
+    let (longjmp_rva, longjmp_count) = push_table(&longjmp);
+    let (iat_rva, iat_count) = push_table(&iat);
+    let (ehcont_rva, ehcont_count) = push_table(&ehcont);
+    let (safeseh_rva, safeseh_count) = push_table(&safeseh);
+    bytes.resize(reserved_bytes, 0);
+
+    let mut flags = if ctx.args.guard_cf { IMAGE_GUARD_CF_INSTRUMENTED } else { 0 };
+    if fids_count > 0 {
+        flags |= IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT;
+    }
+    if longjmp_count > 0 {
+        flags |= IMAGE_GUARD_CF_LONGJUMP_TABLE_PRESENT;
+    }
+    if ehcont_count > 0 {
+        flags |= IMAGE_GUARD_EH_CONTINUATION_TABLE_PRESENT;
+    }
+
+    ctx.guard.fids_rva = fids_rva;
+    ctx.guard.fids_count = fids_count;
+    ctx.guard.longjmp_rva = longjmp_rva;
+    ctx.guard.longjmp_count = longjmp_count;
+    ctx.guard.iat_rva = iat_rva;
+    ctx.guard.iat_count = iat_count;
+    ctx.guard.ehcont_rva = ehcont_rva;
+    ctx.guard.ehcont_count = ehcont_count;
+    ctx.guard.safeseh_rva = safeseh_rva;
+    ctx.guard.safeseh_count = safeseh_count;
+    ctx.guard.flags = flags;
+    ctx.guard.rdata_bytes = bytes;
+
+    let mut set_abs = |name: &[u8], val: u64| {
+        if let Some(id) = ctx.symbols.lookup(name)
+            && ctx.symbols.syms[id as usize].file == Some(FileId::Internal)
+        {
+            ctx.symbols.syms[id as usize].value = val;
+            ctx.symbols.syms[id as usize].rva = val;
+        }
+    };
+    set_abs(b"__guard_fids_count", fids_count);
+    set_abs(b"__guard_longjmp_count", longjmp_count);
+    set_abs(b"__guard_iat_count", iat_count);
+    set_abs(b"__guard_eh_cont_count", ehcont_count);
+    set_abs(b"__guard_flags", u64::from(flags));
+    if !E::IS_64 {
+        set_abs(b"___guard_fids_count", fids_count);
+        set_abs(b"___guard_longjmp_count", longjmp_count);
+        set_abs(b"___guard_iat_count", iat_count);
+        set_abs(b"___guard_eh_cont_count", ehcont_count);
+        set_abs(b"___guard_flags", u64::from(flags));
+        set_abs(b"___safe_se_handler_count", safeseh_count);
+        set_abs(b"__safe_se_handler_count", safeseh_count);
+    }
+}
+
+fn resolve_reloc_rva<E: Target>(
+    ctx: &Context<E>,
+    obj_idx: u32,
+    target: RelocTarget,
+) -> Option<u32> {
+    match target {
+        RelocTarget::Section { sec_idx, value } => {
+            let tsec = &ctx.objs[obj_idx as usize].sections[sec_idx as usize];
+            let tosec = &ctx.output_sections[tsec.out_sec_idx as usize];
+            Some(tosec.rva + tsec.out_offset as u32 + value as u32)
+        }
+        RelocTarget::Global(gid) => {
+            let resolved = ctx.symbols.resolve_alias(gid);
+            let sym = &ctx.symbols.syms[resolved as usize];
+            if sym.is_abs() { None } else { Some(sym.rva as u32) }
+        }
+        _ => None,
+    }
+}
+
+/// Inserts ARM64 range-extension thunk islands into `.text` whenever a `BRANCH26`
+/// relocation exceeds ±128 MiB.
+fn insert_range_islands<E: Target>(ctx: &mut Context<E>) {
+    let Some(text_idx) = ctx.output_sections.iter().position(|o| o.name == b".text") else {
+        return;
+    };
+    let text_members = ctx.output_sections[text_idx].members.clone();
+    if text_members.is_empty() {
+        return;
+    }
+
+    let sec_align = u64::from(ctx.args.section_align);
+    let file_align = u64::from(ctx.args.file_align);
+
+    let mut islands_by_pos: std::collections::BTreeMap<usize, Vec<(u32, GuardTarget)>> =
+        std::collections::BTreeMap::new();
+    let mut assigned: HashMap<(u32, u32, u32), (usize, usize)> = HashMap::new(); // reloc -> (after_pos, slot_idx)
+
+    for _iter in 0..3 {
+        let mut added_any = false;
+        let text_rva = ctx.output_sections[text_idx].rva;
+
+        for (m_pos, &(obj_idx, sec_idx)) in text_members.iter().enumerate() {
+            let sec = &ctx.objs[obj_idx as usize].sections[sec_idx as usize];
+            if sec.is_bss() {
+                continue;
+            }
+            let sec_data_len = sec.data.len();
+            let sec_rva = text_rva + sec.out_offset as u32;
+            for rel in sec.relocs {
+                let rty = rel.reloc_type.get();
+                if !E::is_range_extensible_reloc(rty) {
+                    continue;
+                }
+                let rel_off = rel.virtual_address.get();
+                let key = (obj_idx, sec_idx, rel_off);
+                let sym_idx = rel.symbol_table_index.get() as usize;
+                let Some(&target) = ctx.objs[obj_idx as usize].reloc_targets.get(sym_idx) else {
+                    continue;
+                };
+                let canon_target = match target {
+                    RelocTarget::Global(gid) => RelocTarget::Global(ctx.symbols.resolve_alias(gid)),
+                    other => other,
+                };
+                let Some(s_rva) = resolve_reloc_rva(ctx, obj_idx, canon_target) else {
+                    continue;
+                };
+                let p_rva = sec_rva + rel_off;
+
+                if let Some(&(after_pos, slot_idx)) = assigned.get(&key) {
+                    let thunk_off = ctx
+                        .range_islands
+                        .iter()
+                        .find(|isl| isl.after_member_count == after_pos)
+                        .map_or(0, |isl| isl.offset + (slot_idx as u32) * E::RANGE_THUNK_SIZE);
+                    let thunk_rva = text_rva + thunk_off;
+                    let disp = i64::from(thunk_rva) - i64::from(p_rva);
+                    if (-134_217_728..134_217_728).contains(&disp) {
+                        continue;
+                    }
+                } else {
+                    let disp = i64::from(s_rva) - i64::from(p_rva);
+                    if (-134_217_728..134_217_728).contains(&disp) {
+                        continue;
+                    }
+                }
+
+                // Choose a boundary within 64 MiB of `p_rva`: before large member if in first half,
+                // else immediately after this member.
+                let after_pos =
+                    if sec_data_len > 32 * 1024 * 1024 && (rel_off as usize) < sec_data_len / 2 {
+                        m_pos
+                    } else {
+                        m_pos + 1
+                    };
+
+                // Reuse an existing island within ±48 MiB if one already hosts or can accept target.
+                let chosen_pos = islands_by_pos
+                    .keys()
+                    .copied()
+                    .find(|&cand_pos| {
+                        let cand_off = if cand_pos == 0 {
+                            0u32
+                        } else {
+                            let (po, ps) = text_members[cand_pos - 1];
+                            let psec = &ctx.objs[po as usize].sections[ps as usize];
+                            (psec.out_offset + psec.data.len() as u64) as u32
+                        };
+                        let dist = (i64::from(text_rva + cand_off) - i64::from(p_rva)).abs();
+                        dist < 48 * 1024 * 1024
+                    })
+                    .unwrap_or(after_pos);
+
+                let entries = islands_by_pos.entry(chosen_pos).or_default();
+                let gt = GuardTarget { obj_idx, target: canon_target };
+                let slot_idx = if let Some(pos) = entries.iter().position(|(_, e)| {
+                    e.obj_idx == gt.obj_idx && match (e.target, gt.target) {
+                        (
+                            RelocTarget::Section { sec_idx: sa, value: va },
+                            RelocTarget::Section { sec_idx: sb, value: vb },
+                        ) => sa == sb && va == vb,
+                        (RelocTarget::Global(ga), RelocTarget::Global(gb)) => ga == gb,
+                        _ => false,
+                    }
+                }) {
+                    pos
+                } else {
+                    let idx = entries.len();
+                    entries.push((0, gt));
+                    idx
+                };
+                assigned.insert(key, (chosen_pos, slot_idx));
+                added_any = true;
+            }
+        }
+
+        if !added_any {
+            break;
+        }
+
+        // Re-layout `.text` with islands inserted at their `after_member_count` positions.
+        ctx.range_islands = islands_by_pos
+            .iter()
+            .map(|(&pos, entries)| RangeIsland {
+                after_member_count: pos,
+                offset: 0,
+                entries: entries.clone(),
+            })
+            .collect();
+
+        let mut init_off = 0u64;
+        let mut island_idx = 0usize;
+        for (m_pos, &(obj_idx, sec_idx)) in text_members.iter().enumerate() {
+            while island_idx < ctx.range_islands.len()
+                && ctx.range_islands[island_idx].after_member_count == m_pos
+            {
+                init_off = align_to(init_off, 4);
+                ctx.range_islands[island_idx].offset = init_off as u32;
+                let sz = (ctx.range_islands[island_idx].entries.len() as u64)
+                    * u64::from(E::RANGE_THUNK_SIZE);
+                init_off += sz;
+                island_idx += 1;
+            }
+            let sec = &mut ctx.objs[obj_idx as usize].sections[sec_idx as usize];
+            if sec.is_bss() {
+                continue;
+            }
+            let align = u64::from(sec.align.max(1));
+            init_off = align_to(init_off, align);
+            sec.out_offset = init_off;
+            init_off += sec.data.len() as u64;
+        }
+        while island_idx < ctx.range_islands.len() {
+            init_off = align_to(init_off, 4);
+            ctx.range_islands[island_idx].offset = init_off as u32;
+            let sz = (ctx.range_islands[island_idx].entries.len() as u64)
+                * u64::from(E::RANGE_THUNK_SIZE);
+            init_off += sz;
+            island_idx += 1;
+        }
+
+        let osec = &mut ctx.output_sections[text_idx];
+        if osec.thunk_size > 0 {
+            init_off = align_to(init_off, 16);
+            osec.thunk_offset = init_off as u32;
+            init_off += u64::from(osec.thunk_size);
+        }
+        if ctx.delay.text_size > 0 {
+            init_off = align_to(init_off, 4);
+            ctx.delay.text_off = init_off as u32;
+            init_off += u64::from(ctx.delay.text_size);
+        }
+        osec.bss_offset = init_off as u32;
+        osec.vsize = (init_off + u64::from(osec.bss_size)) as u32;
+        osec.raw_size =
+            if init_off == 0 { 0 } else { align_to(init_off, file_align) as u32 };
+
+        let mut rva_cursor = u64::from(ctx.output_sections[text_idx].rva);
+        for idx in text_idx..ctx.output_sections.len() {
+            ctx.output_sections[idx].rva = rva_cursor as u32;
+            let vsize = ctx.output_sections[idx].vsize;
+            rva_cursor += align_to(u64::from(vsize.max(1)), sec_align);
+        }
+        assign_symbol_rvas(ctx);
+    }
+
+    ctx.range_thunk_map.clear();
+    for (key, (after_pos, slot_idx)) in assigned {
+        if let Some(isl) = ctx.range_islands.iter().find(|i| i.after_member_count == after_pos) {
+            let thunk_text_off = isl.offset + (slot_idx as u32) * E::RANGE_THUNK_SIZE;
+            ctx.range_thunk_map.insert(key, thunk_text_off);
+        }
+    }
+}
+
+fn build_debug_directory<E: Target>(ctx: &mut Context<E>) {
+    let Some(rdata) = ctx.output_sections.iter().find(|o| o.name == b".rdata") else {
+        return;
+    };
+    let n_entries = usize::from(ctx.args.cet_compat) + usize::from(ctx.args.brepro);
+    if n_entries == 0 {
+        return;
+    }
+    let dir_sz = n_entries * size_of::<DebugDirectoryEntry>();
+    let mut bytes = vec![0u8; dir_sz];
+    let mut idx = 0usize;
+
+    if ctx.args.cet_compat {
+        let payload_off = ctx.debug.dir_off + bytes.len() as u32;
+        bytes.extend_from_slice(&IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT.to_le_bytes());
+        let entry = DebugDirectoryEntry {
+            characteristics: U32::new(0),
+            time_date_stamp: U32::new(ctx.args.timestamp),
+            major_version: U16::new(0),
+            minor_version: U16::new(0),
+            debug_type: U32::new(IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS),
+            size_of_data: U32::new(4),
+            address_of_raw_data: U32::new(rdata.rva + payload_off),
+            pointer_to_raw_data: U32::new(rdata.file_off + payload_off),
+        };
+        let off = idx * size_of::<DebugDirectoryEntry>();
+        entry.write(&mut bytes[off..off + size_of::<DebugDirectoryEntry>()]);
+        idx += 1;
+    }
+    if ctx.args.brepro {
+        let entry = DebugDirectoryEntry {
+            characteristics: U32::new(0),
+            time_date_stamp: U32::new(ctx.args.timestamp),
+            major_version: U16::new(0),
+            minor_version: U16::new(0),
+            debug_type: U32::new(IMAGE_DEBUG_TYPE_REPRO),
+            size_of_data: U32::new(0),
+            address_of_raw_data: U32::new(0),
+            pointer_to_raw_data: U32::new(0),
+        };
+        let off = idx * size_of::<DebugDirectoryEntry>();
+        entry.write(&mut bytes[off..off + size_of::<DebugDirectoryEntry>()]);
+    }
+
+    ctx.debug.dir_rva = rdata.rva + ctx.debug.dir_off;
+    ctx.debug.dir_size = dir_sz as u32;
+    ctx.debug.bytes = bytes;
+}
+
+fn build_pseudo_relocs<E: Target>(ctx: &mut Context<E>) {
+    let mut bytes = Vec::with_capacity(12 + ctx.mingw.pseudo_relocs.len() * 12);
+    // MinGW runtime pseudo-relocation v2 header: (addend=0, target=0, version=1)
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    for pr in &ctx.mingw.pseudo_relocs {
+        let sym_rva = ctx.imports[pr.imp_idx as usize].iat_rva;
+        let sec = &ctx.objs[pr.target_obj as usize].sections[pr.target_sec as usize];
+        let osec_rva = ctx.output_sections[sec.out_sec_idx as usize].rva;
+        let target_rva = osec_rva + sec.out_offset as u32 + pr.reloc_off;
+        bytes.extend_from_slice(&sym_rva.to_le_bytes());
+        bytes.extend_from_slice(&target_rva.to_le_bytes());
+        bytes.extend_from_slice(&pr.bits.to_le_bytes());
+    }
+    ctx.mingw.pseudo_bytes = bytes;
+}
+
+pub fn write_output<E: Target>(ctx: &Context<E>) {
+    let _t = ctx.timer("write_output");
+    let total_size = u64::from(ctx.size_of_headers)
+        + ctx.output_sections.iter().map(|s| u64::from(s.raw_size)).sum::<u64>();
+
+    let out_path = ctx.resolved_output_path();
+
+    let mut out = OutputFile::open(&out_path, total_size, 0o755, false, true);
+    let buf = out.buf();
+    buf.fill(0);
+
+    write_pe_headers(ctx, buf);
+
+    // Split output buffer into disjoint per-section ranges for parallel copy + relocation.
+    let mut jobs: Vec<(usize, Range<u64>)> = Vec::new();
+    for (idx, osec) in ctx.output_sections.iter().enumerate() {
+        if osec.raw_size > 0 {
+            jobs.push((idx, u64::from(osec.file_off)..u64::from(osec.file_off + osec.raw_size)));
+        }
+    }
+    let ranges: Vec<Range<u64>> = jobs.iter().map(|(_, r)| r.clone()).collect();
+    let slices = split_ranges(buf, &ranges);
+
+    let reloc_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    jobs.into_par_iter().zip(slices).for_each(|((osec_idx, _), sec_buf)| {
+        if Some(osec_idx) == ctx.idata.sec_idx {
+            sec_buf[..ctx.idata.bytes.len()].copy_from_slice(&ctx.idata.bytes);
+            return;
+        }
+        if Some(osec_idx) == ctx.edata.sec_idx {
+            sec_buf[..ctx.edata.bytes.len()].copy_from_slice(&ctx.edata.bytes);
+            return;
+        }
+        if Some(osec_idx) == ctx.rsrc.sec_idx {
+            sec_buf[..ctx.rsrc.bytes.len()].copy_from_slice(&ctx.rsrc.bytes);
+            return;
+        }
+        if Some(osec_idx) == ctx.reloc.sec_idx {
+            sec_buf[..ctx.reloc.bytes.len()].copy_from_slice(&ctx.reloc.bytes);
+            return;
+        }
+
+        let osec = &ctx.output_sections[osec_idx];
+        // Split section buffer into disjoint per-member slices so sections inside `.text`/`.rdata`
+        // can be copied and relocated in parallel too!
+        let mut member_ranges = Vec::new();
+        let mut init_members = Vec::new();
+        for &(obj_idx, sec_idx) in &osec.members {
+            let sec = &ctx.objs[obj_idx as usize].sections[sec_idx as usize];
+            if sec.is_bss() || sec.data.is_empty() {
+                continue;
+            }
+            init_members.push((obj_idx, sec_idx));
+            member_ranges.push(sec.out_offset..sec.out_offset + sec.data.len() as u64);
+        }
+
+        let member_slices = split_ranges(sec_buf, &member_ranges);
+        init_members.into_par_iter().zip(member_slices).for_each(|((obj_idx, sec_idx), dst)| {
+            let obj = &ctx.objs[obj_idx as usize];
+            let sec = &obj.sections[sec_idx as usize];
+            dst.copy_from_slice(sec.data);
+
+            let sec_va = ctx.image_base + u64::from(osec.rva) + sec.out_offset;
+            for rel in sec.relocs {
+                let off = rel.virtual_address.get() as usize;
+                let rty = rel.reloc_type.get();
+                let p_va = sec_va + off as u64;
+                let sym_idx = rel.symbol_table_index.get() as usize;
+                let Some(&target) = obj.reloc_targets.get(sym_idx) else {
+                    *reloc_err.lock().unwrap() = Some(format!(
+                        "{}: invalid relocation symbol index {sym_idx}",
+                        obj.name.display()
+                    ));
+                    return;
+                };
+
+                let (mut s_va, mut s_sec_va, mut s_sec_idx, mut s_is_abs) = match target {
+                    RelocTarget::Section { sec_idx: tsec_idx, value } => {
+                        let tsec = &obj.sections[tsec_idx as usize];
+                        let tosec = &ctx.output_sections[tsec.out_sec_idx as usize];
+                        let sec_va = ctx.image_base + u64::from(tosec.rva);
+                        (
+                            sec_va + tsec.out_offset + value,
+                            sec_va,
+                            (tsec.out_sec_idx + 1) as u16,
+                            false,
+                        )
+                    }
+                    RelocTarget::Absolute(val) => (val, 0, 0, true),
+                    RelocTarget::Global(gid) => {
+                        let resolved = ctx.symbols.resolve_alias(gid);
+                        let sym = &ctx.symbols.syms[resolved as usize];
+                        let s_va = if sym.is_abs() {
+                            sym.rva
+                        } else {
+                            ctx.image_base + sym.rva
+                        };
+                        let s_sec_va = if sym.is_abs() {
+                            0
+                        } else {
+                            ctx.image_base + sym.out_sec_rva
+                        };
+                        (s_va, s_sec_va, sym.out_sec_idx, sym.is_abs())
+                    }
+                    RelocTarget::None => {
+                        *reloc_err.lock().unwrap() = Some(format!(
+                            "{}: unresolved relocation symbol index {sym_idx}",
+                            obj.name.display()
+                        ));
+                        return;
+                    }
+                };
+
+                if let Some(&thunk_off) = ctx.range_thunk_map.get(&(obj_idx, sec_idx, off as u32)) {
+                    let osec_va = ctx.image_base + u64::from(osec.rva);
+                    s_va = osec_va + u64::from(thunk_off);
+                    s_sec_va = osec_va;
+                    s_sec_idx = (osec_idx + 1) as u16;
+                    s_is_abs = false;
+                }
+
+                // For ADDR32NB of an absolute symbol, treat value relative to 0 (not image_base).
+                let adj_image_base = if s_is_abs { 0 } else { ctx.image_base };
+                let width = E::reloc_width(rty);
+                if off + width > dst.len() {
+                    *reloc_err.lock().unwrap() = Some(format!(
+                        "{}: relocation at 0x{off:x} out of section bounds (0x{:x})",
+                        obj.name.display(),
+                        dst.len()
+                    ));
+                    return;
+                }
+                if let Err(e) = E::apply_reloc(
+                    rty,
+                    &mut dst[off..off + width],
+                    p_va,
+                    s_va,
+                    s_sec_va,
+                    s_sec_idx,
+                    adj_image_base,
+                ) {
+                    *reloc_err.lock().unwrap() = Some(format!("{}: {e}", obj.name.display()));
+                    return;
+                }
+            }
+        });
+
+        // Write synthetic MinGW ctor/dtor sentinels and pseudo-reloc table in `.rdata`.
+        if Some(osec_idx) == ctx.mingw.rdata_sec_idx {
+            let slot_sz = if E::IS_64 { 8 } else { 4 };
+            let neg_one = u64::MAX.to_le_bytes();
+            if let Some(off) = ctx.mingw.ctor_header_off {
+                let off = off as usize;
+                sec_buf[off..off + slot_sz].copy_from_slice(&neg_one[..slot_sz]);
+            }
+            if let Some(off) = ctx.mingw.dtor_header_off {
+                let off = off as usize;
+                sec_buf[off..off + slot_sz].copy_from_slice(&neg_one[..slot_sz]);
+            }
+            if !ctx.mingw.pseudo_bytes.is_empty() {
+                let off = ctx.mingw.pseudo_off as usize;
+                sec_buf[off..off + ctx.mingw.pseudo_bytes.len()]
+                    .copy_from_slice(&ctx.mingw.pseudo_bytes);
+            }
+        }
+
+        // Write delay-import descriptor + INT + strings, Guard CF / SafeSEH tables, and Debug directory in `.rdata`.
+        if osec.name == b".rdata" {
+            if !ctx.delay.rdata_bytes.is_empty() {
+                let off = ctx.delay.rdata_off as usize;
+                sec_buf[off..off + ctx.delay.rdata_bytes.len()]
+                    .copy_from_slice(&ctx.delay.rdata_bytes);
+            }
+            if !ctx.guard.rdata_bytes.is_empty() {
+                let off = ctx.guard.rdata_off as usize;
+                sec_buf[off..off + ctx.guard.rdata_bytes.len()]
+                    .copy_from_slice(&ctx.guard.rdata_bytes);
+            }
+            if !ctx.debug.bytes.is_empty() {
+                let off = ctx.debug.dir_off as usize;
+                sec_buf[off..off + ctx.debug.bytes.len()]
+                    .copy_from_slice(&ctx.debug.bytes);
+            }
+        }
+
+        // Initialize writable Delay IAT slots in `.data` to their delay-load thunks.
+        if osec.name == b".data" && !ctx.delay.dlls.is_empty() {
+            let text_rva =
+                ctx.output_sections.iter().find(|o| o.name == b".text").map_or(0, |o| o.rva);
+            let slot_sz = if E::IS_64 { 8 } else { 4 };
+            let mut thunk_cursor_rva = text_rva + ctx.delay.text_off;
+            for dll in &ctx.delay.dlls {
+                for k in 0..dll.import_indices.len() {
+                    let slot_off = (dll.iat_off as usize) + k * slot_sz;
+                    let target_va = ctx.image_base + u64::from(thunk_cursor_rva);
+                    if E::IS_64 {
+                        sec_buf[slot_off..slot_off + 8].copy_from_slice(&target_va.to_le_bytes());
+                    } else {
+                        sec_buf[slot_off..slot_off + 4]
+                            .copy_from_slice(&(target_va as u32).to_le_bytes());
+                    }
+                    thunk_cursor_rva += E::DELAY_THUNK_SIZE;
+                }
+                thunk_cursor_rva += E::DELAY_TAIL_MERGE_SIZE;
+            }
+        }
+
+        // Sort `.pdata` entries by `begin_address` (12B for x86_64, 8B for ARM64).
+        if osec.name == b".pdata" && E::PDATA_ENTRY_SIZE > 0 && osec.vsize >= E::PDATA_ENTRY_SIZE as u32 {
+            let count = (osec.vsize as usize) / E::PDATA_ENTRY_SIZE;
+            if E::PDATA_ENTRY_SIZE == size_of::<RuntimeFunction>() {
+                let entries = records_from_bytes_mut::<RuntimeFunction>(
+                    &mut sec_buf[..count * size_of::<RuntimeFunction>()],
+                );
+                entries.sort_unstable_by_key(|rf| rf.begin_address.get());
+            } else if E::PDATA_ENTRY_SIZE == size_of::<RuntimeFunctionArm64>() {
+                let entries = records_from_bytes_mut::<RuntimeFunctionArm64>(
+                    &mut sec_buf[..count * size_of::<RuntimeFunctionArm64>()],
+                );
+                entries.sort_unstable_by_key(|rf| rf.begin_address.get());
+            }
+        }
+
+        // Write ARM64 range-extension thunk islands inserted into `.text`.
+        if osec.name == b".text" && !ctx.range_islands.is_empty() {
+            let thunk_sz = E::RANGE_THUNK_SIZE as usize;
+            for isl in &ctx.range_islands {
+                let mut cursor = isl.offset as usize;
+                for &(_, gt) in &isl.entries {
+                    let Some(target_rva) = resolve_reloc_rva(ctx, gt.obj_idx, gt.target) else {
+                        continue;
+                    };
+                    let thunk_va = ctx.image_base + u64::from(osec.rva) + cursor as u64;
+                    let target_va = ctx.image_base + u64::from(target_rva);
+                    E::write_range_thunk(&mut sec_buf[cursor..cursor + thunk_sz], thunk_va, target_va);
+                    cursor += thunk_sz;
+                }
+            }
+        }
+
+        // Write synthetic import thunks appended to `.text`.
+        if osec.thunk_size > 0 {
+            let mut cursor = osec.thunk_offset as usize;
+            let sz = E::IMPORT_THUNK_SIZE as usize;
+            for imp in &ctx.imports {
+                if imp.needs_thunk {
+                    let thunk_va = ctx.image_base + u64::from(imp.thunk_rva);
+                    let iat_va = ctx.image_base + u64::from(imp.iat_rva);
+                    E::write_import_thunk(&mut sec_buf[cursor..cursor + sz], thunk_va, iat_va);
+                    cursor += sz;
+                }
+            }
+        }
+
+        // Write delay-load thunks and per-DLL `__tailMerge` stubs in `.text`.
+        if osec.name == b".text" && ctx.delay.text_size > 0 {
+            let helper_va = ctx
+                .delay
+                .helper_sym_id
+                .map_or(0, |id| ctx.image_base + ctx.symbols.syms[id as usize].rva);
+            let mut cursor = ctx.delay.text_off as usize;
+            for dll in &ctx.delay.dlls {
+                let tail_va = ctx.image_base + u64::from(dll.tail_merge_rva);
+                for &imp_idx in &dll.import_indices {
+                    let thunk_va = ctx.image_base + u64::from(osec.rva) + cursor as u64;
+                    let iat_va = ctx.image_base + u64::from(ctx.imports[imp_idx].iat_rva);
+                    E::write_delay_thunk(
+                        &mut sec_buf[cursor..cursor + E::DELAY_THUNK_SIZE as usize],
+                        thunk_va,
+                        iat_va,
+                        tail_va,
+                    );
+                    cursor += E::DELAY_THUNK_SIZE as usize;
+                }
+                let stub_va = ctx.image_base + u64::from(dll.tail_merge_rva);
+                let desc_va = ctx.image_base + u64::from(dll.desc_rva);
+                E::write_delay_tail_merge(
+                    &mut sec_buf[cursor..cursor + E::DELAY_TAIL_MERGE_SIZE as usize],
+                    stub_va,
+                    desc_va,
+                    helper_va,
+                );
+                cursor += E::DELAY_TAIL_MERGE_SIZE as usize;
+            }
+        }
+    });
+
+    if let Some(err) = reloc_err.into_inner().unwrap() {
+        fatal!("{err}");
+    }
+
+    if ctx.args.release {
+        write_pe_checksum(buf);
+    }
+
+    out.close();
+}

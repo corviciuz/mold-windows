@@ -1,0 +1,264 @@
+//! Linker context for PE/COFF.
+
+use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::path::PathBuf;
+
+use mold_common::perf::{Timer, Timers};
+
+use crate::arch::Target;
+use crate::archive::ArchiveFile;
+use crate::cmdline::ParsedArgs;
+use crate::input_files::{ImportMember, ObjectFile, RelocTarget};
+use crate::rsrc::ResourceEntry;
+use crate::symbol::{SymbolId, SymbolTable};
+
+#[derive(Debug)]
+pub struct OutputSection {
+    pub name: Vec<u8>,
+    pub characteristics: u32,
+    pub rva: u32,
+    pub vsize: u32,
+    pub file_off: u32,
+    pub raw_size: u32,
+    /// `(obj_idx, sec_idx)` members in emitted order.
+    pub members: Vec<(u32, u32)>,
+    /// Offset and size of synthetic import thunks appended to `.text`.
+    pub thunk_offset: u32,
+    pub thunk_size: u32,
+    /// Zero-initialized tail bytes appended to `.data` (`.bss` and COMMON symbols).
+    pub bss_size: u32,
+    pub bss_offset: u32,
+}
+
+#[derive(Default)]
+pub struct IdataLayout {
+    pub sec_idx: Option<usize>,
+    pub bytes: Vec<u8>,
+    pub idt_rva: u32,
+    pub idt_size: u32,
+    pub iat_rva: u32,
+    pub iat_size: u32,
+}
+
+#[derive(Default)]
+pub struct RelocLayout {
+    pub sec_idx: Option<usize>,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PseudoRelocEntry {
+    pub imp_idx: u32,
+    pub target_obj: u32,
+    pub target_sec: u32,
+    pub reloc_off: u32,
+    pub bits: u32,
+}
+
+#[derive(Default)]
+pub struct MinGwLayout {
+    pub rdata_sec_idx: Option<usize>,
+    pub ctor_header_off: Option<u32>,
+    pub ctor_trailer_off: Option<u32>,
+    pub dtor_header_off: Option<u32>,
+    pub dtor_trailer_off: Option<u32>,
+    pub pseudo_relocs: Vec<PseudoRelocEntry>,
+    pub pseudo_off: u32,
+    pub pseudo_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedExport {
+    pub name: String,
+    pub sym_id: Option<SymbolId>,
+    pub forward_to: Option<String>,
+    pub ordinal: u16,
+    pub noname: bool,
+    pub data: bool,
+    pub private: bool,
+}
+
+#[derive(Default)]
+pub struct EdataLayout {
+    pub sec_idx: Option<usize>,
+    pub bytes: Vec<u8>,
+    pub ordinal_base: u16,
+}
+
+#[derive(Default)]
+pub struct RsrcLayout {
+    pub sec_idx: Option<usize>,
+    pub bytes: Vec<u8>,
+    pub rva: u32,
+    pub size: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GuardTarget {
+    pub obj_idx: u32,
+    pub target: RelocTarget,
+}
+
+#[derive(Default)]
+pub struct GuardLayout {
+    pub fids: Vec<GuardTarget>,
+    pub longjmp: Vec<GuardTarget>,
+    pub iat: Vec<GuardTarget>,
+    pub ehcont: Vec<GuardTarget>,
+    pub safeseh: Vec<GuardTarget>,
+    pub fids_rva: u32,
+    pub longjmp_rva: u32,
+    pub iat_rva: u32,
+    pub ehcont_rva: u32,
+    pub safeseh_rva: u32,
+    pub fids_count: u64,
+    pub longjmp_count: u64,
+    pub iat_count: u64,
+    pub ehcont_count: u64,
+    pub safeseh_count: u64,
+    pub rdata_off: u32,
+    pub rdata_bytes: Vec<u8>,
+    pub flags: u32,
+}
+
+#[derive(Default)]
+pub struct RangeIsland {
+    pub after_member_count: usize,
+    pub offset: u32,
+    pub entries: Vec<(u32, GuardTarget)>, // (thunk_rva, target)
+}
+
+#[derive(Default)]
+pub struct DebugLayout {
+    pub dir_off: u32,
+    pub dir_rva: u32,
+    pub dir_size: u32,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+pub struct DelayDllLayout {
+    pub dll_name: Vec<u8>,
+    pub import_indices: Vec<usize>,
+    pub desc_rva: u32,
+    pub module_handle_off: u32,
+    pub iat_off: u32,
+    pub int_off: u32,
+    pub tail_merge_off: u32,
+    pub tail_merge_rva: u32,
+}
+
+#[derive(Default)]
+pub struct DelayLayout {
+    pub rdata_off: u32,
+    pub rdata_size: u32,
+    pub rdata_bytes: Vec<u8>,
+    pub data_off: u32,
+    pub data_size: u32,
+    pub text_off: u32,
+    pub text_size: u32,
+    pub helper_sym_id: Option<SymbolId>,
+    pub dlls: Vec<DelayDllLayout>,
+}
+
+pub struct Context<E: Target> {
+    pub args: ParsedArgs,
+    pub objs: Vec<ObjectFile>,
+    pub imports: Vec<ImportMember>,
+    pub archives: Vec<ArchiveFile>,
+    pub symbols: SymbolTable,
+    pub output_sections: Vec<OutputSection>,
+    pub exports: Vec<ResolvedExport>,
+    pub resources: Vec<ResourceEntry>,
+    pub idata: IdataLayout,
+    pub edata: EdataLayout,
+    pub rsrc: RsrcLayout,
+    pub delay: DelayLayout,
+    pub guard: GuardLayout,
+    pub debug: DebugLayout,
+    pub reloc: RelocLayout,
+    pub mingw: MinGwLayout,
+    pub range_islands: Vec<RangeIsland>,
+    pub range_thunk_map: HashMap<(u32, u32, u32), u32>,
+    pub image_base: u64,
+    pub entry_sym: Option<SymbolId>,
+    pub entry_rva: u32,
+    pub base_of_code: u32,
+    pub size_of_code: u32,
+    pub size_of_initialized_data: u32,
+    pub size_of_uninitialized_data: u32,
+    pub size_of_headers: u32,
+    pub size_of_image: u32,
+    pub load_config_rva: u32,
+    pub load_config_size: u32,
+    pub tls_rva: u32,
+    pub tls_size: u32,
+    pub exception_rva: u32,
+    pub exception_size: u32,
+    pub timers: Timers,
+    _marker: PhantomData<E>,
+}
+
+impl<E: Target> Context<E> {
+    pub fn new(args: ParsedArgs) -> Self {
+        let image_base = args.image_base.unwrap_or(E::DEFAULT_IMAGE_BASE);
+        let timers = if args.verbose { Timers::new() } else { Timers::disabled() };
+        Self {
+            args,
+            objs: Vec::new(),
+            imports: Vec::new(),
+            archives: Vec::new(),
+            symbols: SymbolTable::default(),
+            output_sections: Vec::new(),
+            exports: Vec::new(),
+            resources: Vec::new(),
+            idata: IdataLayout::default(),
+            edata: EdataLayout::default(),
+            rsrc: RsrcLayout::default(),
+            delay: DelayLayout::default(),
+            guard: GuardLayout::default(),
+            debug: DebugLayout::default(),
+            reloc: RelocLayout::default(),
+            mingw: MinGwLayout::default(),
+            range_islands: Vec::new(),
+            range_thunk_map: HashMap::new(),
+            image_base,
+            entry_sym: None,
+            entry_rva: 0,
+            base_of_code: 0,
+            size_of_code: 0,
+            size_of_initialized_data: 0,
+            size_of_uninitialized_data: 0,
+            size_of_headers: 0,
+            size_of_image: 0,
+            load_config_rva: 0,
+            load_config_size: 0,
+            tls_rva: 0,
+            tls_size: 0,
+            exception_rva: 0,
+            exception_size: 0,
+            timers,
+            _marker: PhantomData,
+        }
+    }
+
+    pub fn timer(&self, name: &str) -> Timer {
+        self.timers.start(name)
+    }
+
+    pub fn resolved_output_path(&self) -> PathBuf {
+        if let Some(out) = &self.args.output {
+            return out.clone();
+        }
+        let stem = self
+            .args
+            .inputs
+            .first()
+            .and_then(|p| p.file_stem())
+            .unwrap_or_else(|| std::ffi::OsStr::new("a"));
+        let mut name = stem.to_os_string();
+        name.push(if self.args.dll { ".dll" } else { ".exe" });
+        PathBuf::from(name)
+    }
+}

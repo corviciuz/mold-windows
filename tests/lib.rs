@@ -8,6 +8,7 @@
 //! tests, which drive Apple's toolchain, run on macOS for the host, for
 //! x86_64 under Rosetta and on simulator devices (see macho.rs).
 
+pub mod coff;
 pub mod elf;
 #[cfg(target_os = "macos")]
 pub mod macho;
@@ -264,7 +265,7 @@ fn replace_file_link(source: &Path, destination: &Path) -> io::Result<()> {
 /// ld.lld on FreeBSD, so overriding only ld is not enough), and
 /// ld64.mold, the name under which mold acts as the Mach-O linker.
 fn prepare_work_dir(mold: &Path) -> io::Result<PathBuf> {
-    let mold = mold.canonicalize()?;
+    let mold = std::path::absolute(mold)?;
     let profile_dir = mold.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -273,7 +274,20 @@ fn prepare_work_dir(mold: &Path) -> io::Result<PathBuf> {
     })?;
     let work_dir = profile_dir.join("mold-test");
     fs::create_dir_all(&work_dir)?;
-    for name in ["mold", "ld", "ld.lld", "ld64.mold"] {
+    #[cfg(windows)]
+    const LINKER_NAMES: &[&str] = &[
+        "mold.exe",
+        "ld.exe",
+        "ld.lld.exe",
+        "ld64.mold.exe",
+        "lld-link.exe",
+        "mold-link.exe",
+        "link.exe",
+    ];
+    #[cfg(not(windows))]
+    const LINKER_NAMES: &[&str] =
+        &["mold", "ld", "ld.lld", "ld64.mold", "lld-link", "mold-link"];
+    for name in LINKER_NAMES {
         replace_file_link(&mold, &work_dir.join(name))?;
     }
     Ok(work_dir)
@@ -316,12 +330,62 @@ fn log_says_skipped(path: &Path) -> bool {
     })
 }
 
+#[cfg(windows)]
+fn find_windows_bash() -> PathBuf {
+    if let Some(bash) = env::var_os("MOLD_TEST_BASH").filter(|s| !s.is_empty()) {
+        return PathBuf::from(bash);
+    }
+    for candidate in [
+        r"D:\Programmezez\msys64\usr\bin\bash.exe",
+        r"C:\msys64\usr\bin\bash.exe",
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+    ] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return p.to_path_buf();
+        }
+    }
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            let dir_str = dir.to_string_lossy();
+            if dir_str.contains("System32") || dir_str.contains("WindowsApps") {
+                continue;
+            }
+            let p = dir.join("bash.exe");
+            if p.is_file() {
+                return p;
+            }
+        }
+    }
+    PathBuf::from("bash.exe")
+}
+
 fn run_process(root: &Path, job: &TestJob, timeout: Duration) -> Result<Outcome, String> {
     let log = File::create(&job.log)
         .map_err(|err| format!("cannot create {}: {err}", job.log.display()))?;
     let stderr =
         log.try_clone().map_err(|err| format!("cannot clone {}: {err}", job.log.display()))?;
+    #[cfg(not(windows))]
     let mut command = Command::new(&job.script);
+    #[cfg(windows)]
+    let mut command = if job.script.extension() == Some(OsStr::new("sh")) {
+        let bash = find_windows_bash();
+        let mut cmd = Command::new(&bash);
+        cmd.arg(job.script.to_string_lossy().replace('\\', "/"));
+        cmd.env("MSYS2_ARG_CONV_EXCL", "*");
+        if let Some(bash_dir) = bash.parent() {
+            let mut path = std::ffi::OsString::from(bash_dir);
+            if let Some(existing) = env::var_os("PATH") {
+                path.push(";");
+                path.push(existing);
+            }
+            cmd.env("PATH", path);
+        }
+        cmd
+    } else {
+        Command::new(&job.script)
+    };
     command.current_dir(root).stdout(Stdio::from(log)).stderr(Stdio::from(stderr));
     for (name, value) in &job.target.env {
         match value {

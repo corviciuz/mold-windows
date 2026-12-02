@@ -119,3 +119,147 @@ fn read_response_file(path: &Path, depth: usize, macho: bool) -> Vec<Cow<'static
     }
     expanded
 }
+
+/// Tokenizes a Windows-style command line or `.drectve` section where `\` is
+/// literal except in `\"` (and `\\"` -> `\"` per MSVC/LLVM Windows rules).
+pub fn tokenize_windows_args(data: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        while i < data.len() && (is_space(data[i]) || data[i] == 0) {
+            i += 1;
+        }
+        if i == data.len() {
+            break;
+        }
+        let mut tok = Vec::new();
+        let mut in_quote = false;
+        while i < data.len() {
+            let c = data[i];
+            if !in_quote && (is_space(c) || c == 0) {
+                break;
+            }
+            if c == b'\\' {
+                let mut slashes = 0;
+                while i + slashes < data.len() && data[i + slashes] == b'\\' {
+                    slashes += 1;
+                }
+                if i + slashes < data.len() && data[i + slashes] == b'"' {
+                    tok.extend(std::iter::repeat_n(b'\\', slashes / 2));
+                    if slashes % 2 == 1 {
+                        tok.push(b'"');
+                        i += slashes + 1;
+                    } else {
+                        i += slashes;
+                        in_quote = !in_quote;
+                        i += 1;
+                    }
+                } else {
+                    tok.extend(std::iter::repeat_n(b'\\', slashes));
+                    i += slashes;
+                }
+            } else if c == b'"' {
+                in_quote = !in_quote;
+                i += 1;
+            } else {
+                tok.push(c);
+                i += 1;
+            }
+        }
+        if in_quote {
+            return Err("premature end of input");
+        }
+        tokens.push(tok);
+    }
+    Ok(tokens)
+}
+
+/// Replaces `@file` arguments using Windows `link.exe` / `lld-link` response-file
+/// rules, including UTF-16 LE BOM and UTF-8 BOM decoding.
+pub fn expand_windows_response_files(argv: Vec<OsString>) -> Vec<Cow<'static, OsStr>> {
+    let mut args = Vec::new();
+    for arg in argv {
+        if let Some(path) = response_file(arg.as_encoded_bytes(), false) {
+            args.extend(read_windows_response_file(path, 1));
+        } else {
+            args.push(Cow::Owned(arg));
+        }
+    }
+    args
+}
+
+fn decode_windows_response_bytes<'a>(path: &Path, data: &'a [u8]) -> Cow<'a, [u8]> {
+    if let Some(rest) = data.strip_prefix(&[0xFF, 0xFE]) {
+        if rest.len() % 2 != 0 {
+            fatal!("{}: truncated UTF-16 LE response file", path.display());
+        }
+        let units: Vec<u16> =
+            rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let text = String::from_utf16(&units)
+            .unwrap_or_else(|_| fatal!("{}: invalid UTF-16 LE response file", path.display()));
+        Cow::Owned(text.into_bytes())
+    } else if let Some(rest) = data.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        Cow::Owned(rest.to_vec())
+    } else {
+        Cow::Borrowed(data)
+    }
+}
+
+fn read_windows_response_file(path: &Path, depth: usize) -> Vec<Cow<'static, OsStr>> {
+    if depth > 10 {
+        fatal!("{}: response file nesting too deep", path.display());
+    }
+    let mf = MappedFile::must_open(path);
+    mf.set_dependency(false);
+    let bytes = decode_windows_response_bytes(path, mf.data());
+    if bytes.contains(&0) {
+        fatal!("{}: response file contains a NUL byte", path.display());
+    }
+    let tokens = tokenize_windows_args(&bytes).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
+    let mut expanded = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        if let Some(nested) = response_file(&tok, false) {
+            expanded.extend(read_windows_response_file(nested, depth + 1));
+        } else {
+            let os = tok
+                .into_os_string()
+                .unwrap_or_else(|e| fatal!("invalid OS string: {}", display(e.as_bytes())));
+            expanded.push(Cow::Owned(os));
+        }
+    }
+    expanded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_response_file_supports_utf16le_and_backslashes() {
+        let dir = std::env::temp_dir().join(format!("mold-rsp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rsp = dir.join("flags.rsp");
+        let text = r#"/OUT:"C:\out dir\app.exe" C:\src\main.obj /SUBSYSTEM:CONSOLE"#;
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&rsp, bytes).unwrap();
+
+        let mut at_arg = OsString::from("@");
+        at_arg.push(&rsp);
+        let out = expand_windows_response_files(vec![OsString::from("lld-link"), at_arg]);
+        assert_eq!(
+            out.iter().map(|s| s.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            vec![
+                "lld-link",
+                r"/OUT:C:\out dir\app.exe",
+                r"C:\src\main.obj",
+                "/SUBSYSTEM:CONSOLE",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

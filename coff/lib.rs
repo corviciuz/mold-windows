@@ -1,0 +1,20 @@
+//! A high-performance PE/COFF linker.
+
+pub mod arch;
+pub mod archive;
+pub mod arm64;
+pub mod chunks;
+pub mod cmdline;
+pub mod context;
+pub mod def;
+pub mod driver;
+pub mod i386;
+pub mod implib;
+pub mod input_files;
+pub mod mingw;
+pub mod passes;
+pub mod pe;
+pub mod reader;
+pub mod rsrc;
+pub mod symbol;
+pub mod x86_64;

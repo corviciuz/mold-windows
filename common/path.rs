@@ -20,7 +20,7 @@ pub fn clean_path(path: &std::path::Path) -> std::path::PathBuf {
         match component {
             Component::CurDir => {}
             Component::ParentDir => match out.components().next_back() {
-                Some(Component::RootDir) => {}
+                Some(Component::RootDir | Component::Prefix(_)) => {}
                 None | Some(Component::ParentDir) => out.push(".."),
                 _ => {
                     out.pop();
@@ -32,19 +32,47 @@ pub fn clean_path(path: &std::path::Path) -> std::path::PathBuf {
     if out.as_os_str().is_empty() { PathBuf::from(".") } else { out }
 }
 
+/// Strips a leading root/prefix so `path` can be joined onto a `--chroot` or sysroot.
+pub fn strip_root_prefix(path: &std::path::Path) -> &std::path::Path {
+    use std::path::Component;
+    let mut comps = path.components();
+    while matches!(comps.clone().next(), Some(Component::Prefix(_) | Component::RootDir)) {
+        comps.next();
+    }
+    comps.as_path()
+}
+
+/// Returns true if `b` is a path separator on the host OS.
+#[inline]
+pub fn is_path_sep(b: u8) -> bool {
+    b == b'/' || (cfg!(windows) && b == b'\\')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn clean_paths() {
-        assert_eq!(path_clean("a/./b/../c"), "a/c");
-        assert_eq!(path_clean("/a/../.."), "/");
-        assert_eq!(path_clean("../a"), "../a");
-        assert_eq!(path_clean("../../a/b"), "../../a/b");
-        assert_eq!(path_clean("a/../../b"), "../b");
-        assert_eq!(path_clean("a/b/../../../c"), "../c");
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(path_clean("a/./b/../c"), format!("a{sep}c"));
+        assert_eq!(path_clean("/a/../.."), format!("{sep}"));
+        assert_eq!(path_clean("../a"), format!("..{sep}a"));
+        assert_eq!(path_clean("../../a/b"), format!("..{sep}..{sep}a{sep}b"));
+        assert_eq!(path_clean("a/../../b"), format!("..{sep}b"));
+        assert_eq!(path_clean("a/b/../../../c"), format!("..{sep}c"));
         assert_eq!(path_clean(".."), "..");
-        assert_eq!(path_clean("/.."), "/");
+        assert_eq!(path_clean("/.."), format!("{sep}"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clean_windows_paths() {
+        assert_eq!(path_clean(r"C:\a\.\b\..\c"), r"C:\a\c");
+        assert_eq!(path_clean(r"C:\a\..\.."), r"C:\");
+        assert_eq!(
+            strip_root_prefix(std::path::Path::new(r"C:\foo\bar")),
+            std::path::Path::new(r"foo\bar")
+        );
     }
 }

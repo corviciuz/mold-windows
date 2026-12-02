@@ -8,7 +8,9 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     let (cases, run) = ("tests/macho", mold_tests::macho::run);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let (cases, run) = ("tests/coff", mold_tests::coff::run);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let (cases, run) = ("tests/elf", mold_tests::elf::run);
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();

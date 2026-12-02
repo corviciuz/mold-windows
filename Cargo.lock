@@ -263,6 +263,7 @@ dependencies = [
 name = "mold"
 version = "3.0.0"
 dependencies = [
+ "mold-coff",
  "mold-elf",
  "mold-elf-arm32",
  "mold-elf-arm32be",
@@ -289,6 +290,13 @@ dependencies = [
  "mold-macho-x86_64",
  "mold-mimalloc",
  "mold-tests",
+]
+
+[[package]]
+name = "mold-coff"
+version = "3.0.0"
+dependencies = [
+ "mold-common",
 ]
 
 [[package]]

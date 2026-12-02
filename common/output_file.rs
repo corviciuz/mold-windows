@@ -13,12 +13,9 @@ use std::sync::Mutex;
 #[cfg(not(windows))]
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use memmap2::MmapMut;
-#[cfg(not(windows))]
-use memmap2::MmapOptions;
-
 use crate::error::strerror;
 use crate::fatal;
+use crate::sys::{self, FileMapping};
 
 /// The temporary file being written, removed on a fatal error.
 #[cfg(windows)]
@@ -118,7 +115,7 @@ enum Storage {
         file: File,
         // Empty files and a locked file awaiting resize have no mapping.
         // A mapping may reserve more address space than the file's `len`.
-        map: Option<MmapMut>,
+        map: Option<FileMapping>,
         len: usize,
     },
     Memory(Vec<u8>),
@@ -163,7 +160,7 @@ fn buffer_len(path: &Path, size: u64) -> usize {
     size as usize
 }
 
-fn map_file(file: &File, len: usize) -> io::Result<Option<MmapMut>> {
+fn map_file(file: &File, len: usize) -> io::Result<Option<FileMapping>> {
     if len == 0 {
         return Ok(None);
     }
@@ -172,15 +169,7 @@ fn map_file(file: &File, len: usize) -> io::Result<Option<MmapMut>> {
     // the mapping beyond the end of the file is not allowed, but growing
     // the file with ftruncate makes the tail of the mapping accessible
     // without any further mmap call.
-    //
-    // SAFETY: the file is private to this process until it's closed.
-    #[cfg(not(windows))]
-    let map = unsafe { MmapOptions::new().len(len * 2).map_mut(file) }
-        // If the address space is too tight, map just the file.
-        .or_else(|_| unsafe { MmapMut::map_mut(file) });
-    #[cfg(windows)]
-    let map = unsafe { MmapMut::map_mut(file) };
-    let mut map = map?;
+    let mut map = sys::map_file_rw_growable(file, len)?;
     // Enable transparent huge pages for a memory-mapped output file
     // when the target provides the required advice.
     // Linking a Chromium debug build is ~20% faster with this madvise call.
@@ -191,7 +180,7 @@ fn map_file(file: &File, len: usize) -> io::Result<Option<MmapMut>> {
     // it, the kernel backs the mapping with large folios and the
     // number of faults drops by an order of magnitude.
     // SAFETY: the range is the mapping; the advice is only a hint.
-    unsafe { crate::mem::madvise_hugepage(map.as_mut_ptr(), map.len()) };
+    unsafe { crate::mem::madvise_hugepage(map.as_mut_slice().as_mut_ptr(), map.len()) };
     Ok(Some(map))
 }
 
@@ -200,7 +189,7 @@ impl OutputFile {
     fn publish_output_buffer(&self) {
         match &self.storage {
             Storage::File { map: Some(map), len, .. } => {
-                set_output_buffer_range(map.as_ptr() as usize, *len);
+                set_output_buffer_range(map.as_slice().as_ptr() as usize, *len);
             }
             _ => set_output_buffer_range(0, 0),
         }
@@ -271,7 +260,7 @@ impl OutputFile {
                 .write(true)
                 .create(true)
                 .truncate(true)
-                .open(&tmp)
+                .open(sys::to_long_path(&tmp))
                 .unwrap_or_else(|e| fatal!("cannot open {}: {}", tmp.display(), strerror(&e)))
         });
         set_tmpfile(Some(&tmp));
@@ -353,7 +342,7 @@ impl OutputFile {
 
     pub fn buf(&mut self) -> &mut [u8] {
         match &mut self.storage {
-            Storage::File { map: Some(map), len, .. } => &mut map[..*len],
+            Storage::File { map: Some(map), len, .. } => &mut map.as_mut_slice()[..*len],
             Storage::File { map: None, .. } => &mut [],
             Storage::Memory(vec) => &mut vec[..],
         }
@@ -450,15 +439,7 @@ impl OutputFile {
             }
         };
         if let Some(tmp) = self.tmp_path {
-            // If an output file already exists, open it and then remove it.
-            // This is the fastest way to unlink a file, as it does not make the
-            // system immediately release disk blocks occupied by the file.
-            // The descriptor is kept until the process exits.
-            if let Ok(old) = File::open(&self.path) {
-                let _ = std::fs::remove_file(&self.path);
-                std::mem::forget(old);
-            }
-            std::fs::rename(&tmp, &self.path).unwrap_or_else(|e| {
+            sys::replace_file(&tmp, &self.path).unwrap_or_else(|e| {
                 fatal!(
                     "cannot rename {} to {}: {}",
                     tmp.display(),

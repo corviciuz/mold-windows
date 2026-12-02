@@ -8,11 +8,8 @@
 //! contents.
 
 use std::borrow::Cow;
-use std::fs::File;
 use std::io::{self, Read};
 use std::ops::Range;
-#[cfg(not(windows))]
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,7 +21,8 @@ use crate::error::strerror;
 use crate::fatal;
 use crate::mem::leak;
 use crate::parallel::SyncUnsafeCell;
-use crate::path::clean_path;
+use crate::path::{clean_path, strip_root_prefix};
+use crate::sys::{self, FileId};
 
 /// All files opened during this link.
 static FILE_POOL: Mutex<Vec<&'static MappedFile>> = Mutex::new(Vec::new());
@@ -32,10 +30,8 @@ static FILE_POOL: Mutex<Vec<&'static MappedFile>> = Mutex::new(Vec::new());
 /// The files that are memory-mapped, for [`drop_mappings`].
 static MMAPPED_FILES: Mutex<Vec<&'static MappedFile>> = Mutex::new(Vec::new());
 
-/// The device and inode numbers of the memory-mapped files, for
-/// [`is_mmapped`].
-#[cfg(not(windows))]
-static MMAPPED_INODES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// The file IDs of the memory-mapped files, for [`is_mmapped`].
+static MMAPPED_INODES: Mutex<Vec<FileId>> = Mutex::new(Vec::new());
 
 /// Returns all files opened during this link, sorted by name. Input
 /// files are opened in parallel, so the order in which they were opened
@@ -73,16 +69,8 @@ pub fn drop_mappings() {
 /// Returns true if the file at `path` is memory-mapped as an input. Such a
 /// file must not be written in place, because a private mapping reflects
 /// changes to the file in the pages it has not copied yet.
-#[cfg(not(windows))]
 pub fn is_mmapped(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .is_ok_and(|m| MMAPPED_INODES.lock().unwrap().contains(&(m.dev(), m.ino())))
-}
-
-/// Output files are never written in place on Windows.
-#[cfg(windows)]
-pub fn is_mmapped(_path: &Path) -> bool {
-    false
+    sys::path_file_id(path).is_ok_and(|id| MMAPPED_INODES.lock().unwrap().contains(&id))
 }
 
 // Files up to this size are read into malloc'ed memory rather than
@@ -126,12 +114,11 @@ pub struct MappedFile {
 
 impl MappedFile {
     fn open_impl(path: &Path) -> io::Result<&'static Self> {
-        let file = File::open(path)?;
+        let (file, size) = sys::open_for_read(path)?;
 
         let display = path.display();
         let metadata =
             file.metadata().unwrap_or_else(|e| fatal!("{display}: fstat failed: {}", strerror(&e)));
-        let size = metadata.len();
 
         // True if `data` is a memory mapping of the file rather than a copy of
         // its contents in anonymous memory.
@@ -158,10 +145,10 @@ impl MappedFile {
             // linker runs.
             let map_len = usize::try_from(size)
                 .unwrap_or_else(|_| fatal!("{display}: file is too large to map"));
-            let map = unsafe { memmap2::MmapOptions::new().len(map_len).map_copy(&file) }
+            let map = sys::map_file_copy(&file, map_len)
                 .unwrap_or_else(|e| fatal!("{display}: mmap failed: {}", strerror(&e)));
             is_mmapped = true;
-            SyncUnsafeCell::from_mut(Box::leak(Box::new(map)).as_mut())
+            SyncUnsafeCell::from_mut(Box::leak(Box::new(map)).as_mut_slice())
         };
 
         let mf = leak(Self {
@@ -175,8 +162,9 @@ impl MappedFile {
         FILE_POOL.lock().unwrap().push(mf);
         if is_mmapped {
             MMAPPED_FILES.lock().unwrap().push(mf);
-            #[cfg(not(windows))]
-            MMAPPED_INODES.lock().unwrap().push((metadata.dev(), metadata.ino()));
+            if let Ok(id) = sys::file_id(&file, path) {
+                MMAPPED_INODES.lock().unwrap().push(id);
+            }
         }
         Ok(mf)
     }
@@ -289,7 +277,8 @@ impl MappedFile {
 
 pub fn apply_chroot<'a>(chroot: &Path, path: &'a Path) -> Cow<'a, Path> {
     if path.is_absolute() && !chroot.as_os_str().is_empty() {
-        Cow::Owned(chroot.join(clean_path(path).strip_prefix("/").unwrap_or(path)))
+        let cleaned = clean_path(path);
+        Cow::Owned(chroot.join(strip_root_prefix(&cleaned)))
     } else {
         Cow::Borrowed(path)
     }

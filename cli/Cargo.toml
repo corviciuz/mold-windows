@@ -45,6 +45,7 @@ mold-elf-loongarch32 = { workspace = true, optional = true }
 mold-macho.workspace = true
 mold-macho-arm64 = { workspace = true, optional = true }
 mold-macho-x86_64 = { workspace = true, optional = true }
+mold-coff.workspace = true
 
 [dev-dependencies]
 mold-tests = { path = "../tests" }

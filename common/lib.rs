@@ -25,6 +25,7 @@ pub mod record;
 pub mod response_file;
 pub mod siphash;
 pub mod subprocess;
+pub mod sys;
 pub mod tar;
 pub mod worker_local;
 

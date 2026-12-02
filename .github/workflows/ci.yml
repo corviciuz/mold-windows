@@ -154,7 +154,16 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
-    - run: cargo build --locked -p mold --no-default-features --features x86_64,macho-x86_64
+    - name: install LLVM
+      run: choco install llvm --no-progress
+    - name: add LLVM and Git Bash to PATH
+      shell: pwsh
+      run: |
+        Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+        Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\Git\bin'
+    - run: cargo build --release --locked -p mold --no-default-features --features x86_64,macho-x86_64
+    - run: cargo test --locked -p mold-common -p mold-coff --lib
+    - run: cargo test --locked -p mold --no-default-features --features x86_64,macho-x86_64 --test integration
 
   build-msys:
     runs-on: windows-latest

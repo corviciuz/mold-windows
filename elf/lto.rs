@@ -554,56 +554,6 @@ unsafe extern "C" fn get_api_version(
     LAPI_V0
 }
 
-#[cfg(windows)]
-#[link(name = "dl")]
-unsafe extern "C" {
-    fn dlerror() -> *mut c_char;
-    fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
-}
-
-#[cfg(not(windows))]
-unsafe fn dynamic_error() -> *mut c_char {
-    unsafe { libc::dlerror() }
-}
-
-#[cfg(windows)]
-unsafe fn dynamic_error() -> *mut c_char {
-    unsafe { dlerror() }
-}
-
-#[cfg(not(windows))]
-unsafe fn dynamic_open(path: *const c_char) -> *mut c_void {
-    unsafe { libc::dlopen(path, libc::RTLD_NOW | libc::RTLD_LOCAL) }
-}
-
-#[cfg(windows)]
-unsafe fn dynamic_open(path: *const c_char) -> *mut c_void {
-    unsafe { dlopen(path, 0) }
-}
-
-#[cfg(not(windows))]
-unsafe fn dynamic_symbol(handle: *mut c_void, name: *const c_char) -> *mut c_void {
-    unsafe { libc::dlsym(handle, name) }
-}
-
-#[cfg(windows)]
-unsafe fn dynamic_symbol(handle: *mut c_void, name: *const c_char) -> *mut c_void {
-    unsafe { dlsym(handle, name) }
-}
-
-fn dlerror_string() -> String {
-    // SAFETY: dlerror returns a static string or null.
-    unsafe {
-        let err = dynamic_error();
-        if err.is_null() {
-            String::new()
-        } else {
-            CStr::from_ptr(err).to_string_lossy().into_owned()
-        }
-    }
-}
-
 /// dlopen the linker plugin file
 fn load_plugin<E: Target>(ctx: &Context<E>) {
     // The file reader claims IR files serially in the command line order.
@@ -611,18 +561,17 @@ fn load_plugin<E: Target>(ctx: &Context<E>) {
         return;
     }
     let path = CString::new(ctx.args.plugin.as_os_str().as_encoded_bytes()).unwrap();
-    // SAFETY: plain dlopen/dlsym calls.
-    let onload: OnloadFn = unsafe {
-        let handle = dynamic_open(path.as_ptr());
-        if handle.is_null() {
-            fatal!("could not open plugin file: {}", dlerror_string());
-        }
-        let onload = dynamic_symbol(handle, c"onload".as_ptr());
-        if onload.is_null() {
-            fatal!("failed to load plugin {}: {}", ctx.args.plugin.display(), dlerror_string());
-        }
-        std::mem::transmute::<*mut c_void, OnloadFn>(onload)
-    };
+    let lib = mold_common::sys::DynamicLibrary::open(&path)
+        .unwrap_or_else(|err| fatal!("could not open plugin file: {err}"));
+    let onload = lib.symbol(c"onload").unwrap_or_else(|| {
+        fatal!(
+            "failed to load plugin {}: {}",
+            ctx.args.plugin.display(),
+            mold_common::sys::DynamicLibrary::last_error()
+        )
+    });
+    // SAFETY: `onload` is the LTO plugin entry point matching `OnloadFn`.
+    let onload: OnloadFn = unsafe { std::mem::transmute::<*mut c_void, OnloadFn>(onload) };
 
     // Strings in the transfer vector must outlive the plugin.
     let cstr = |s: &[u8]| CString::new(s).unwrap().into_raw() as *const c_void;
@@ -824,20 +773,21 @@ fn restart_process<E: Target>(ctx: &Context<E>) -> ! {
         let _ = std::env::set_current_dir(dir);
     }
     #[cfg(not(windows))]
-    let err = std::process::Command::new(path).args(&args[1..]).exec();
+    {
+        let err = std::process::Command::new(path).args(&args[1..]).exec();
+        eprintln!("mold: execv failed: {}", strerror(&err));
+        std::process::exit(1);
+    }
     #[cfg(windows)]
-    let err = {
-        let path = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-        let args: Vec<CString> =
-            args.iter().map(|arg| CString::new(arg.as_encoded_bytes()).unwrap()).collect();
-        let mut argv: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
-        argv.push(ptr::null());
-        // SAFETY: path and every argument are NUL-terminated and argv ends in null.
-        unsafe { libc::execv(path.as_ptr(), argv.as_ptr()) };
-        std::io::Error::last_os_error()
-    };
-    eprintln!("mold: execv failed: {}", strerror(&err));
-    std::process::exit(1);
+    {
+        match std::process::Command::new(path).args(&args[1..]).status() {
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(err) => {
+                eprintln!("mold: restart failed: {}", strerror(&err));
+                std::process::exit(1);
+            }
+        }
+    }
 }
 
 // Entry point

@@ -134,13 +134,7 @@ pub fn exit_after_cleanup(status: i32) -> ! {
     crate::output_file::cleanup();
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
-    // SAFETY: `_exit` only terminates the process.
-    #[cfg(not(windows))]
-    unsafe {
-        libc::_exit(status)
-    }
-    #[cfg(windows)]
-    std::process::exit(status)
+    crate::sys::exit_immediate(status)
 }
 
 /// Makes a panic remove a partially-written output file, as a fatal error

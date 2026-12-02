@@ -1,0 +1,393 @@
+use std::ffi::{CStr, OsStr, c_void};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Path, PathBuf};
+
+type Handle = *mut c_void;
+type Dword = u32;
+type Bool = i32;
+
+const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+
+const GENERIC_READ: Dword = 0x8000_0000;
+const FILE_SHARE_READ: Dword = 0x0000_0001;
+const FILE_SHARE_WRITE: Dword = 0x0000_0002;
+const FILE_SHARE_DELETE: Dword = 0x0000_0004;
+const OPEN_EXISTING: Dword = 3;
+const FILE_ATTRIBUTE_READONLY: Dword = 0x0000_0001;
+const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
+const INVALID_FILE_ATTRIBUTES: Dword = u32::MAX;
+
+const PAGE_READWRITE: Dword = 0x0000_0004;
+const PAGE_WRITECOPY: Dword = 0x0000_0008;
+const FILE_MAP_ALL_ACCESS: Dword = 0x000F_001F;
+const FILE_MAP_COPY: Dword = 0x0000_0001;
+
+const MEM_COMMIT: Dword = 0x0000_1000;
+const MEM_RESERVE: Dword = 0x0000_2000;
+const MEM_RELEASE: Dword = 0x0000_8000;
+
+const MOVEFILE_REPLACE_EXISTING: Dword = 0x0000_0001;
+const MOVEFILE_WRITE_THROUGH: Dword = 0x0000_0008;
+
+#[repr(C)]
+#[derive(Default)]
+struct FileTime {
+    low: Dword,
+    high: Dword,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ByHandleFileInformation {
+    file_attributes: Dword,
+    creation_time: FileTime,
+    last_access_time: FileTime,
+    last_write_time: FileTime,
+    volume_serial_number: Dword,
+    file_size_high: Dword,
+    file_size_low: Dword,
+    number_of_links: Dword,
+    file_index_high: Dword,
+    file_index_low: Dword,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateFileW(
+        file_name: *const u16,
+        desired_access: Dword,
+        share_mode: Dword,
+        security_attributes: *mut c_void,
+        creation_disposition: Dword,
+        flags_and_attributes: Dword,
+        template_file: Handle,
+    ) -> Handle;
+    fn CreateFileMappingW(
+        file: Handle,
+        attributes: *mut c_void,
+        protect: Dword,
+        max_size_high: Dword,
+        max_size_low: Dword,
+        name: *const u16,
+    ) -> Handle;
+    fn MapViewOfFile(
+        file_mapping_object: Handle,
+        desired_access: Dword,
+        file_offset_high: Dword,
+        file_offset_low: Dword,
+        number_of_bytes_to_map: usize,
+    ) -> *mut c_void;
+    fn UnmapViewOfFile(base_address: *const c_void) -> Bool;
+    fn CloseHandle(object: Handle) -> Bool;
+    fn GetFileSizeEx(file: Handle, file_size: *mut i64) -> Bool;
+    fn GetFileInformationByHandle(
+        file: Handle,
+        file_information: *mut ByHandleFileInformation,
+    ) -> Bool;
+    fn GetFileAttributesW(file_name: *const u16) -> Dword;
+    fn SetFileAttributesW(file_name: *const u16, file_attributes: Dword) -> Bool;
+    fn MoveFileExW(existing_file_name: *const u16, new_file_name: *const u16, flags: Dword)
+    -> Bool;
+    fn VirtualAlloc(
+        address: *mut c_void,
+        size: usize,
+        allocation_type: Dword,
+        protect: Dword,
+    ) -> *mut c_void;
+    fn VirtualFree(address: *mut c_void, size: usize, free_type: Dword) -> Bool;
+    fn GetCurrentProcess() -> Handle;
+    fn GetProcessTimes(
+        process: Handle,
+        creation: *mut FileTime,
+        exit: *mut FileTime,
+        kernel: *mut FileTime,
+        user: *mut FileTime,
+    ) -> Bool;
+    fn LoadLibraryA(lib_file_name: *const i8) -> Handle;
+    fn GetProcAddress(module: Handle, proc_name: *const i8) -> *mut c_void;
+}
+
+/// Unique file identity `(volume_serial, file_index_high, file_index_low)`.
+pub type FileId = (u32, u32, u32);
+
+/// Memory-mapped view backed by `CreateFileMappingW` + `MapViewOfFile`.
+pub struct FileMapping {
+    ptr: *mut u8,
+    len: usize,
+    mapping: Handle,
+}
+
+// SAFETY: the mapped view is either process-private copy-on-write or exclusively
+// owned by `OutputFile` until closed.
+unsafe impl Send for FileMapping {}
+unsafe impl Sync for FileMapping {}
+
+impl FileMapping {
+    pub fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for FileMapping {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { UnmapViewOfFile(self.ptr.cast()) };
+        }
+        if !self.mapping.is_null() {
+            unsafe { CloseHandle(self.mapping) };
+        }
+    }
+}
+
+/// Converts a Windows path to an extended-length `\\?\` path when it nears `MAX_PATH`.
+pub fn to_long_path(path: &Path) -> PathBuf {
+    let raw = path.as_os_str().to_string_lossy();
+    if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") || raw.len() < 248 {
+        return path.to_path_buf();
+    }
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let abs_str = abs.as_os_str().to_string_lossy();
+    if abs_str.starts_with(r"\\?\") {
+        abs
+    } else if let Some(unc) = abs_str.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{unc}"))
+    } else {
+        PathBuf::from(format!(r"\\?\{abs_str}"))
+    }
+}
+
+fn to_wide_nul(path: &Path) -> Vec<u16> {
+    let long = to_long_path(path);
+    long.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+pub fn open_for_read(path: &Path) -> io::Result<(File, u64)> {
+    let wide = to_wide_nul(path);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `handle` is an owned Win32 file handle.
+    let file = unsafe { File::from_raw_handle(handle.cast()) };
+    let mut size = 0i64;
+    if unsafe { GetFileSizeEx(handle, &raw mut size) } == 0 {
+        let md = file.metadata()?;
+        return Ok((file, md.len()));
+    }
+    Ok((file, size as u64))
+}
+
+pub fn open_for_rw(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(to_long_path(path))
+}
+
+fn map_view(file: &File, len: usize, protect: Dword, access: Dword) -> io::Result<FileMapping> {
+    if len == 0 {
+        return Ok(FileMapping { ptr: std::ptr::null_mut(), len: 0, mapping: std::ptr::null_mut() });
+    }
+    let handle = file.as_raw_handle().cast();
+    let max_high = ((len as u64) >> 32) as Dword;
+    let max_low = (len as u64 & 0xFFFF_FFFF) as Dword;
+    let mapping = unsafe {
+        CreateFileMappingW(handle, std::ptr::null_mut(), protect, max_high, max_low, std::ptr::null())
+    };
+    if mapping.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let ptr = unsafe { MapViewOfFile(mapping, access, 0, 0, len) };
+    if ptr.is_null() {
+        let err = io::Error::last_os_error();
+        unsafe { CloseHandle(mapping) };
+        return Err(err);
+    }
+    Ok(FileMapping { ptr: ptr.cast(), len, mapping })
+}
+
+pub fn map_file_copy(file: &File, len: usize) -> io::Result<FileMapping> {
+    map_view(file, len, PAGE_WRITECOPY, FILE_MAP_COPY)
+}
+
+pub fn map_file_rw(file: &File, len: usize) -> io::Result<FileMapping> {
+    map_view(file, len, PAGE_READWRITE, FILE_MAP_ALL_ACCESS)
+}
+
+pub fn map_file_rw_growable(file: &File, len: usize) -> io::Result<FileMapping> {
+    map_file_rw(file, len)
+}
+
+pub fn file_id(file: &File, _path: &Path) -> io::Result<FileId> {
+    let mut info = ByHandleFileInformation::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &raw mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.volume_serial_number, info.file_index_high, info.file_index_low))
+}
+
+pub fn path_file_id(path: &Path) -> io::Result<FileId> {
+    let (file, _) = open_for_read(path)?;
+    file_id(&file, path)
+}
+
+pub fn replace_file(tmp: &Path, dest: &Path) -> io::Result<()> {
+    let tmp_w = to_wide_nul(tmp);
+    let dest_w = to_wide_nul(dest);
+
+    let attrs = unsafe { GetFileAttributesW(dest_w.as_ptr()) };
+    if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
+        unsafe { SetFileAttributesW(dest_w.as_ptr(), attrs & !FILE_ATTRIBUTE_READONLY) };
+    }
+
+    if unsafe {
+        MoveFileExW(
+            tmp_w.as_ptr(),
+            dest_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } != 0
+    {
+        return Ok(());
+    }
+
+    // If an in-use executable/DLL prevents direct replacement, rename it aside
+    // before moving the new output into place.
+    let err = io::Error::last_os_error();
+    let backup = dest.with_extension(format!("mold-old-{}", std::process::id()));
+    let backup_w = to_wide_nul(&backup);
+    if unsafe { MoveFileExW(dest_w.as_ptr(), backup_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) } != 0
+        && unsafe {
+            MoveFileExW(
+                tmp_w.as_ptr(),
+                dest_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } != 0
+    {
+        let _ = std::fs::remove_file(&backup);
+        return Ok(());
+    }
+    Err(err)
+}
+
+pub fn find_file(dir: &Path, name: &OsStr) -> Option<PathBuf> {
+    let exact = dir.join(name);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let target = name.to_str()?;
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        if fname.to_str().is_some_and(|s| s.eq_ignore_ascii_case(target)) && entry.path().is_file()
+        {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+pub fn alloc_zeroed_pages(bufsize: usize) -> io::Result<*mut u8> {
+    if bufsize == 0 {
+        return Ok(std::ptr::NonNull::dangling().as_ptr());
+    }
+    let ptr = unsafe { VirtualAlloc(std::ptr::null_mut(), bufsize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+    if ptr.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(ptr.cast())
+}
+
+/// # Safety
+///
+/// `ptr` must have been returned by [`alloc_zeroed_pages`].
+pub unsafe fn free_pages(ptr: *mut u8, bufsize: usize) {
+    if bufsize != 0 && !ptr.is_null() {
+        unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
+    }
+}
+
+pub fn process_cpu_times() -> (f64, f64) {
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        );
+    }
+    let to_secs = |time: FileTime| {
+        let ticks = (u64::from(time.high) << 32) | u64::from(time.low);
+        ticks as f64 / 10_000_000.0
+    };
+    (to_secs(user), to_secs(kernel))
+}
+
+pub fn exit_immediate(status: i32) -> ! {
+    std::process::exit(status)
+}
+
+pub struct DynamicLibrary {
+    handle: Handle,
+}
+
+unsafe impl Send for DynamicLibrary {}
+unsafe impl Sync for DynamicLibrary {}
+
+impl DynamicLibrary {
+    pub fn open(path: &CStr) -> Result<Self, String> {
+        let handle = unsafe { LoadLibraryA(path.as_ptr()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        Ok(Self { handle })
+    }
+
+    pub fn symbol(&self, name: &CStr) -> Option<*mut c_void> {
+        let sym = unsafe { GetProcAddress(self.handle, name.as_ptr()) };
+        (!sym.is_null()).then_some(sym)
+    }
+
+    pub fn last_error() -> String {
+        io::Error::last_os_error().to_string()
+    }
+}

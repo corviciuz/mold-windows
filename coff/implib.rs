@@ -1,0 +1,294 @@
+//! Short-import library (`.lib` / `.dll.a`) archive generator for PE/COFF.
+
+use std::path::Path;
+
+use mold_common::bits::align_to;
+use mold_common::output_file::OutputFile;
+
+use crate::arch::Target;
+use crate::context::Context;
+use crate::pe::*;
+
+fn push_ar_header(out: &mut Vec<u8>, raw_name: &[u8], body_len: usize) {
+    let mut hdr = [b' '; 60];
+    let nlen = raw_name.len().min(16);
+    hdr[..nlen].copy_from_slice(&raw_name[..nlen]);
+    hdr[16] = b'0'; // mtime
+    hdr[28] = b'0'; // uid
+    hdr[34] = b'0'; // gid
+    hdr[40..46].copy_from_slice(b"100644");
+    let sz_str = body_len.to_string();
+    let sz_bytes = sz_str.as_bytes();
+    hdr[48..48 + sz_bytes.len().min(10)].copy_from_slice(&sz_bytes[..sz_bytes.len().min(10)]);
+    hdr[58] = b'`';
+    hdr[59] = b'\n';
+    out.extend_from_slice(&hdr);
+}
+
+fn align2_pad(out: &mut Vec<u8>) {
+    if out.len() % 2 != 0 {
+        out.push(b'\n');
+    }
+}
+
+pub fn build_implib_bytes<E: Target>(ctx: &Context<E>) -> Vec<u8> {
+    let dll_path = ctx.resolved_output_path();
+    let dll_name = dll_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "a.dll".to_owned());
+
+    let exports: Vec<_> = ctx.exports.iter().filter(|e| !e.private).collect();
+    if exports.is_empty() {
+        return Vec::new();
+    }
+
+    let mut short_raw_name = format!("{dll_name}/");
+    let mut longnames_body: Option<Vec<u8>> = None;
+    if short_raw_name.len() > 16 {
+        let mut ln = Vec::with_capacity(dll_name.len() + 2);
+        ln.extend_from_slice(dll_name.as_bytes());
+        ln.extend_from_slice(b"/\n");
+        longnames_body = Some(ln);
+        short_raw_name = "/0".to_owned();
+    }
+
+    let mut member_bodies: Vec<Vec<u8>> = Vec::with_capacity(exports.len());
+    // Collect `(symbol_name, member_idx_0based)` for linker symbol tables.
+    let mut syms: Vec<(Vec<u8>, usize)> = Vec::with_capacity(exports.len() * 2);
+
+    for (idx, exp) in exports.iter().enumerate() {
+        let def_sym_name = exp
+            .sym_id
+            .map(|id| String::from_utf8_lossy(ctx.symbols.syms[id as usize].name).into_owned());
+        let (sym_name, name_type) = if exp.noname {
+            let s = def_sym_name.unwrap_or_else(|| {
+                if !E::IS_64
+                    && !exp.name.starts_with('_')
+                    && !exp.name.starts_with('@')
+                    && !exp.name.starts_with('?')
+                {
+                    format!("_{}", exp.name)
+                } else {
+                    exp.name.clone()
+                }
+            });
+            (s, IMPORT_ORDINAL)
+        } else if !E::IS_64 {
+            match def_sym_name {
+                Some(s)
+                    if s.strip_prefix('_')
+                        .or_else(|| s.strip_prefix('@'))
+                        .or_else(|| s.strip_prefix('?'))
+                        == Some(exp.name.as_str()) =>
+                {
+                    (s, IMPORT_NAME_NOPREFIX)
+                }
+                Some(s)
+                    if s.strip_prefix('_').and_then(|r| r.split('@').next())
+                        == Some(exp.name.as_str()) =>
+                {
+                    (s, IMPORT_NAME_UNDECORATE)
+                }
+                Some(s) if s == exp.name => (s, IMPORT_NAME),
+                _ if !exp.name.starts_with('_')
+                    && !exp.name.starts_with('@')
+                    && !exp.name.starts_with('?') =>
+                {
+                    (format!("_{}", exp.name), IMPORT_NAME_NOPREFIX)
+                }
+                _ => (exp.name.clone(), IMPORT_NAME),
+            }
+        } else {
+            (exp.name.clone(), IMPORT_NAME)
+        };
+
+        let mut body = Vec::with_capacity(20 + sym_name.len() + dll_name.len() + 2);
+        let imp_type = if exp.data { IMPORT_DATA } else { IMPORT_CODE };
+        let flags = (imp_type & 0b11) | ((name_type & 0b111) << 2);
+        let ord_or_hint = if exp.noname { exp.ordinal } else { 0 };
+        let payload_len = sym_name.len() + 1 + dll_name.len() + 1;
+
+        body.extend_from_slice(&0u16.to_le_bytes()); // sig1 = IMAGE_FILE_MACHINE_UNKNOWN
+        body.extend_from_slice(&0xFFFFu16.to_le_bytes()); // sig2
+        body.extend_from_slice(&0u16.to_le_bytes()); // version = 0 (short import)
+        body.extend_from_slice(&E::MACHINE.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes()); // timestamp
+        body.extend_from_slice(&(payload_len as u32).to_le_bytes());
+        body.extend_from_slice(&ord_or_hint.to_le_bytes());
+        body.extend_from_slice(&flags.to_le_bytes());
+        body.extend_from_slice(sym_name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(dll_name.as_bytes());
+        body.push(0);
+
+        member_bodies.push(body);
+
+        let mut imp_sym = Vec::with_capacity(6 + sym_name.len());
+        imp_sym.extend_from_slice(b"__imp_");
+        imp_sym.extend_from_slice(sym_name.as_bytes());
+        syms.push((imp_sym, idx));
+        if !exp.data {
+            syms.push((sym_name.into_bytes(), idx));
+        }
+    }
+
+    syms.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let nmembers = member_bodies.len();
+    let nsyms = syms.len();
+    let strtab_size: usize = syms.iter().map(|(s, _)| s.len() + 1).sum();
+
+    let first_size = 4 + nsyms * 4 + strtab_size;
+    let second_size = 4 + nmembers * 4 + 4 + nsyms * 2 + strtab_size;
+
+    let mut cur_off = 8usize; // "!<arch>\n"
+    cur_off += 60 + align_to(first_size as u64, 2) as usize;
+    cur_off += 60 + align_to(second_size as u64, 2) as usize;
+    if let Some(ln) = &longnames_body {
+        cur_off += 60 + align_to(ln.len() as u64, 2) as usize;
+    }
+
+    let mut member_offsets = Vec::with_capacity(nmembers);
+    for body in &member_bodies {
+        member_offsets.push(cur_off);
+        cur_off += 60 + align_to(body.len() as u64, 2) as usize;
+    }
+
+    let mut out = Vec::with_capacity(cur_off);
+    out.extend_from_slice(b"!<arch>\n");
+
+    // 1st linker member (big-endian counts and offsets).
+    push_ar_header(&mut out, b"/               ", first_size);
+    out.extend_from_slice(&(nsyms as u32).to_be_bytes());
+    for &(_, m_idx) in &syms {
+        out.extend_from_slice(&(member_offsets[m_idx] as u32).to_be_bytes());
+    }
+    for (s, _) in &syms {
+        out.extend_from_slice(s);
+        out.push(0);
+    }
+    align2_pad(&mut out);
+
+    // 2nd linker member (little-endian member table + 1-based member indices).
+    push_ar_header(&mut out, b"/               ", second_size);
+    out.extend_from_slice(&(nmembers as u32).to_le_bytes());
+    for &off in &member_offsets {
+        out.extend_from_slice(&(off as u32).to_le_bytes());
+    }
+    out.extend_from_slice(&(nsyms as u32).to_le_bytes());
+    for &(_, m_idx) in &syms {
+        out.extend_from_slice(&((m_idx + 1) as u16).to_le_bytes());
+    }
+    for (s, _) in &syms {
+        out.extend_from_slice(s);
+        out.push(0);
+    }
+    align2_pad(&mut out);
+
+    if let Some(ln) = &longnames_body {
+        push_ar_header(&mut out, b"//              ", ln.len());
+        out.extend_from_slice(ln);
+        align2_pad(&mut out);
+    }
+
+    let raw_bytes = short_raw_name.as_bytes();
+    for body in &member_bodies {
+        push_ar_header(&mut out, raw_bytes, body.len());
+        out.extend_from_slice(body);
+        align2_pad(&mut out);
+    }
+
+    out
+}
+
+pub fn write_implib<E: Target>(ctx: &Context<E>, path: &Path) {
+    let bytes = build_implib_bytes(ctx);
+    if bytes.is_empty() {
+        return;
+    }
+    let mut out = OutputFile::open(path, bytes.len() as u64, 0o644, false, false);
+    out.buf().copy_from_slice(&bytes);
+    out.close();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::ArchiveFile;
+    use crate::context::ResolvedExport;
+    use crate::input_files::{FileKind, identify_file, parse_import_object};
+    use crate::x86_64::X86_64;
+    use mold_common::mapped_file::MappedFile;
+
+    #[test]
+    fn builds_valid_parseable_import_library() {
+        let mut args = crate::cmdline::ParsedArgs::default();
+        args.dll = true;
+        args.output = Some("mytest.dll".into());
+        let mut ctx = Context::<X86_64>::new(args);
+        ctx.exports = vec![
+            ResolvedExport {
+                name: "fn_pub".to_owned(),
+                sym_id: None,
+                forward_to: None,
+                ordinal: 1,
+                noname: false,
+                data: false,
+                private: false,
+            },
+            ResolvedExport {
+                name: "fn_ord".to_owned(),
+                sym_id: None,
+                forward_to: None,
+                ordinal: 5,
+                noname: true,
+                data: false,
+                private: false,
+            },
+            ResolvedExport {
+                name: "g_data".to_owned(),
+                sym_id: None,
+                forward_to: None,
+                ordinal: 6,
+                noname: false,
+                data: true,
+                private: false,
+            },
+            ResolvedExport {
+                name: "fn_secret".to_owned(),
+                sym_id: None,
+                forward_to: None,
+                ordinal: 7,
+                noname: false,
+                data: false,
+                private: true,
+            },
+        ];
+
+        let dir = std::env::temp_dir().join("mold_implib_unit_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("mytest.lib");
+        write_implib(&ctx, &p);
+
+        let mf = MappedFile::must_open(&p);
+        let ar = ArchiveFile::parse(mf);
+        assert!(ar.lookup(b"fn_pub").is_some());
+        assert!(ar.lookup(b"__imp_fn_pub").is_some());
+        assert!(ar.lookup(b"fn_ord").is_some());
+        assert!(ar.lookup(b"__imp_fn_ord").is_some());
+        assert!(ar.lookup(b"__imp_g_data").is_some());
+        assert!(ar.lookup(b"g_data").is_none());
+        assert!(ar.lookup(b"fn_secret").is_none());
+
+        let ord_off = ar.lookup(b"fn_ord").unwrap();
+        let (_, bytes) = ar.read_member(ord_off).unwrap();
+        assert_eq!(identify_file(bytes), FileKind::ImportObj);
+        let imp = parse_import_object("m".into(), bytes, IMAGE_FILE_MACHINE_AMD64);
+        assert_eq!(imp.name_type, IMPORT_ORDINAL);
+        assert_eq!(imp.ordinal_or_hint, 5);
+        assert_eq!(imp.dll_name, b"mytest.dll");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

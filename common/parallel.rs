@@ -1,3 +1,4 @@
+pub use rayon;
 use rayon::prelude::*;
 
 /// An owned Rayon job whose result is needed by a later linker pass.

@@ -21,8 +21,6 @@
 //! the caller.
 
 use rayon::prelude::*;
-#[cfg(windows)]
-use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::ptr;
@@ -54,50 +52,15 @@ struct Entry<T> {
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
-#[cfg(not(windows))]
 fn allocate_entries<T>(bufsize: usize) -> *mut Entry<T> {
-    // SAFETY: this creates fresh private anonymous storage.
-    let entries = unsafe {
-        libc::mmap(
-            ptr::null_mut(),
-            bufsize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_ANONYMOUS | libc::MAP_PRIVATE,
-            -1,
-            0,
-        )
-    };
-    if entries == libc::MAP_FAILED {
-        let err = std::io::Error::last_os_error();
-        panic!("mmap of {bufsize} bytes failed: {}", crate::error::strerror(&err));
-    }
-    entries.cast()
+    crate::sys::alloc_zeroed_pages(bufsize)
+        .unwrap_or_else(|err| panic!("mmap of {bufsize} bytes failed: {}", crate::error::strerror(&err)))
+        .cast()
 }
 
-#[cfg(windows)]
-fn allocate_entries<T>(bufsize: usize) -> *mut Entry<T> {
-    let layout = Layout::from_size_align(bufsize, align_of::<Entry<T>>())
-        .expect("invalid concurrent-map layout");
-    // SAFETY: the layout has nonzero size.
-    let entries = unsafe { alloc_zeroed(layout).cast::<Entry<T>>() };
-    if entries.is_null() {
-        panic!("cannot allocate {bufsize} bytes for concurrent map");
-    }
-    entries
-}
-
-#[cfg(not(windows))]
 unsafe fn deallocate_entries<T>(entries: *mut Entry<T>, bufsize: usize) {
-    // SAFETY: `entries` was mapped by `allocate_entries` with this size.
-    let _ = unsafe { libc::munmap(entries.cast(), bufsize) };
-}
-
-#[cfg(windows)]
-unsafe fn deallocate_entries<T>(entries: *mut Entry<T>, bufsize: usize) {
-    let layout = Layout::from_size_align(bufsize, align_of::<Entry<T>>())
-        .expect("invalid concurrent-map layout");
-    // SAFETY: `entries` was allocated by `allocate_entries` with this layout.
-    unsafe { dealloc(entries.cast(), layout) };
+    // SAFETY: `entries` was allocated by `allocate_entries` with this size.
+    unsafe { crate::sys::free_pages(entries.cast(), bufsize) };
 }
 
 /// The index of a bucket, which identifies an entry for the life of
