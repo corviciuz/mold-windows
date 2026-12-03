@@ -910,6 +910,7 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
     if do_gc {
         crate::gc::gc_sections(ctx);
     }
+    crate::icf::fold_sections(ctx);
 
     if let Some(entry_id) = ctx.entry_sym {
         let resolved = ctx.symbols.resolve_alias(entry_id);
@@ -1039,7 +1040,7 @@ fn finalize_guard_cf<E: Target>(ctx: &mut Context<E>) {
             };
             match raw_target {
                 RelocTarget::Section { sec_idx, .. } => {
-                    if obj.sections.get(sec_idx as usize).is_some_and(|s| s.live) {
+                    if obj.sections.get(sec_idx as usize).is_some_and(|s| s.live || s.folded_into.is_some()) {
                         out.push(GuardTarget { obj_idx, target: raw_target });
                     }
                 }
@@ -1049,7 +1050,10 @@ fn finalize_guard_cf<E: Target>(ctx: &mut Context<E>) {
                     match sym.kind {
                         SymbolKind::DefinedSection => {
                             if let Some(FileId::Obj(oi)) = sym.file
-                                && ctx.objs[oi as usize].sections[sym.index as usize].live
+                                && {
+                                    let sec = &ctx.objs[oi as usize].sections[sym.index as usize];
+                                    sec.live || sec.folded_into.is_some()
+                                }
                             {
                                 out.push(GuardTarget {
                                     obj_idx,

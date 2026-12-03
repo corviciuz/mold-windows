@@ -1,0 +1,612 @@
+//! Identical COMDAT Folding (`/OPT:ICF` / `--icf=safe|all`).
+//!
+//! Groups live read-only COMDAT sections by content, relocations, and unwind
+//! metadata using parallel `SipHash13_128` tree-digest refinement, then merges
+//! verified equivalence classes into their lowest-index leader.
+
+use mold_common::parallel::rayon::prelude::*;
+use mold_common::siphash::SipHash13_128;
+
+use crate::arch::Target;
+use crate::cmdline::IcfMode;
+use crate::context::Context;
+use crate::input_files::RelocTarget;
+use crate::pe::*;
+use crate::symbol::{FileId, SymbolKind};
+
+const HASH_KEY: [u8; 16] = [
+    0x6d, 0x6f, 0x6c, 0x64, 0x2d, 0x63, 0x6f, 0x66, 0x66, 0x2d, 0x69, 0x63, 0x66, 0x2d, 0x76, 0x31,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Digest([u8; 16]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CandEdge {
+    rel_off: u32,
+    rel_type: u16,
+    target_cand: usize,
+    offset: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FixedEdgeTarget {
+    Abs(u64),
+    Sec(u32, u32, u64),
+    GlobalSym(u32),
+    None,
+}
+
+fn is_icf_candidate(sec: &crate::input_files::InputSection) -> bool {
+    if !sec.live || (sec.characteristics & IMAGE_SCN_LNK_COMDAT) == 0 {
+        return false;
+    }
+    if sec.comdat_selection == IMAGE_COMDAT_SELECT_ASSOCIATIVE {
+        return false;
+    }
+    if (sec.characteristics & IMAGE_SCN_MEM_WRITE) != 0 || sec.is_bss() {
+        return false;
+    }
+    !matches!(
+        sec.base_name,
+        b".pdata" | b".xdata" | b".CRT" | b".tls" | b".ctors" | b".dtors" | b".rsrc" | b".00cfg"
+    ) && !sec.base_name.starts_with(b".idata")
+}
+
+fn resolve_target<E: Target>(
+    ctx: &Context<E>,
+    src_obj: u32,
+    target: RelocTarget,
+) -> Option<(u32, u32, u64)> {
+    match target {
+        RelocTarget::Section { sec_idx, value } => Some((src_obj, sec_idx, value)),
+        RelocTarget::Global(gid) => {
+            let resolved = ctx.symbols.resolve_alias(gid);
+            let sym = &ctx.symbols.syms[resolved as usize];
+            if sym.kind == SymbolKind::DefinedSection
+                && let Some(FileId::Obj(oi)) = sym.file
+            {
+                return Some((oi, sym.index, sym.value));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_direct_branch_reloc(machine: u16, rty: u16, sec_data: &[u8], off: usize) -> bool {
+    match machine {
+        IMAGE_FILE_MACHINE_AMD64 => {
+            if rty != IMAGE_REL_AMD64_REL32 {
+                return false;
+            }
+            (off >= 1 && matches!(sec_data[off - 1], 0xE8 | 0xE9))
+                || (off >= 2 && sec_data[off - 2] == 0x0F && (0x80..=0x8F).contains(&sec_data[off - 1]))
+        }
+        IMAGE_FILE_MACHINE_I386 => {
+            rty == IMAGE_REL_I386_REL32 && off >= 1 && matches!(sec_data[off - 1], 0xE8 | 0xE9)
+        }
+        IMAGE_FILE_MACHINE_ARM64 => matches!(
+            rty,
+            IMAGE_REL_ARM64_BRANCH26 | IMAGE_REL_ARM64_BRANCH19 | IMAGE_REL_ARM64_BRANCH14
+        ),
+        _ => false,
+    }
+}
+
+fn compute_addrsig<E: Target>(ctx: &mut Context<E>) {
+    let mut marks: Vec<(u32, u32)> = Vec::new();
+
+    for exp in &ctx.exports {
+        if let Some(sym_id) = exp.sym_id {
+            let resolved = ctx.symbols.resolve_alias(sym_id);
+            let sym = &ctx.symbols.syms[resolved as usize];
+            if sym.kind == SymbolKind::DefinedSection
+                && let Some(FileId::Obj(oi)) = sym.file
+            {
+                marks.push((oi, sym.index));
+            }
+        }
+    }
+
+    for (oi, obj) in ctx.objs.iter().enumerate() {
+        for &raw_idx in &obj.guard_fids {
+            if let Some(&t) = obj.reloc_targets.get(raw_idx as usize)
+                && let Some((toi, tsi, _)) = resolve_target(ctx, oi as u32, t)
+            {
+                marks.push((toi, tsi));
+            }
+        }
+        if obj.has_addrsig {
+            for &raw_idx in &obj.addrsig_syms {
+                if let Some(&t) = obj.reloc_targets.get(raw_idx as usize)
+                    && let Some((toi, tsi, _)) = resolve_target(ctx, oi as u32, t)
+                {
+                    marks.push((toi, tsi));
+                }
+            }
+            continue;
+        }
+        // Fallback when compiled without `.llvm_addrsig`: any reference to code other
+        // than a direct call/jump marks the target address-significant.
+        for sec in &obj.sections {
+            if !sec.live {
+                continue;
+            }
+            for rel in sec.relocs {
+                let sym_idx = rel.symbol_table_index.get() as usize;
+                let Some(&target) = obj.reloc_targets.get(sym_idx) else {
+                    continue;
+                };
+                if let Some((toi, tsi, _)) = resolve_target(ctx, oi as u32, target)
+                    && (ctx.objs[toi as usize].sections[tsi as usize].characteristics
+                        & IMAGE_SCN_CNT_CODE)
+                        != 0
+                    && !is_direct_branch_reloc(
+                        E::MACHINE,
+                        rel.reloc_type.get(),
+                        sec.data,
+                        rel.virtual_address.get() as usize,
+                    )
+                {
+                    marks.push((toi, tsi));
+                }
+            }
+        }
+    }
+
+    for (oi, si) in marks {
+        if let Some(sec) = ctx.objs.get_mut(oi as usize).and_then(|o| o.sections.get_mut(si as usize))
+        {
+            sec.addrsig = true;
+        }
+    }
+}
+
+fn fixed_target<E: Target>(
+    ctx: &Context<E>,
+    src_obj: u32,
+    target: RelocTarget,
+) -> FixedEdgeTarget {
+    match target {
+        RelocTarget::Section { sec_idx, value } => FixedEdgeTarget::Sec(src_obj, sec_idx, value),
+        RelocTarget::Absolute(v) => FixedEdgeTarget::Abs(v),
+        RelocTarget::Global(gid) => {
+            let resolved = ctx.symbols.resolve_alias(gid);
+            let sym = &ctx.symbols.syms[resolved as usize];
+            match sym.kind {
+                SymbolKind::DefinedSection => {
+                    if let Some(FileId::Obj(oi)) = sym.file {
+                        FixedEdgeTarget::Sec(oi, sym.index, sym.value)
+                    } else {
+                        FixedEdgeTarget::GlobalSym(resolved)
+                    }
+                }
+                SymbolKind::DefinedAbsolute => FixedEdgeTarget::Abs(sym.value),
+                _ => FixedEdgeTarget::GlobalSym(resolved),
+            }
+        }
+        RelocTarget::None => FixedEdgeTarget::None,
+    }
+}
+
+fn hash_fixed_target(h: &mut SipHash13_128, t: FixedEdgeTarget) {
+    match t {
+        FixedEdgeTarget::Abs(v) => {
+            h.update_u64(1);
+            h.update_u64(v);
+        }
+        FixedEdgeTarget::Sec(oi, si, val) => {
+            h.update_u64(2);
+            h.update_u64(u64::from(oi));
+            h.update_u64(u64::from(si));
+            h.update_u64(val);
+        }
+        FixedEdgeTarget::GlobalSym(gid) => {
+            h.update_u64(3);
+            h.update_u64(u64::from(gid));
+        }
+        FixedEdgeTarget::None => h.update_u64(4),
+    }
+}
+
+/// Canonical unwind metadata attached to a candidate code section (associated `.pdata` & `.xdata`).
+fn hash_unwind_for_section<E: Target>(
+    ctx: &Context<E>,
+    h: &mut SipHash13_128,
+    parent_oi: u32,
+    parent_si: u32,
+    pdata_secs: &[(u32, u32)],
+) {
+    h.update_u64(pdata_secs.len() as u64);
+    for &(poi, psi) in pdata_secs {
+        let psec = &ctx.objs[poi as usize].sections[psi as usize];
+        h.update_u64(psec.data.len() as u64);
+        h.update(psec.data);
+        h.update_u64(psec.relocs.len() as u64);
+        for rel in psec.relocs {
+            h.update_u64(u64::from(rel.virtual_address.get()));
+            h.update_u64(u64::from(rel.reloc_type.get()));
+            let sym_idx = rel.symbol_table_index.get() as usize;
+            let t = ctx.objs[poi as usize].reloc_targets.get(sym_idx).copied().unwrap_or(RelocTarget::None);
+            match resolve_target(ctx, poi, t) {
+                Some((toi, tsi, val)) if toi == parent_oi && tsi == parent_si => {
+                    h.update_u64(0x10);
+                    h.update_u64(val);
+                }
+                Some((xoi, xsi, xval))
+                    if ctx.objs[xoi as usize].sections[xsi as usize].base_name == b".xdata" =>
+                {
+                    let xsec = &ctx.objs[xoi as usize].sections[xsi as usize];
+                    h.update_u64(0x20);
+                    h.update_u64(xval);
+                    h.update_u64(xsec.data.len() as u64);
+                    h.update(xsec.data);
+                    h.update_u64(xsec.relocs.len() as u64);
+                    for xr in xsec.relocs {
+                        h.update_u64(u64::from(xr.virtual_address.get()));
+                        h.update_u64(u64::from(xr.reloc_type.get()));
+                        let xs = xr.symbol_table_index.get() as usize;
+                        let xt = ctx.objs[xoi as usize]
+                            .reloc_targets
+                            .get(xs)
+                            .copied()
+                            .unwrap_or(RelocTarget::None);
+                        hash_fixed_target(h, fixed_target(ctx, xoi, xt));
+                    }
+                }
+                _ => hash_fixed_target(h, fixed_target(ctx, poi, t)),
+            }
+        }
+    }
+}
+
+fn unwind_equal<E: Target>(
+    ctx: &Context<E>,
+    a_pair: (u32, u32),
+    a_pdata: &[(u32, u32)],
+    b_pair: (u32, u32),
+    b_pdata: &[(u32, u32)],
+) -> bool {
+    if a_pdata.len() != b_pdata.len() {
+        return false;
+    }
+    for (&(aoi, asi), &(boi, bsi)) in a_pdata.iter().zip(b_pdata) {
+        let pa = &ctx.objs[aoi as usize].sections[asi as usize];
+        let pb = &ctx.objs[boi as usize].sections[bsi as usize];
+        if pa.data != pb.data || pa.relocs.len() != pb.relocs.len() {
+            return false;
+        }
+        for (ra, rb) in pa.relocs.iter().zip(pb.relocs) {
+            if ra.virtual_address.get() != rb.virtual_address.get()
+                || ra.reloc_type.get() != rb.reloc_type.get()
+            {
+                return false;
+            }
+            let ta = ctx.objs[aoi as usize]
+                .reloc_targets
+                .get(ra.symbol_table_index.get() as usize)
+                .copied()
+                .unwrap_or(RelocTarget::None);
+            let tb = ctx.objs[boi as usize]
+                .reloc_targets
+                .get(rb.symbol_table_index.get() as usize)
+                .copied()
+                .unwrap_or(RelocTarget::None);
+            match (resolve_target(ctx, aoi, ta), resolve_target(ctx, boi, tb)) {
+                (Some((ta_o, ta_s, va)), Some((tb_o, tb_s, vb)))
+                    if (ta_o, ta_s) == a_pair && (tb_o, tb_s) == b_pair =>
+                {
+                    if va != vb {
+                        return false;
+                    }
+                }
+                (Some((xao, xas, xva)), Some((xbo, xbs, xvb)))
+                    if ctx.objs[xao as usize].sections[xas as usize].base_name == b".xdata"
+                        && ctx.objs[xbo as usize].sections[xbs as usize].base_name == b".xdata" =>
+                {
+                    let xa = &ctx.objs[xao as usize].sections[xas as usize];
+                    let xb = &ctx.objs[xbo as usize].sections[xbs as usize];
+                    if xva != xvb || xa.data != xb.data || xa.relocs.len() != xb.relocs.len() {
+                        return false;
+                    }
+                    for (xra, xrb) in xa.relocs.iter().zip(xb.relocs) {
+                        if xra.virtual_address.get() != xrb.virtual_address.get()
+                            || xra.reloc_type.get() != xrb.reloc_type.get()
+                        {
+                            return false;
+                        }
+                        let xta = ctx.objs[xao as usize]
+                            .reloc_targets
+                            .get(xra.symbol_table_index.get() as usize)
+                            .copied()
+                            .unwrap_or(RelocTarget::None);
+                        let xtb = ctx.objs[xbo as usize]
+                            .reloc_targets
+                            .get(xrb.symbol_table_index.get() as usize)
+                            .copied()
+                            .unwrap_or(RelocTarget::None);
+                        if fixed_target(ctx, xao, xta) != fixed_target(ctx, xbo, xtb) {
+                            return false;
+                        }
+                    }
+                }
+                _ => {
+                    if fixed_target(ctx, aoi, ta) != fixed_target(ctx, boi, tb) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Folds identical COMDAT sections according to `ctx.args.opt_icf`.
+pub fn fold_sections<E: Target>(ctx: &mut Context<E>) {
+    if ctx.args.opt_icf == IcfMode::None || ctx.objs.is_empty() {
+        return;
+    }
+    let _t = ctx.timer("icf");
+
+    if ctx.args.opt_icf == IcfMode::Safe {
+        compute_addrsig(ctx);
+    }
+
+    let mut cands: Vec<(u32, u32)> = Vec::new();
+    let mut cand_map: Vec<Vec<usize>> =
+        ctx.objs.iter().map(|o| vec![usize::MAX; o.sections.len()]).collect();
+    for (oi, obj) in ctx.objs.iter().enumerate() {
+        for (si, sec) in obj.sections.iter().enumerate() {
+            if is_icf_candidate(sec) && !(ctx.args.opt_icf == IcfMode::Safe && sec.addrsig) {
+                let id = cands.len();
+                cands.push((oi as u32, si as u32));
+                cand_map[oi][si] = id;
+            }
+        }
+    }
+    if cands.len() < 2 {
+        return;
+    }
+
+    // Associate live `.pdata` sections with their owning code candidate, if any.
+    let mut cand_pdata: Vec<Vec<(u32, u32)>> = vec![Vec::new(); cands.len()];
+    let mut assoc_children: Vec<Vec<(u32, u32)>> = vec![Vec::new(); cands.len()];
+    for (oi, obj) in ctx.objs.iter().enumerate() {
+        for (si, sec) in obj.sections.iter().enumerate() {
+            if !sec.live {
+                continue;
+            }
+            if sec.comdat_selection == IMAGE_COMDAT_SELECT_ASSOCIATIVE
+                && let Some(parent) = sec.comdat_assoc_sec
+            {
+                let cid = *cand_map[oi].get(parent as usize).unwrap_or(&usize::MAX);
+                if cid != usize::MAX {
+                    assoc_children[cid].push((oi as u32, si as u32));
+                    if sec.base_name == b".pdata" {
+                        cand_pdata[cid].push((oi as u32, si as u32));
+                    }
+                    continue;
+                }
+            }
+            if sec.base_name == b".pdata"
+                && let Some(rel) = sec.relocs.first()
+                && let Some(&t) = obj.reloc_targets.get(rel.symbol_table_index.get() as usize)
+                && let Some((toi, tsi, _)) = resolve_target(ctx, oi as u32, t)
+            {
+                let cid = *cand_map[toi as usize].get(tsi as usize).unwrap_or(&usize::MAX);
+                if cid != usize::MAX {
+                    cand_pdata[cid].push((oi as u32, si as u32));
+                }
+            }
+        }
+    }
+
+    // Build per-candidate invariant digest and candidate-to-candidate relocation edges.
+    let n = cands.len();
+    let prep: Vec<(Digest, Vec<CandEdge>)> = (0..n)
+        .into_par_iter()
+        .map(|cid| {
+            let (oi, si) = cands[cid];
+            let obj = &ctx.objs[oi as usize];
+            let sec = &obj.sections[si as usize];
+
+            let mut h = SipHash13_128::new(&HASH_KEY);
+            h.update_u64(sec.base_name.len() as u64);
+            h.update(sec.base_name);
+            h.update_u64(u64::from(sec.characteristics & !IMAGE_SCN_ALIGN_MASK));
+            h.update_u64(sec.data.len() as u64);
+            h.update(sec.data);
+            h.update_u64(sec.relocs.len() as u64);
+
+            let mut edges = Vec::new();
+            for rel in sec.relocs {
+                let r_off = rel.virtual_address.get();
+                let r_type = rel.reloc_type.get();
+                h.update_u64(u64::from(r_off));
+                h.update_u64(u64::from(r_type));
+                let sym_idx = rel.symbol_table_index.get() as usize;
+                let t = obj.reloc_targets.get(sym_idx).copied().unwrap_or(RelocTarget::None);
+                let ft = fixed_target(ctx, oi, t);
+                if let FixedEdgeTarget::Sec(toi, tsi, val) = ft {
+                    let target_cid = cand_map[toi as usize][tsi as usize];
+                    if target_cid != usize::MAX {
+                        h.update_u64(0xFF);
+                        h.update_u64(val);
+                        edges.push(CandEdge {
+                            rel_off: r_off,
+                            rel_type: r_type,
+                            target_cand: target_cid,
+                            offset: val,
+                        });
+                        continue;
+                    }
+                }
+                hash_fixed_target(&mut h, ft);
+            }
+
+            hash_unwind_for_section(ctx, &mut h, oi, si, &cand_pdata[cid]);
+
+            let mut out = [0u8; 16];
+            h.finish(&mut out);
+            (Digest(out), edges)
+        })
+        .collect();
+
+    let inv_hashes: Vec<Digest> = prep.iter().map(|(d, _)| *d).collect();
+    let cand_edges: Vec<Vec<CandEdge>> = prep.into_iter().map(|(_, e)| e).collect();
+    let has_any_edges = cand_edges.iter().any(|e| !e.is_empty());
+
+    let mut cur_hashes = inv_hashes.clone();
+    if has_any_edges {
+        let mut prev_unique = {
+            let mut tmp = cur_hashes.clone();
+            tmp.par_sort_unstable();
+            tmp.dedup();
+            tmp.len()
+        };
+
+        for round in 0..16 {
+            let next_hashes: Vec<Digest> = (0..n)
+                .into_par_iter()
+                .map(|cid| {
+                    if cand_edges[cid].is_empty() {
+                        return inv_hashes[cid];
+                    }
+                    let mut h = SipHash13_128::new(&HASH_KEY);
+                    h.update(&inv_hashes[cid].0);
+                    for edge in &cand_edges[cid] {
+                        h.update(&cur_hashes[edge.target_cand].0);
+                    }
+                    let mut out = [0u8; 16];
+                    h.finish(&mut out);
+                    Digest(out)
+                })
+                .collect();
+
+            let mut tmp = next_hashes.clone();
+            tmp.par_sort_unstable();
+            tmp.dedup();
+            let unique = tmp.len();
+            cur_hashes = next_hashes;
+            if round >= 1 && unique == prev_unique {
+                break;
+            }
+            prev_unique = unique;
+        }
+    }
+
+    // Group by final digest and keep lowest candidate index when equal.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.par_sort_unstable_by(|&a, &b| cur_hashes[a].cmp(&cur_hashes[b]).then(a.cmp(&b)));
+
+    let mut folded_leader: Vec<Option<usize>> = vec![None; n];
+    let mut i = 0usize;
+    while i < order.len() {
+        let h = cur_hashes[order[i]];
+        let mut j = i + 1;
+        while j < order.len() && cur_hashes[order[j]] == h {
+            j += 1;
+        }
+        if j - i >= 2 {
+            // Collect exact structurally identical subgroups within this digest bucket.
+            let mut leaders: Vec<usize> = Vec::new();
+            for &cid in &order[i..j] {
+                let found = leaders.iter().copied().find(|&lid| {
+                    let (lo, ls) = cands[lid];
+                    let (co, cs) = cands[cid];
+                    let sa = &ctx.objs[lo as usize].sections[ls as usize];
+                    let sc = &ctx.objs[co as usize].sections[cs as usize];
+                    if sa.base_name != sc.base_name
+                        || (sa.characteristics & !IMAGE_SCN_ALIGN_MASK)
+                            != (sc.characteristics & !IMAGE_SCN_ALIGN_MASK)
+                        || sa.data != sc.data
+                        || sa.relocs.len() != sc.relocs.len()
+                        || cand_edges[lid].len() != cand_edges[cid].len()
+                    {
+                        return false;
+                    }
+                    let edges_ok = cand_edges[lid].iter().zip(&cand_edges[cid]).all(|(ea, eb)| {
+                        ea.rel_off == eb.rel_off
+                            && ea.rel_type == eb.rel_type
+                            && ea.offset == eb.offset
+                            && cur_hashes[ea.target_cand] == cur_hashes[eb.target_cand]
+                    });
+                    if !edges_ok {
+                        return false;
+                    }
+                    let non_cand_ok = sa.relocs.iter().zip(sc.relocs).all(|(ra, rb)| {
+                        if ra.virtual_address.get() != rb.virtual_address.get()
+                            || ra.reloc_type.get() != rb.reloc_type.get()
+                        {
+                            return false;
+                        }
+                        let oa = &ctx.objs[lo as usize];
+                        let oc = &ctx.objs[co as usize];
+                        let ta = oa
+                            .reloc_targets
+                            .get(ra.symbol_table_index.get() as usize)
+                            .copied()
+                            .unwrap_or(RelocTarget::None);
+                        let tb = oc
+                            .reloc_targets
+                            .get(rb.symbol_table_index.get() as usize)
+                            .copied()
+                            .unwrap_or(RelocTarget::None);
+                        let fa = fixed_target(ctx, lo, ta);
+                        let fb = fixed_target(ctx, co, tb);
+                        match (fa, fb) {
+                            (FixedEdgeTarget::Sec(ao, as_, av), FixedEdgeTarget::Sec(bo, bs, bv))
+                                if cand_map[ao as usize][as_ as usize] != usize::MAX
+                                    && cand_map[bo as usize][bs as usize] != usize::MAX =>
+                            {
+                                av == bv
+                                    && cur_hashes[cand_map[ao as usize][as_ as usize]]
+                                        == cur_hashes[cand_map[bo as usize][bs as usize]]
+                            }
+                            _ => fa == fb,
+                        }
+                    });
+                    non_cand_ok
+                        && unwind_equal(
+                            ctx,
+                            (lo, ls),
+                            &cand_pdata[lid],
+                            (co, cs),
+                            &cand_pdata[cid],
+                        )
+                });
+
+                if let Some(lid) = found {
+                    folded_leader[cid] = Some(lid);
+                    let (lo, ls) = cands[lid];
+                    let (co, cs) = cands[cid];
+                    let align_c = ctx.objs[co as usize].sections[cs as usize].align;
+                    let leader_sec = &mut ctx.objs[lo as usize].sections[ls as usize];
+                    leader_sec.align = leader_sec.align.max(align_c);
+                } else {
+                    leaders.push(cid);
+                }
+            }
+        }
+        i = j;
+    }
+
+    for (cid, maybe_lid) in folded_leader.into_iter().enumerate() {
+        let Some(lid) = maybe_lid else {
+            continue;
+        };
+        let (co, cs) = cands[cid];
+        let (lo, ls) = cands[lid];
+        ctx.objs[co as usize].sections[cs as usize].live = false;
+        ctx.objs[co as usize].sections[cs as usize].folded_into = Some((lo, ls));
+
+        for &(aoi, asi) in &assoc_children[cid] {
+            ctx.objs[aoi as usize].sections[asi as usize].live = false;
+        }
+        for &(poi, psi) in &cand_pdata[cid] {
+            let psec = &mut ctx.objs[poi as usize].sections[psi as usize];
+            psec.live = false;
+        }
+    }
+}

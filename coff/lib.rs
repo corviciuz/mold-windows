@@ -10,6 +10,7 @@ pub mod def;
 pub mod driver;
 pub mod gc;
 pub mod i386;
+pub mod icf;
 pub mod implib;
 pub mod input_files;
 pub mod mingw;

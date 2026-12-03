@@ -533,6 +533,7 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
     }
 
     ctx.output_sections = osecs;
+    propagate_folded_offsets(ctx);
 
     // Assign tentative RVAs (skipping `.edata`, whose size is already known).
     let sec_align = u64::from(ctx.args.section_align);
@@ -557,6 +558,8 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
     assign_symbol_rvas(ctx);
     if E::RANGE_THUNK_SIZE > 0 {
         insert_range_islands(ctx);
+        propagate_folded_offsets(ctx);
+        assign_symbol_rvas(ctx);
     }
     if !ctx.delay.dlls.is_empty() {
         let rdata_rva = ctx.output_sections.iter().find(|o| o.name == b".rdata").map_or(0, |o| o.rva);
@@ -1049,6 +1052,26 @@ fn build_guard_tables<E: Target>(ctx: &mut Context<E>) {
         set_abs(b"___guard_flags", u64::from(flags));
         set_abs(b"___safe_se_handler_count", safeseh_count);
         set_abs(b"__safe_se_handler_count", safeseh_count);
+    }
+}
+
+fn propagate_folded_offsets<E: Target>(ctx: &mut Context<E>) {
+    for oi in 0..ctx.objs.len() {
+        for si in 0..ctx.objs[oi].sections.len() {
+            if let Some((mut lo, mut ls)) = ctx.objs[oi].sections[si].folded_into {
+                while let Some((no, ns)) = ctx.objs[lo as usize].sections[ls as usize].folded_into {
+                    lo = no;
+                    ls = ns;
+                }
+                let (out_sec_idx, out_offset) = {
+                    let lsec = &ctx.objs[lo as usize].sections[ls as usize];
+                    (lsec.out_sec_idx, lsec.out_offset)
+                };
+                let sec = &mut ctx.objs[oi].sections[si];
+                sec.out_sec_idx = out_sec_idx;
+                sec.out_offset = out_offset;
+            }
+        }
     }
 }
 
