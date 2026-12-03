@@ -8,6 +8,7 @@ pub mod cmdline;
 pub mod context;
 pub mod def;
 pub mod driver;
+pub mod gc;
 pub mod i386;
 pub mod implib;
 pub mod input_files;

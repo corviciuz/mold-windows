@@ -91,6 +91,14 @@ pub enum ManifestMode {
     Embed,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IcfMode {
+    #[default]
+    None,
+    Safe,
+    All,
+}
+
 #[derive(Debug)]
 pub struct ParsedArgs {
     pub machine: &'static str,
@@ -157,6 +165,14 @@ pub struct ParsedArgs {
     pub image_version: (u16, u16),
     pub timestamp: u32,
     pub brepro: bool,
+    pub opt_ref: Option<bool>,
+    pub opt_icf: IcfMode,
+    pub ltcg: bool,
+    pub lto_library: Option<PathBuf>,
+    pub lto_cache_dir: Option<PathBuf>,
+    pub lto_cache_policy: Option<String>,
+    pub mllvm: Vec<Vec<u8>>,
+    pub debug_info: bool,
 }
 
 impl Default for ParsedArgs {
@@ -226,6 +242,14 @@ impl Default for ParsedArgs {
             image_version: (0, 0),
             timestamp: 0,
             brepro: false,
+            opt_ref: None,
+            opt_icf: IcfMode::None,
+            ltcg: false,
+            lto_library: None,
+            lto_cache_dir: None,
+            lto_cache_policy: None,
+            mllvm: Vec::new(),
+            debug_info: false,
         }
     }
 }
@@ -571,13 +595,68 @@ fn apply_flag(
             parsed.brepro = true;
         } else if key.eq_ignore_ascii_case("release") && val.is_none() {
             parsed.release = true;
+        } else if key.eq_ignore_ascii_case("opt") {
+            let v = val.unwrap_or_else(|| fatal!("missing value for /opt:"));
+            for part in v.split(',') {
+                let p = part.trim();
+                if p.eq_ignore_ascii_case("ref") {
+                    parsed.opt_ref = Some(true);
+                } else if p.eq_ignore_ascii_case("noref") {
+                    parsed.opt_ref = Some(false);
+                } else if p.eq_ignore_ascii_case("icf") {
+                    parsed.opt_icf = IcfMode::Safe;
+                } else if p.eq_ignore_ascii_case("noicf") {
+                    parsed.opt_icf = IcfMode::None;
+                } else if let Some(rest) = p.strip_prefix("icf=").or_else(|| p.strip_prefix("ICF=")) {
+                    if rest.eq_ignore_ascii_case("all") {
+                        parsed.opt_icf = IcfMode::All;
+                    } else if rest.eq_ignore_ascii_case("safe") {
+                        parsed.opt_icf = IcfMode::Safe;
+                    } else if rest.eq_ignore_ascii_case("no") || rest.eq_ignore_ascii_case("none") || rest == "0" {
+                        parsed.opt_icf = IcfMode::None;
+                    } else if rest.parse::<u32>().is_ok() {
+                        parsed.opt_icf = IcfMode::Safe;
+                    } else {
+                        fatal!("unknown /opt:icf option: {rest}");
+                    }
+                } else if p.eq_ignore_ascii_case("lbr")
+                    || p.eq_ignore_ascii_case("nolbr")
+                    || p.eq_ignore_ascii_case("win98")
+                    || p.eq_ignore_ascii_case("nowin98")
+                    || p.to_ascii_lowercase().starts_with("lldlto")
+                {
+                    // Accepted /OPT: options.
+                } else {
+                    fatal!("unknown /opt: option: {p}");
+                }
+            }
+        } else if key.eq_ignore_ascii_case("ltcg") {
+            parsed.ltcg = !matches!(val, Some(v) if v.eq_ignore_ascii_case("off"));
+        } else if key.eq_ignore_ascii_case("lld-lto-cache")
+            || key.eq_ignore_ascii_case("lldltocache")
+            || key.eq_ignore_ascii_case("lto-cache")
+            || key.eq_ignore_ascii_case("ltocache")
+        {
+            let v = val.unwrap_or_else(|| fatal!("missing value for /{key}:"));
+            parsed.lto_cache_dir = Some(PathBuf::from(v));
+        } else if key.eq_ignore_ascii_case("lld-lto-cache-policy")
+            || key.eq_ignore_ascii_case("lldltocachepolicy")
+        {
+            let v = val.unwrap_or_else(|| fatal!("missing value for /{key}:"));
+            parsed.lto_cache_policy = Some(v.to_owned());
+        } else if key.eq_ignore_ascii_case("lto-library") || key.eq_ignore_ascii_case("ltolibrary") {
+            let v = val.unwrap_or_else(|| fatal!("missing value for /{key}:"));
+            parsed.lto_library = Some(PathBuf::from(v));
+        } else if key.eq_ignore_ascii_case("mllvm") {
+            let v = val.unwrap_or_else(|| fatal!("missing value for /mllvm:"));
+            parsed.mllvm.push(v.as_bytes().to_vec());
+        } else if key.eq_ignore_ascii_case("debug") {
+            parsed.debug_info = !matches!(val, Some(v) if v.eq_ignore_ascii_case("none"));
         } else if key.eq_ignore_ascii_case("incremental")
-            || key.eq_ignore_ascii_case("opt")
             || key.eq_ignore_ascii_case("errorreport")
             || key.eq_ignore_ascii_case("tlbid")
             || key.eq_ignore_ascii_case("natvis")
             || key.eq_ignore_ascii_case("pdb")
-            || key.eq_ignore_ascii_case("debug")
         {
             // Ignored or deferred to later phases in Phase 1.
         } else {

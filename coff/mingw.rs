@@ -391,6 +391,40 @@ pub fn parse_args(args: &[Cow<'_, OsStr>]) -> ParsedArgs {
                 | "-wrap"
         ) {
             let _ = next_arg(args, &mut i, s);
+        } else if k == "-gc-sections" {
+            parsed.opt_ref = Some(true);
+        } else if k == "-no-gc-sections" {
+            parsed.opt_ref = Some(false);
+        } else if k == "-icf=none" {
+            parsed.opt_icf = crate::cmdline::IcfMode::None;
+        } else if k == "-icf=safe" {
+            parsed.opt_icf = crate::cmdline::IcfMode::Safe;
+        } else if k == "-icf=all" {
+            parsed.opt_icf = crate::cmdline::IcfMode::All;
+        } else if k == "-lto-library" || k == "-lto_library" {
+            parsed.lto_library = Some(PathBuf::from(next_arg(args, &mut i, s).as_ref()));
+        } else if let Some(v) = k.strip_prefix("-lto-library=").or_else(|| k.strip_prefix("-lto_library=")) {
+            parsed.lto_library = Some(PathBuf::from(v));
+        } else if k == "-thinlto-cache-dir" {
+            parsed.lto_cache_dir = Some(PathBuf::from(next_arg(args, &mut i, s).as_ref()));
+        } else if let Some(v) = k.strip_prefix("-thinlto-cache-dir=") {
+            parsed.lto_cache_dir = Some(PathBuf::from(v));
+        } else if k == "-thinlto-cache-policy" {
+            parsed.lto_cache_policy = Some(next_arg(args, &mut i, s).into_owned());
+        } else if let Some(v) = k.strip_prefix("-thinlto-cache-policy=") {
+            parsed.lto_cache_policy = Some(v.to_owned());
+        } else if k == "-mllvm" {
+            parsed.mllvm.push(next_arg(args, &mut i, s).as_bytes().to_vec());
+        } else if let Some(v) = k.strip_prefix("-mllvm=") {
+            parsed.mllvm.push(v.as_bytes().to_vec());
+        } else if let Some(v) = k.strip_prefix("-plugin-opt=") {
+            if let Some(dir) = v.strip_prefix("cache-dir=") {
+                parsed.lto_cache_dir = Some(PathBuf::from(dir));
+            } else if let Some(pol) = v.strip_prefix("cache-policy=") {
+                parsed.lto_cache_policy = Some(pol.to_owned());
+            } else if let Some(m) = v.strip_prefix("-mllvm=") {
+                parsed.mllvm.push(m.as_bytes().to_vec());
+            }
         } else if matches!(
             k,
             "-("
@@ -399,8 +433,6 @@ pub fn parse_args(args: &[Cow<'_, OsStr>]) -> ParsedArgs {
                 | "-end-group"
                 | "-as-needed"
                 | "-no-as-needed"
-                | "-gc-sections"
-                | "-no-gc-sections"
                 | "-s"
                 | "-strip-all"
                 | "-S"
@@ -428,12 +460,10 @@ pub fn parse_args(args: &[Cow<'_, OsStr>]) -> ParsedArgs {
                 | "-no-undefined"
                 | "-pie"
                 | "-no-pie"
-        ) || k.starts_with("-icf=")
-            || k.starts_with("-O")
+        ) || k.starts_with("-O")
             || k.starts_with("-build-id=")
             || k.starts_with("-Map=")
             || k.starts_with("-threads=")
-            || k.starts_with("-plugin-opt=")
             || k.starts_with("-major-")
             || k.starts_with("-minor-")
             || k.starts_with("-output-def=")

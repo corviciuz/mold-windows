@@ -223,6 +223,7 @@ fn add_object<E: Target>(
         }
         for name in std::mem::take(&mut ctx.args.forced_undefined) {
             let id = ctx.symbols.get_or_intern(Vec::leak(name.into_bytes()));
+            ctx.forced_roots.push(id);
             state.undef_queue.push_back(id);
         }
         for (from, to) in std::mem::take(&mut ctx.args.alternate_names) {
@@ -725,6 +726,7 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
     }
     for name in std::mem::take(&mut ctx.args.forced_undefined) {
         let id = ctx.symbols.get_or_intern(Vec::leak(name.into_bytes()));
+        ctx.forced_roots.push(id);
         state.undef_queue.push_back(id);
     }
     for (from, to) in std::mem::take(&mut ctx.args.alternate_names) {
@@ -902,6 +904,13 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
         resolve_mingw_auto_imports(ctx);
     }
 
+    finalize_exports(ctx);
+
+    let do_gc = ctx.args.opt_ref.unwrap_or(!ctx.args.mingw && !ctx.args.debug_info);
+    if do_gc {
+        crate::gc::gc_sections(ctx);
+    }
+
     if let Some(entry_id) = ctx.entry_sym {
         let resolved = ctx.symbols.resolve_alias(entry_id);
         ctx.symbols.syms[resolved as usize].mark_referenced();
@@ -988,7 +997,6 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
         }
     }
 
-    finalize_exports(ctx);
     finalize_delay_loads(ctx);
     finalize_resources(ctx);
     finalize_guard_cf(ctx);
@@ -1093,7 +1101,7 @@ fn finalize_guard_cf<E: Target>(ctx: &mut Context<E>) {
     if !E::IS_64 && ctx.args.safeseh != Some(false) {
         let mut all_compatible = true;
         for obj in &ctx.objs {
-            if obj.sections.iter().any(|s| s.live) && (obj.feat_00.unwrap_or(0) & 1) == 0 {
+            if !obj.sections.is_empty() && (obj.feat_00.unwrap_or(0) & 1) == 0 {
                 all_compatible = false;
                 if ctx.args.safeseh == Some(true) {
                     error!(

@@ -79,6 +79,8 @@ pub struct InputSection {
     pub comdat_checksum: u32,
     pub comdat_leader_sym: Option<u32>,
     pub live: bool,
+    pub addrsig: bool,
+    pub folded_into: Option<(u32, u32)>,
     pub out_sec_idx: u32,
     pub out_offset: u64,
 }
@@ -115,6 +117,8 @@ pub struct ObjectFile {
     pub guard_ehcont: Vec<u32>,
     pub sxdata: Vec<u32>,
     pub feat_00: Option<u32>,
+    pub has_addrsig: bool,
+    pub addrsig_syms: Vec<u32>,
 }
 
 #[derive(Debug)]
@@ -296,6 +300,8 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
     let mut guard_ehcont = Vec::new();
     let mut sxdata = Vec::new();
     let mut feat_00: Option<u32> = None;
+    let mut has_addrsig = false;
+    let mut addrsig_syms = Vec::new();
 
     let push_sym_indices = |dst: &mut Vec<u32>, bytes: &[u8]| {
         for chunk in bytes.chunks_exact(4) {
@@ -333,6 +339,12 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
             push_sym_indices(&mut guard_ehcont, sec_data);
         } else if sec_name == b".sxdata" {
             push_sym_indices(&mut sxdata, sec_data);
+        } else if sec_name == b".llvm_addrsig" {
+            has_addrsig = true;
+            let mut cur = sec_data;
+            while !cur.is_empty() {
+                addrsig_syms.push(mold_common::leb128::read_uleb(&mut cur) as u32);
+            }
         }
 
         let relocs: &'static [CoffReloc] = {
@@ -369,6 +381,8 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
             comdat_checksum: 0,
             comdat_leader_sym: None,
             live: !discarded,
+            addrsig: false,
+            folded_into: None,
             out_sec_idx: 0,
             out_offset: 0,
         });
@@ -473,5 +487,7 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
         guard_ehcont,
         sxdata,
         feat_00,
+        has_addrsig,
+        addrsig_syms,
     }
 }
