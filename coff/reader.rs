@@ -22,6 +22,7 @@ use crate::symbol::{FileId, SymbolId, SymbolKind};
 
 enum ParsedInput {
     Obj(ObjectFile),
+    Bitcode(PathBuf, &'static [u8]),
     Import(ImportMember),
     Archive(ArchiveFile),
     Res(Vec<ResourceEntry>),
@@ -39,10 +40,7 @@ fn parse_mapped_input<E: Target>(mf: &'static MappedFile) -> ParsedInput {
             "{}: MSVC /GL (LTCG/CIL) object files are not supported; recompile without /GL or use Clang LTO",
             mf.name.display()
         ),
-        FileKind::LlvmBitcode => fatal!(
-            "{}: LLVM bitcode LTO objects are not supported yet (Phase 5)",
-            mf.name.display()
-        ),
+        FileKind::LlvmBitcode => ParsedInput::Bitcode(mf.name.clone(), data),
         FileKind::Unknown => fatal!("{}: unknown input file format", mf.name.display()),
     }
 }
@@ -56,10 +54,7 @@ fn parse_member_bytes<E: Target>(name: PathBuf, data: &'static [u8]) -> ParsedIn
             "{}: MSVC /GL (LTCG/CIL) object files are not supported; recompile without /GL or use Clang LTO",
             name.display()
         ),
-        FileKind::LlvmBitcode => fatal!(
-            "{}: LLVM bitcode LTO objects are not supported yet (Phase 5)",
-            name.display()
-        ),
+        FileKind::LlvmBitcode => ParsedInput::Bitcode(name, data),
         _ => fatal!("{}: unsupported archive member format", name.display()),
     }
 }
@@ -329,6 +324,29 @@ fn add_object<E: Target>(
                     sym.value = u64::from(ext.value);
                     sym.comdat_selection = obj.sections[sec_idx].comdat_selection;
                 }
+                SymbolKind::DefinedLto => {
+                    if sym.value == 1 {
+                        sym.kind = SymbolKind::DefinedSection;
+                        sym.file = Some(FileId::Obj(obj_idx));
+                        sym.index = sec_idx as u32;
+                        sym.value = u64::from(ext.value);
+                        sym.comdat_selection = obj.sections[sec_idx].comdat_selection;
+                    } else if !incoming_is_comdat {
+                        if ctx.args.force_multiple {
+                            warn!(
+                                "duplicate symbol: {} in {}",
+                                String::from_utf8_lossy(sym.name),
+                                obj.name.display()
+                            );
+                        } else {
+                            error!(
+                                "duplicate symbol: {} in {}",
+                                String::from_utf8_lossy(sym.name),
+                                obj.name.display()
+                            );
+                        }
+                    }
+                }
                 SymbolKind::DefinedSection => {
                     if incoming_is_comdat && sym.comdat_selection != 0 {
                         if state.comdat_winners.get(&gid) == Some(&(obj_idx, sec_idx as u32)) {
@@ -459,6 +477,62 @@ fn propagate_associative(obj: &mut ObjectFile) {
     }
 }
 
+fn add_bitcode<E: Target>(
+    ctx: &mut Context<E>,
+    state: &mut ResolutionState,
+    name: PathBuf,
+    data: &'static [u8],
+) {
+    let plugin = *ctx
+        .lto_plugin
+        .get_or_insert_with(|| crate::lto::load_plugin(ctx.args.lto_library.as_deref()));
+    let module = crate::lto::parse_bitcode_module::<E>(plugin, name, data);
+    if !module.drectve.is_empty() {
+        let added = parse_directives(
+            &module.name,
+            module.drectve,
+            &mut ctx.args,
+            &mut state.fail_if_mismatch,
+        );
+        for lib in added {
+            state.defaultlib_queue.push_back(lib);
+        }
+        for fname in std::mem::take(&mut ctx.args.forced_undefined) {
+            let id = ctx.symbols.get_or_intern(Vec::leak(fname.into_bytes()));
+            ctx.forced_roots.push(id);
+            state.undef_queue.push_back(id);
+        }
+        for (from, to) in std::mem::take(&mut ctx.args.alternate_names) {
+            let from_id = ctx.symbols.get_or_intern(Vec::leak(from.into_bytes()));
+            let to_id = ctx.symbols.get_or_intern(Vec::leak(to.into_bytes()));
+            state.alternates.push((from_id, to_id));
+        }
+    }
+
+    let mod_idx = ctx.lto_modules.len() as u32;
+    for entry in &module.syms {
+        let gid = ctx.symbols.get_or_intern(entry.name);
+        let sym = &mut ctx.symbols.syms[gid as usize];
+        if entry.is_defined {
+            let replace = match sym.kind {
+                SymbolKind::Undefined | SymbolKind::WeakExternal => true,
+                SymbolKind::DefinedCommon => !entry.is_common,
+                SymbolKind::DefinedLto => !entry.is_weak && sym.value == 1,
+                _ => sym.file == Some(FileId::Internal),
+            };
+            if replace {
+                sym.kind = SymbolKind::DefinedLto;
+                sym.file = Some(FileId::Lto(mod_idx));
+                sym.index = 0;
+                sym.value = u64::from(entry.is_weak || entry.is_common);
+            }
+        } else if !sym.is_defined() {
+            state.undef_queue.push_back(gid);
+        }
+    }
+    ctx.lto_modules.push(module);
+}
+
 fn add_import<E: Target>(ctx: &mut Context<E>, mut imp: ImportMember) {
     let imp_idx = ctx.imports.len() as u32;
     let imp_gid = ctx.symbols.get_or_intern(imp.imp_name);
@@ -513,6 +587,7 @@ fn open_default_libs<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionStat
                 added_archive = true;
             }
             ParsedInput::Obj(obj) => add_object(ctx, state, obj),
+            ParsedInput::Bitcode(bname, data) => add_bitcode(ctx, state, bname, data),
             ParsedInput::Import(imp) => add_import(ctx, imp),
             ParsedInput::Res(res) => ctx.resources.extend(res),
         }
@@ -562,6 +637,7 @@ fn pull_archives<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) -
         }
         match parse_member_bytes::<E>(member_name, member_bytes) {
             ParsedInput::Obj(obj) => add_object(ctx, state, obj),
+            ParsedInput::Bitcode(bname, data) => add_bitcode(ctx, state, bname, data),
             ParsedInput::Import(imp) => add_import(ctx, imp),
             ParsedInput::Archive(_) | ParsedInput::Res(_) => unreachable!(),
         }
@@ -777,6 +853,7 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
     for (idx, item) in parsed.into_iter().enumerate() {
         match item {
             ParsedInput::Obj(obj) => add_object(ctx, &mut state, obj),
+            ParsedInput::Bitcode(bname, data) => add_bitcode(ctx, &mut state, bname, data),
             ParsedInput::Import(imp) => add_import(ctx, imp),
             ParsedInput::Res(res) => ctx.resources.extend(res),
             ParsedInput::Archive(ar) => {
@@ -798,6 +875,9 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                         if let Some((full_name, member_bytes)) = ar.read_member(off) {
                             match parse_member_bytes::<E>(full_name, member_bytes) {
                                 ParsedInput::Obj(obj) => add_object(ctx, &mut state, obj),
+                                ParsedInput::Bitcode(bname, data) => {
+                                    add_bitcode(ctx, &mut state, bname, data)
+                                }
                                 ParsedInput::Import(imp) => add_import(ctx, imp),
                                 ParsedInput::Archive(_) | ParsedInput::Res(_) => unreachable!(),
                             }
@@ -810,94 +890,121 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
         }
     }
 
+    let resolve_loop = |ctx: &mut Context<E>,
+                        state: &mut ResolutionState,
+                        queued_export_count: &mut usize,
+                        entry_seeded: &mut bool,
+                        delay_helper_seeded: &mut bool| {
+        loop {
+            queue_new_exports(ctx, state, queued_export_count);
+            if !*delay_helper_seeded
+                && !ctx.args.delay_loads.is_empty()
+                && ctx.imports.iter().any(|imp| {
+                    let dll = String::from_utf8_lossy(imp.dll_name).to_ascii_lowercase();
+                    ctx.args.delay_loads.contains(&dll)
+                })
+            {
+                *delay_helper_seeded = true;
+                let helper_name: &'static [u8] = if E::IS_64 {
+                    b"__delayLoadHelper2"
+                } else {
+                    [
+                        b"___delayLoadHelper2@8".as_slice(),
+                        b"__delayLoadHelper2@8",
+                        b"___delayLoadHelper2",
+                        b"__delayLoadHelper2",
+                    ]
+                    .into_iter()
+                    .find(|&cand| {
+                        ctx.symbols
+                            .lookup(cand)
+                            .is_some_and(|id| ctx.symbols.syms[id as usize].is_defined())
+                            || ctx.archives.iter().any(|ar| ar.lookup(cand).is_some())
+                    })
+                    .unwrap_or(b"___delayLoadHelper2@8")
+                };
+                let helper_id = ctx.symbols.get_or_intern(helper_name);
+                if !ctx.symbols.syms[helper_id as usize].is_defined() {
+                    state.undef_queue.push_back(helper_id);
+                }
+            }
+            let progress = open_default_libs(ctx, state);
+            if progress {
+                for id in 0..ctx.symbols.syms.len() as u32 {
+                    if !ctx.symbols.syms[id as usize].is_defined() {
+                        state.undef_queue.push_back(id);
+                    }
+                }
+            }
+            if pull_archives(ctx, state) {
+                continue;
+            }
+            if progress {
+                continue;
+            }
+
+            if !*entry_seeded {
+                *entry_seeded = true;
+                if let Some(entry_id) = select_entry_symbol(ctx) {
+                    ctx.entry_sym = Some(entry_id);
+                    if !ctx.symbols.syms[entry_id as usize].is_defined() {
+                        state.undef_queue.push_back(entry_id);
+                        continue;
+                    }
+                }
+            }
+
+            let mut alias_activated = false;
+            for &(from_id, to_id) in &state.alternates {
+                if !ctx.symbols.syms[from_id as usize].is_defined() {
+                    ctx.symbols.syms[from_id as usize].kind = SymbolKind::Alias(to_id);
+                    if !ctx.symbols.syms[to_id as usize].is_defined() {
+                        state.undef_queue.push_back(to_id);
+                    }
+                    alias_activated = true;
+                }
+            }
+            if alias_activated {
+                continue;
+            }
+
+            let mut weak_activated = false;
+            for &(sym_id, target_id, _chars) in &state.weak_externals {
+                if ctx.symbols.syms[sym_id as usize].kind == SymbolKind::WeakExternal {
+                    ctx.symbols.syms[sym_id as usize].kind = SymbolKind::Alias(target_id);
+                    if !ctx.symbols.syms[target_id as usize].is_defined() {
+                        state.undef_queue.push_back(target_id);
+                    }
+                    weak_activated = true;
+                }
+            }
+            if weak_activated {
+                continue;
+            }
+
+            break;
+        }
+    };
+
     let mut entry_seeded = false;
     let mut delay_helper_seeded = false;
-    loop {
-        queue_new_exports(ctx, &mut state, &mut queued_export_count);
-        if !delay_helper_seeded
-            && !ctx.args.delay_loads.is_empty()
-            && ctx.imports.iter().any(|imp| {
-                let dll = String::from_utf8_lossy(imp.dll_name).to_ascii_lowercase();
-                ctx.args.delay_loads.contains(&dll)
-            })
-        {
-            delay_helper_seeded = true;
-            let helper_name: &'static [u8] = if E::IS_64 {
-                b"__delayLoadHelper2"
-            } else {
-                [
-                    b"___delayLoadHelper2@8".as_slice(),
-                    b"__delayLoadHelper2@8",
-                    b"___delayLoadHelper2",
-                    b"__delayLoadHelper2",
-                ]
-                .into_iter()
-                .find(|&cand| {
-                    ctx.symbols.lookup(cand).is_some_and(|id| ctx.symbols.syms[id as usize].is_defined())
-                        || ctx.archives.iter().any(|ar| ar.lookup(cand).is_some())
-                })
-                .unwrap_or(b"___delayLoadHelper2@8")
-            };
-            let helper_id = ctx.symbols.get_or_intern(helper_name);
-            if !ctx.symbols.syms[helper_id as usize].is_defined() {
-                state.undef_queue.push_back(helper_id);
-            }
-        }
-        let progress = open_default_libs(ctx, &mut state);
-        if progress {
-            for id in 0..ctx.symbols.syms.len() as u32 {
-                if !ctx.symbols.syms[id as usize].is_defined() {
-                    state.undef_queue.push_back(id);
-                }
-            }
-        }
-        if pull_archives(ctx, &mut state) {
-            continue;
-        }
-        if progress {
-            continue;
-        }
+    resolve_loop(
+        ctx,
+        &mut state,
+        &mut queued_export_count,
+        &mut entry_seeded,
+        &mut delay_helper_seeded,
+    );
 
-        if !entry_seeded {
-            entry_seeded = true;
-            if let Some(entry_id) = select_entry_symbol(ctx) {
-                ctx.entry_sym = Some(entry_id);
-                if !ctx.symbols.syms[entry_id as usize].is_defined() {
-                    state.undef_queue.push_back(entry_id);
-                    continue;
-                }
-            }
-        }
-
-        let mut alias_activated = false;
-        for &(from_id, to_id) in &state.alternates {
-            if !ctx.symbols.syms[from_id as usize].is_defined() {
-                ctx.symbols.syms[from_id as usize].kind = SymbolKind::Alias(to_id);
-                if !ctx.symbols.syms[to_id as usize].is_defined() {
-                    state.undef_queue.push_back(to_id);
-                }
-                alias_activated = true;
-            }
-        }
-        if alias_activated {
-            continue;
-        }
-
-        let mut weak_activated = false;
-        for &(sym_id, target_id, _chars) in &state.weak_externals {
-            if ctx.symbols.syms[sym_id as usize].kind == SymbolKind::WeakExternal {
-                ctx.symbols.syms[sym_id as usize].kind = SymbolKind::Alias(target_id);
-                if !ctx.symbols.syms[target_id as usize].is_defined() {
-                    state.undef_queue.push_back(target_id);
-                }
-                weak_activated = true;
-            }
-        }
-        if weak_activated {
-            continue;
-        }
-
-        break;
+    if !ctx.lto_modules.is_empty() {
+        run_lto_pass(ctx, &mut state);
+        resolve_loop(
+            ctx,
+            &mut state,
+            &mut queued_export_count,
+            &mut entry_seeded,
+            &mut delay_helper_seeded,
+        );
     }
 
     if ctx.args.mingw {
@@ -1359,5 +1466,161 @@ fn resolve_mingw_auto_imports<E: Target>(ctx: &mut Context<E>) {
                 sec.live = false;
             }
         }
+    }
+}
+
+fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
+    let _t = ctx.timer("lto");
+    let all_thin = ctx.lto_modules.iter().all(|m| m.is_thin);
+
+    let mut preserve_set: HashSet<&'static [u8]> = HashSet::new();
+    let mut cross_set: HashSet<&'static [u8]> = HashSet::new();
+
+    let maybe_preserve = |id: SymbolId, preserve_set: &mut HashSet<&'static [u8]>| {
+        let resolved = ctx.symbols.resolve_alias(id);
+        let sym = &ctx.symbols.syms[resolved as usize];
+        if sym.kind == SymbolKind::DefinedLto {
+            preserve_set.insert(sym.name);
+        }
+    };
+
+    if let Some(entry_id) = ctx.entry_sym {
+        maybe_preserve(entry_id, &mut preserve_set);
+    }
+    for &id in &ctx.forced_roots {
+        maybe_preserve(id, &mut preserve_set);
+    }
+    for &(_, to_id) in &state.alternates {
+        maybe_preserve(to_id, &mut preserve_set);
+    }
+    for &(_, target_id, _) in &state.weak_externals {
+        maybe_preserve(target_id, &mut preserve_set);
+    }
+
+    for exp in &ctx.args.exports {
+        if exp.forward_to.is_some() {
+            continue;
+        }
+        let target_name = exp.ext_name.as_deref().unwrap_or(&exp.name);
+        if let Some(id) = ctx.symbols.lookup(target_name.as_bytes()) {
+            maybe_preserve(id, &mut preserve_set);
+        }
+        if !E::IS_64 {
+            let dec = format!("_{target_name}");
+            if let Some(id) = ctx.symbols.lookup(dec.as_bytes()) {
+                maybe_preserve(id, &mut preserve_set);
+            }
+        }
+    }
+
+    if ctx.args.dll && ctx.args.export_all_symbols {
+        for sym in &ctx.symbols.syms {
+            if sym.kind == SymbolKind::DefinedLto && !sym.name.starts_with(b".") {
+                preserve_set.insert(sym.name);
+            }
+        }
+    }
+
+    for special in [
+        b"_tls_used".as_slice(),
+        b"__tls_used",
+        b"_load_config_used",
+        b"__load_config_used",
+        b"__CTOR_LIST__",
+        b"___CTOR_LIST__",
+        b"__DTOR_LIST__",
+        b"___DTOR_LIST__",
+        b"__delayLoadHelper2",
+        b"___delayLoadHelper2@8",
+        b"__delayLoadHelper2@8",
+        b"main",
+        b"_main",
+        b"wmain",
+        b"_wmain",
+        b"WinMain",
+        b"_WinMain@16",
+        b"wWinMain",
+        b"_wWinMain@16",
+        b"DllMain",
+        b"_DllMain@12",
+    ] {
+        if let Some(id) = ctx.symbols.lookup(special) {
+            maybe_preserve(id, &mut preserve_set);
+        }
+    }
+
+    // Any LTO symbol referenced by live native objects must survive LTO internalization.
+    for obj in &ctx.objs {
+        for sec in &obj.sections {
+            if !sec.live {
+                continue;
+            }
+            for rel in sec.relocs {
+                let sym_idx = rel.symbol_table_index.get() as usize;
+                if let Some(RelocTarget::Global(gid)) = obj.reloc_targets.get(sym_idx) {
+                    maybe_preserve(*gid, &mut preserve_set);
+                }
+            }
+        }
+        for &raw_idx in obj
+            .guard_fids
+            .iter()
+            .chain(&obj.guard_longjmp)
+            .chain(&obj.guard_iat)
+            .chain(&obj.guard_ehcont)
+            .chain(&obj.sxdata)
+        {
+            if let Some(RelocTarget::Global(gid)) = obj.reloc_targets.get(raw_idx as usize) {
+                maybe_preserve(*gid, &mut preserve_set);
+            }
+        }
+    }
+
+    // Track cross-module references between bitcode modules and native definitions.
+    for (mod_idx, m) in ctx.lto_modules.iter().enumerate() {
+        for entry in &m.syms {
+            let Some(gid) = ctx.symbols.lookup(entry.name) else {
+                continue;
+            };
+            let resolved = ctx.symbols.resolve_alias(gid);
+            let sym = &ctx.symbols.syms[resolved as usize];
+            if !entry.is_defined {
+                if sym.kind == SymbolKind::DefinedLto {
+                    cross_set.insert(sym.name);
+                    if all_thin {
+                        preserve_set.insert(sym.name);
+                    }
+                }
+            } else if sym.file != Some(FileId::Lto(mod_idx as u32))
+                && sym.kind == SymbolKind::DefinedLto
+            {
+                // A weak/preempted LTO definition that resolved to another LTO module.
+                cross_set.insert(sym.name);
+                if all_thin {
+                    preserve_set.insert(sym.name);
+                }
+            }
+        }
+    }
+
+    let preserve: Vec<&'static [u8]> = preserve_set.into_iter().collect();
+    let cross_refs: Vec<&'static [u8]> = cross_set.into_iter().collect();
+    let compiled = crate::lto::compile_lto_modules(ctx, &preserve, &cross_refs);
+
+    for sym in &mut ctx.symbols.syms {
+        if matches!(sym.file, Some(FileId::Lto(_))) {
+            sym.kind = SymbolKind::Undefined;
+            sym.file = None;
+            sym.index = 0;
+            sym.value = 0;
+        }
+    }
+
+    for (name, bytes) in compiled {
+        let obj = match identify_file(bytes) {
+            FileKind::BigObj => parse_object(name, bytes, E::MACHINE, true),
+            _ => parse_object(name, bytes, E::MACHINE, false),
+        };
+        add_object(ctx, state, obj);
     }
 }

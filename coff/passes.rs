@@ -936,7 +936,11 @@ fn assign_symbol_rvas<E: Target>(ctx: &mut Context<E>) {
                 sym.out_sec_idx = 0;
                 sym.out_sec_rva = 0;
             }
-            SymbolKind::ImportSlot | SymbolKind::Undefined | SymbolKind::WeakExternal | SymbolKind::Alias(_) => {}
+            SymbolKind::ImportSlot
+            | SymbolKind::DefinedLto
+            | SymbolKind::Undefined
+            | SymbolKind::WeakExternal
+            | SymbolKind::Alias(_) => {}
         }
     }
 }

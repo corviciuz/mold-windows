@@ -1,0 +1,478 @@
+//! LLVM LTO and ThinLTO integration via dynamic loading of `libLTO.dll` / `LTO.dll`.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use mold_common::mem::leak_bytes;
+use mold_common::path::path_bytes;
+use mold_common::sys::DynamicLibrary;
+use mold_common::{fatal, warn};
+
+use crate::arch::Target;
+use crate::context::Context;
+
+const LTO_SYMBOL_DEFINITION_MASK: u32 = 0x700;
+const LTO_SYMBOL_DEFINITION_REGULAR: u32 = 0x100;
+const LTO_SYMBOL_DEFINITION_TENTATIVE: u32 = 0x200;
+const LTO_SYMBOL_DEFINITION_WEAK: u32 = 0x300;
+const LTO_SYMBOL_SCOPE_MASK: u32 = 0x3800;
+const LTO_SYMBOL_SCOPE_INTERNAL: u32 = 0x800;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LtoObjectBuffer {
+    pub buffer: *const c_char,
+    pub size: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct LtoPlugin {
+    pub get_error_message: unsafe extern "C" fn() -> *const c_char,
+    pub module_create_from_memory_with_path:
+        unsafe extern "C" fn(*const c_void, usize, *const c_char) -> *mut c_void,
+    pub module_dispose: unsafe extern "C" fn(*mut c_void),
+    pub module_get_num_symbols: unsafe extern "C" fn(*mut c_void) -> u32,
+    pub module_get_symbol_name: unsafe extern "C" fn(*mut c_void, u32) -> *const c_char,
+    pub module_get_symbol_attribute: unsafe extern "C" fn(*mut c_void, u32) -> u32,
+    pub module_get_target_triple: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    pub module_get_linkeropts: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
+    pub module_is_thinlto: unsafe extern "C" fn(*mut c_void) -> bool,
+    pub codegen_create: unsafe extern "C" fn() -> *mut c_void,
+    pub codegen_dispose: unsafe extern "C" fn(*mut c_void),
+    pub codegen_add_module: unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool,
+    pub codegen_add_must_preserve_symbol: unsafe extern "C" fn(*mut c_void, *const c_char),
+    pub codegen_debug_options_array: Option<unsafe extern "C" fn(*mut c_void, *const *const c_char, c_int)>,
+    pub codegen_optimize: unsafe extern "C" fn(*mut c_void) -> bool,
+    pub codegen_compile_optimized: unsafe extern "C" fn(*mut c_void, *mut usize) -> *const c_void,
+    pub thinlto_debug_options: Option<unsafe extern "C" fn(*const *const c_char, c_int)>,
+    pub thinlto_create_codegen: unsafe extern "C" fn() -> *mut c_void,
+    pub thinlto_codegen_dispose: unsafe extern "C" fn(*mut c_void),
+    pub thinlto_codegen_add_must_preserve_symbol:
+        unsafe extern "C" fn(*mut c_void, *const c_char, c_int),
+    pub thinlto_codegen_add_cross_referenced_symbol:
+        unsafe extern "C" fn(*mut c_void, *const c_char, c_int),
+    pub thinlto_codegen_add_module:
+        unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, c_int),
+    pub thinlto_codegen_set_cache_dir: unsafe extern "C" fn(*mut c_void, *const c_char),
+    pub thinlto_codegen_process: unsafe extern "C" fn(*mut c_void),
+    pub thinlto_module_get_num_objects: unsafe extern "C" fn(*mut c_void) -> u32,
+    pub thinlto_module_get_object: unsafe extern "C" fn(*mut c_void, u32) -> LtoObjectBuffer,
+}
+
+impl LtoPlugin {
+    fn error_message(self) -> String {
+        unsafe {
+            let ptr = (self.get_error_message)();
+            if ptr.is_null() {
+                "unknown libLTO error".to_owned()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        }
+    }
+}
+
+unsafe fn dlsym<T>(lib: &DynamicLibrary, name: &CStr) -> T {
+    let ptr = lib
+        .symbol(name)
+        .unwrap_or_else(|| fatal!("LTO library is missing symbol '{}'", name.to_string_lossy()));
+    assert_eq!(size_of::<T>(), size_of::<*mut c_void>());
+    unsafe { std::mem::transmute_copy(&ptr) }
+}
+
+unsafe fn dlsym_opt<T>(lib: &DynamicLibrary, name: &CStr) -> Option<T> {
+    let ptr = lib.symbol(name)?;
+    assert_eq!(size_of::<T>(), size_of::<*mut c_void>());
+    Some(unsafe { std::mem::transmute_copy(&ptr) })
+}
+
+static LOADED_PLUGIN: OnceLock<LtoPlugin> = OnceLock::new();
+static LOADED_LIB: OnceLock<DynamicLibrary> = OnceLock::new();
+
+fn candidate_paths(explicit: Option<&Path>) -> Vec<PathBuf> {
+    let mut cands = Vec::new();
+    if let Some(p) = explicit {
+        cands.push(p.to_path_buf());
+        return cands;
+    }
+    if let Ok(env_p) = std::env::var("MOLD_LTO_LIBRARY")
+        && !env_p.is_empty()
+    {
+        cands.push(PathBuf::from(env_p));
+    }
+
+    #[cfg(windows)]
+    let names = ["libLTO.dll", "LTO.dll"];
+    #[cfg(target_os = "macos")]
+    let names = ["libLTO.dylib"];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let names = ["libLTO.so", "libLTO.so.20", "libLTO.so.19", "libLTO.so.18"];
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for name in names {
+            let p = dir.join(name);
+            if p.is_file() {
+                cands.push(p);
+            }
+        }
+        if let Some(lib_dir) = dir.parent().map(|p| p.join("lib")) {
+            for name in names {
+                let p = lib_dir.join(name);
+                if p.is_file() {
+                    cands.push(p);
+                }
+            }
+        }
+    }
+
+    for name in names {
+        cands.push(PathBuf::from(name));
+    }
+
+    #[cfg(windows)]
+    {
+        for fallback in [
+            r"C:\Program Files\LLVM\bin\LTO.dll",
+            r"C:\Program Files\LLVM\bin\libLTO.dll",
+            r"D:\Programmezez\msys64\clang64\bin\libLTO.dll",
+        ] {
+            let p = Path::new(fallback);
+            if p.is_file() {
+                cands.push(p.to_path_buf());
+            }
+        }
+    }
+
+    cands
+}
+
+pub fn load_plugin(explicit: Option<&Path>) -> LtoPlugin {
+    if let Some(p) = LOADED_PLUGIN.get() {
+        return *p;
+    }
+
+    let cands = candidate_paths(explicit);
+    let mut last_err = String::new();
+    let mut loaded: Option<DynamicLibrary> = None;
+    for path in &cands {
+        let Ok(c_path) = CString::new(path_bytes(path)) else {
+            continue;
+        };
+        match DynamicLibrary::open(&c_path) {
+            Ok(lib) => {
+                loaded = Some(lib);
+                break;
+            }
+            Err(e) => last_err = format!("{}: {e}", path.display()),
+        }
+    }
+
+    let lib = loaded.unwrap_or_else(|| {
+        fatal!(
+            "cannot link LLVM bitcode: failed to load LTO library (libLTO.dll / LTO.dll; pass /LTO-LIBRARY:<path> or add LLVM/Clang bin to PATH): {last_err}"
+        )
+    });
+
+    let plugin = unsafe {
+        LtoPlugin {
+            get_error_message: dlsym(&lib, c"lto_get_error_message"),
+            module_create_from_memory_with_path: dlsym(
+                &lib,
+                c"lto_module_create_from_memory_with_path",
+            ),
+            module_dispose: dlsym(&lib, c"lto_module_dispose"),
+            module_get_num_symbols: dlsym(&lib, c"lto_module_get_num_symbols"),
+            module_get_symbol_name: dlsym(&lib, c"lto_module_get_symbol_name"),
+            module_get_symbol_attribute: dlsym(&lib, c"lto_module_get_symbol_attribute"),
+            module_get_target_triple: dlsym(&lib, c"lto_module_get_target_triple"),
+            module_get_linkeropts: dlsym_opt(&lib, c"lto_module_get_linkeropts"),
+            module_is_thinlto: dlsym(&lib, c"lto_module_is_thinlto"),
+            codegen_create: dlsym(&lib, c"lto_codegen_create"),
+            codegen_dispose: dlsym(&lib, c"lto_codegen_dispose"),
+            codegen_add_module: dlsym(&lib, c"lto_codegen_add_module"),
+            codegen_add_must_preserve_symbol: dlsym(&lib, c"lto_codegen_add_must_preserve_symbol"),
+            codegen_debug_options_array: dlsym_opt(&lib, c"lto_codegen_debug_options_array"),
+            codegen_optimize: dlsym(&lib, c"lto_codegen_optimize"),
+            codegen_compile_optimized: dlsym(&lib, c"lto_codegen_compile_optimized"),
+            thinlto_debug_options: dlsym_opt(&lib, c"thinlto_debug_options"),
+            thinlto_create_codegen: dlsym(&lib, c"thinlto_create_codegen"),
+            thinlto_codegen_dispose: dlsym(&lib, c"thinlto_codegen_dispose"),
+            thinlto_codegen_add_must_preserve_symbol: dlsym(
+                &lib,
+                c"thinlto_codegen_add_must_preserve_symbol",
+            ),
+            thinlto_codegen_add_cross_referenced_symbol: dlsym(
+                &lib,
+                c"thinlto_codegen_add_cross_referenced_symbol",
+            ),
+            thinlto_codegen_add_module: dlsym(&lib, c"thinlto_codegen_add_module"),
+            thinlto_codegen_set_cache_dir: dlsym(&lib, c"thinlto_codegen_set_cache_dir"),
+            thinlto_codegen_process: dlsym(&lib, c"thinlto_codegen_process"),
+            thinlto_module_get_num_objects: dlsym(&lib, c"thinlto_module_get_num_objects"),
+            thinlto_module_get_object: dlsym(&lib, c"thinlto_module_get_object"),
+        }
+    };
+
+    let _ = LOADED_LIB.set(lib);
+    let _ = LOADED_PLUGIN.set(plugin);
+    plugin
+}
+
+#[derive(Clone, Debug)]
+pub struct LtoSymEntry {
+    pub name: &'static [u8],
+    pub is_defined: bool,
+    pub is_weak: bool,
+    pub is_common: bool,
+}
+
+#[derive(Debug)]
+pub struct LtoModule {
+    pub name: PathBuf,
+    pub data: &'static [u8],
+    pub handle: usize,
+    pub is_thin: bool,
+    pub syms: Vec<LtoSymEntry>,
+    pub drectve: &'static [u8],
+}
+
+fn target_matches_triple<E: Target>(triple: &str) -> bool {
+    let arch = triple.split('-').next().unwrap_or("");
+    match E::NAME {
+        "x86_64" => matches!(arch, "x86_64" | "amd64" | "x86_64h"),
+        "i386" => matches!(arch, "i386" | "i486" | "i586" | "i686"),
+        "arm64" => matches!(arch, "aarch64" | "arm64"),
+        _ => false,
+    }
+}
+
+pub fn parse_bitcode_module<E: Target>(
+    plugin: LtoPlugin,
+    name: PathBuf,
+    data: &'static [u8],
+) -> LtoModule {
+    let c_name = CString::new(path_bytes(&name)).unwrap_or_default();
+    let module = unsafe {
+        (plugin.module_create_from_memory_with_path)(
+            data.as_ptr().cast::<c_void>(),
+            data.len(),
+            c_name.as_ptr(),
+        )
+    };
+    if module.is_null() {
+        fatal!(
+            "{}: lto_module_create_from_memory failed: {}",
+            name.display(),
+            plugin.error_message()
+        );
+    }
+
+    let triple = unsafe {
+        let ptr = (plugin.module_get_target_triple)(module);
+        if ptr.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        }
+    };
+    if !triple.is_empty() && !target_matches_triple::<E>(&triple) {
+        unsafe { (plugin.module_dispose)(module) };
+        fatal!(
+            "{}: bitcode triple '{}' does not match target '{}'",
+            name.display(),
+            triple,
+            E::NAME
+        );
+    }
+
+    let is_thin = unsafe { (plugin.module_is_thinlto)(module) };
+    let num_syms = unsafe { (plugin.module_get_num_symbols)(module) };
+    let mut syms = Vec::with_capacity(num_syms as usize);
+    unsafe {
+        for i in 0..num_syms {
+            let name_ptr = (plugin.module_get_symbol_name)(module, i);
+            let attr = (plugin.module_get_symbol_attribute)(module, i);
+            let def = attr & LTO_SYMBOL_DEFINITION_MASK;
+            let scope = attr & LTO_SYMBOL_SCOPE_MASK;
+            // Internal-linkage symbols stay local to LTO and don't participate in COFF resolution.
+            if scope == LTO_SYMBOL_SCOPE_INTERNAL || name_ptr.is_null() {
+                continue;
+            }
+            let sym_name = leak_bytes(CStr::from_ptr(name_ptr).to_bytes().to_vec());
+            let is_defined = matches!(
+                def,
+                LTO_SYMBOL_DEFINITION_REGULAR
+                    | LTO_SYMBOL_DEFINITION_TENTATIVE
+                    | LTO_SYMBOL_DEFINITION_WEAK
+            );
+            syms.push(LtoSymEntry {
+                name: sym_name,
+                is_defined,
+                is_weak: def == LTO_SYMBOL_DEFINITION_WEAK,
+                is_common: def == LTO_SYMBOL_DEFINITION_TENTATIVE,
+            });
+        }
+    }
+
+    let drectve: &'static [u8] = if let Some(get_opts) = plugin.module_get_linkeropts {
+        unsafe {
+            let ptr = get_opts(module);
+            if ptr.is_null() {
+                &[]
+            } else {
+                let bytes = CStr::from_ptr(ptr).to_bytes();
+                if bytes.is_empty() { &[] } else { leak_bytes(bytes.to_vec()) }
+            }
+        }
+    } else {
+        &[]
+    };
+
+    LtoModule {
+        name,
+        data,
+        handle: module as usize,
+        is_thin,
+        syms,
+        drectve,
+    }
+}
+
+pub fn compile_lto_modules<E: Target>(
+    ctx: &mut Context<E>,
+    preserve: &[&'static [u8]],
+    cross_refs: &[&'static [u8]],
+) -> Vec<(PathBuf, &'static [u8])> {
+    let plugin = ctx
+        .lto_plugin
+        .unwrap_or_else(|| load_plugin(ctx.args.lto_library.as_deref()));
+
+    let all_thin = ctx.lto_modules.iter().all(|m| m.is_thin);
+    let mllvm: Vec<CString> = ctx
+        .args
+        .mllvm
+        .iter()
+        .filter_map(|o| CString::new(o.as_slice()).ok())
+        .collect();
+    let mllvm_ptrs: Vec<*const c_char> = mllvm.iter().map(|s| s.as_ptr()).collect();
+
+    if all_thin {
+        if !mllvm_ptrs.is_empty()
+            && let Some(set_dbg) = plugin.thinlto_debug_options
+        {
+            unsafe { set_dbg(mllvm_ptrs.as_ptr(), mllvm_ptrs.len() as c_int) };
+        }
+        let cg = unsafe { (plugin.thinlto_create_codegen)() };
+        if cg.is_null() {
+            fatal!("thinlto_create_codegen failed: {}", plugin.error_message());
+        }
+
+        if let Some(cache_dir) = &ctx.args.lto_cache_dir {
+            if !cache_dir.is_dir()
+                && let Err(e) = std::fs::create_dir_all(cache_dir)
+            {
+                warn!("unable to create ThinLTO cache directory {}: {e}", cache_dir.display());
+            } else if let Ok(c_dir) = CString::new(path_bytes(cache_dir)) {
+                unsafe { (plugin.thinlto_codegen_set_cache_dir)(cg, c_dir.as_ptr()) };
+            }
+        }
+
+        for &name in preserve {
+            unsafe {
+                (plugin.thinlto_codegen_add_must_preserve_symbol)(
+                    cg,
+                    name.as_ptr().cast(),
+                    name.len() as c_int,
+                );
+            }
+        }
+        for &name in cross_refs {
+            unsafe {
+                (plugin.thinlto_codegen_add_cross_referenced_symbol)(
+                    cg,
+                    name.as_ptr().cast(),
+                    name.len() as c_int,
+                );
+            }
+        }
+        for (idx, m) in ctx.lto_modules.iter().enumerate() {
+            let unique_id = format!("{}#{idx}", m.name.display());
+            let c_id = CString::new(unique_id).unwrap_or_default();
+            unsafe {
+                (plugin.thinlto_codegen_add_module)(
+                    cg,
+                    c_id.as_ptr(),
+                    m.data.as_ptr().cast(),
+                    m.data.len() as c_int,
+                );
+            }
+        }
+
+        unsafe { (plugin.thinlto_codegen_process)(cg) };
+        let count = unsafe { (plugin.thinlto_module_get_num_objects)(cg) };
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let buf = unsafe { (plugin.thinlto_module_get_object)(cg, i) };
+            if buf.size == 0 || buf.buffer.is_null() {
+                continue;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(buf.buffer.cast::<u8>(), buf.size) };
+            let leaked = leak_bytes(slice.to_vec());
+            let obj_path = ctx
+                .lto_modules
+                .get(i as usize)
+                .map(|m| m.name.with_extension("thinlto.obj"))
+                .unwrap_or_else(|| PathBuf::from(format!("lto-{i}.obj")));
+            out.push((obj_path, leaked));
+        }
+
+        unsafe { (plugin.thinlto_codegen_dispose)(cg) };
+        for m in &ctx.lto_modules {
+            unsafe { (plugin.module_dispose)(m.handle as *mut c_void) };
+        }
+        ctx.lto_modules.clear();
+        return out;
+    }
+
+    // Regular (full) LTO fallback when any module is full bitcode.
+    let cg = unsafe { (plugin.codegen_create)() };
+    if cg.is_null() {
+        fatal!("lto_codegen_create failed: {}", plugin.error_message());
+    }
+    if !mllvm_ptrs.is_empty()
+        && let Some(set_dbg) = plugin.codegen_debug_options_array
+    {
+        unsafe { set_dbg(cg, mllvm_ptrs.as_ptr(), mllvm_ptrs.len() as c_int) };
+    }
+    for m in &ctx.lto_modules {
+        if unsafe { (plugin.codegen_add_module)(cg, m.handle as *mut c_void) } {
+            fatal!("lto_codegen_add_module failed: {}", plugin.error_message());
+        }
+    }
+    for &name in preserve {
+        if let Ok(c_name) = CString::new(name) {
+            unsafe { (plugin.codegen_add_must_preserve_symbol)(cg, c_name.as_ptr()) };
+        }
+    }
+    if unsafe { (plugin.codegen_optimize)(cg) } {
+        fatal!("lto_codegen_optimize failed: {}", plugin.error_message());
+    }
+    let mut size = 0usize;
+    let ptr = unsafe { (plugin.codegen_compile_optimized)(cg, &raw mut size) };
+    if ptr.is_null() || size == 0 {
+        fatal!("lto_codegen_compile_optimized failed: {}", plugin.error_message());
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) };
+    let leaked = leak_bytes(slice.to_vec());
+
+    unsafe { (plugin.codegen_dispose)(cg) };
+    for m in &ctx.lto_modules {
+        unsafe { (plugin.module_dispose)(m.handle as *mut c_void) };
+    }
+    ctx.lto_modules.clear();
+
+    vec![(PathBuf::from("lto-merged.obj"), leaked)]
+}

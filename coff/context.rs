@@ -165,6 +165,8 @@ pub struct DelayLayout {
 pub struct Context<E: Target> {
     pub args: ParsedArgs,
     pub objs: Vec<ObjectFile>,
+    pub lto_modules: Vec<crate::lto::LtoModule>,
+    pub lto_plugin: Option<crate::lto::LtoPlugin>,
     pub imports: Vec<ImportMember>,
     pub archives: Vec<ArchiveFile>,
     pub symbols: SymbolTable,
@@ -208,6 +210,8 @@ impl<E: Target> Context<E> {
         Self {
             args,
             objs: Vec::new(),
+            lto_modules: Vec::new(),
+            lto_plugin: None,
             imports: Vec::new(),
             archives: Vec::new(),
             symbols: SymbolTable::default(),

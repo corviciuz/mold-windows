@@ -8,6 +8,7 @@ pub type SymbolId = u32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileId {
     Obj(u32),
+    Lto(u32),
     Import(u32),
     Internal,
 }
@@ -16,6 +17,7 @@ pub enum FileId {
 pub enum SymbolKind {
     Undefined,
     DefinedSection,
+    DefinedLto,
     DefinedAbsolute,
     DefinedImageBase,
     DefinedCommon,
@@ -79,6 +81,7 @@ impl Symbol {
         matches!(
             self.kind,
             SymbolKind::DefinedSection
+                | SymbolKind::DefinedLto
                 | SymbolKind::DefinedAbsolute
                 | SymbolKind::DefinedImageBase
                 | SymbolKind::DefinedSynthetic
