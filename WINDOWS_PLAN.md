@@ -145,7 +145,7 @@
 
 ---
 
-### Фаза 5. Оптимизации: GC (`/OPT:REF`), ICF (`/OPT:ICF`) и LTO
+### Фаза 5. Оптимизации: GC (`/OPT:REF`), ICF (`/OPT:ICF`) и LTO *(ВЫПОЛНЕНО)*
 
 **Задачи:**
 1. **Dead Stripping (`/OPT:REF` / `/OPT:NOREF`):**
