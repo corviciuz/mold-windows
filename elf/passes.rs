@@ -352,25 +352,49 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
 // with an at sign (i.e. `foo@VER1`) refers to a different symbol. When a
 // DSO defines `foo` with the default version, symbol resolution makes
 // `foo@VER1` a proxy for `foo` by marking it versioned_default and setting
-// its origin to `foo`. This function redirects every reference to such a
-// proxy to `foo`.
+// its origin to `foo`.
+//
+// If `foo` was resolved to that DSO, the two names are one symbol, and this
+// function redirects every reference to the proxy to `foo`. Otherwise `foo`
+// is another file's, such as a function that wraps the DSO's and calls it
+// as `foo@VER1`, and the proxy becomes the DSO's symbol of its own, as if
+// its version were not the default.
 fn resolve_default_symver<E: Target>(ctx: &mut Context<E>) {
     let Context { objs, dsos, symbols, .. } = ctx;
-    objs.par_iter_mut().for_each(|file| {
-        let start = file.base.first_global.min(file.base.symbols.len());
-        for id in &mut file.base.symbols[start..] {
-            if symbols[*id].is_versioned_default() {
-                *id = symbols[*id].symbol_origin().unwrap();
-            }
+
+    // Redirects a reference to a proxy, or returns the proxy if `foo` is
+    // another file's.
+    let redirect = |id: &mut SymbolId| {
+        let sym = &symbols[*id];
+        if !sym.is_versioned_default() {
+            return None;
         }
-    });
-    dsos.par_iter_mut().for_each(|file| {
-        for id in &mut file.base.symbols {
-            if symbols[*id].is_versioned_default() {
-                *id = symbols[*id].symbol_origin().unwrap();
-            }
+        let origin = sym.symbol_origin().unwrap();
+        if symbols[origin].file() == sym.file() {
+            *id = origin;
+            return None;
         }
-    });
+        Some(*id)
+    };
+
+    let mut proxies: Vec<SymbolId> = objs
+        .par_iter_mut()
+        .flat_map_iter(|file| {
+            let start = file.base.first_global.min(file.base.symbols.len());
+            file.base.symbols[start..].iter_mut().filter_map(redirect)
+        })
+        .collect();
+    proxies.par_extend(
+        dsos.par_iter_mut().flat_map_iter(|file| file.base.symbols.iter_mut().filter_map(redirect)),
+    );
+
+    for id in proxies {
+        let sym = &mut symbols[id];
+        if sym.is_versioned_default() {
+            let Some(FileId::Dso(dso)) = sym.file() else { unreachable!() };
+            dsos[dso.index()].add_default_symver(id, sym);
+        }
+    }
 }
 
 fn clear_symbol<E: Target>(sym: &mut Symbol) {
@@ -673,9 +697,6 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
     // symbol, and then mark reachable objects to decide which files to
     // include in the output.
     resolve_symbols_pass(ctx, &files, false);
-    let t = ctx.timer("resolve_default_symver");
-    resolve_default_symver(ctx);
-    drop(t);
     let t = ctx.timer("mark_live_objects");
     mark_live_objects(ctx);
     drop(t);
@@ -731,6 +752,11 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
 
     // Redo symbol resolution
     resolve_symbols_pass(ctx, &files, true);
+
+    // Only now is it known which file each symbol is resolved to.
+    let t = ctx.timer("resolve_default_symver");
+    resolve_default_symver(ctx);
+    drop(t);
 }
 
 /// Removes unreachable files from the live file lists.
@@ -1006,9 +1032,7 @@ fn output_name<E: Target>(
     }
 
     if args.z_keep_text_section_prefix {
-        for prefix in
-            [".text.hot.", ".text.unknown.", ".text.unlikely.", ".text.startup.", ".text.exit."]
-        {
+        for prefix in [".text.hot.", ".text.unknown.", ".text.unlikely."] {
             let stem = &prefix[..prefix.len() - 1];
             if name == stem.as_bytes() || name.starts_with(prefix.as_bytes()) {
                 return BStr::new(stem.as_bytes());
@@ -1016,7 +1040,13 @@ fn output_name<E: Target>(
         }
     }
 
+    // The compiler puts functions that run only at startup, such as
+    // constructors of global objects, into .text.startup and those that
+    // run only at exit into .text.exit. We keep them out of .text so that
+    // they are not scattered over it.
     const PREFIXES: &[&str] = &[
+        ".text.startup.",
+        ".text.exit.",
         ".text.",
         ".data.rel.ro.",
         ".data.",
@@ -1599,6 +1629,32 @@ pub fn check_arm64_feature_errors<E: Target>(ctx: &Context<E>) {
                     "{file}: -z gcs-report-dynamic=error: missing GNU_PROPERTY_AARCH64_FEATURE_1_GCS"
                 );
             }
+        }
+    }
+}
+
+// A segment that is both writable and executable is a security risk, so
+// GNU ld warns about a PT_LOAD with all of the read, write and execute
+// permissions unless it has no size. --no-warn-rwx-segments turns the
+// warning off and --error-rwx-segments turns it into an error. We do the
+// same. Such a segment comes from a section that is writable and
+// executable or from --omagic. GNU ld also reports an executable PT_TLS,
+// which we never create.
+pub fn check_rwx_segments<E: Target>(ctx: &Context<E>) {
+    let Some(phdr) = &ctx.phdr else { return };
+    if !ctx.args.warn_rwx_segments {
+        return;
+    }
+
+    let is_rwx = |p: &ElfPhdr<E>| {
+        p.p_type() == PT_LOAD && p.p_flags() == (PF_R | PF_W | PF_X) && p.p_memsz() != 0
+    };
+    if phdr.phdrs.iter().any(is_rwx) {
+        let output = ctx.args.output.display();
+        if ctx.args.error_rwx_segments {
+            error!("{output} has a LOAD segment with RWX permissions");
+        } else {
+            warn!("{output} has a LOAD segment with RWX permissions");
         }
     }
 }
@@ -3306,7 +3362,11 @@ pub fn compute_address_significance<E: Target>(ctx: &Context<E>) {
 //   .rela.dyn
 //   .rela.plt
 //   <readonly data>
-//   <code>
+//   .init
+//   .fini
+//   .text.startup
+//   .text.exit
+//   <other code>
 //   <tdata>
 //   <tbss>
 //   <writable relro data>
@@ -3340,6 +3400,10 @@ pub fn compute_address_significance<E: Target>(ctx: &Context<E>) {
 // requirement. I believe each .note section size is a multiple of its
 // alignment, so by sorting them by alignment, we should be able to
 // avoid a gap between .note sections.
+//
+// .init, .fini, .text.startup and .text.exit contain code that runs
+// only at startup or at exit. They are placed at the beginning of the
+// code so that the loader can page them in together.
 //
 // .toc is placed right after .got for PPC64. The PPC-specific .toc
 // section contains data that may be accessed with a 16-bit offset
@@ -3391,6 +3455,10 @@ fn sort_output_sections_regular<E: Target>(ctx: &mut Context<E>) {
             return -(hdr.shdr.sh_addralign.get() as i64);
         }
         match id {
+            _ if hdr.name == b".init" => -4,
+            _ if hdr.name == b".fini" => -3,
+            _ if hdr.name == b".text.startup" => -2,
+            _ if hdr.name == b".text.exit" => -1,
             ChunkId::Got => 2,
             _ if hdr.name == b".toc" => 3,
             ChunkId::RelroPadding => i64::MAX,

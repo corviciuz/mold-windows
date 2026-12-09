@@ -109,6 +109,8 @@ Options:
   --dynamic-list-data         Add data symbols to dynamic symbols
   --eh-frame-hdr              Create .eh_frame_hdr section
     --no-eh-frame-hdr
+  --error-rwx-segments        Report an RWX segment as an error instead of a warning
+    --no-error-rwx-segments
   --exclude-libs LIB,LIB,..   Mark all symbols in given libraries as hidden
   --export-dynamic-symbol     Put symbols matching glob in the dynamic symbol table
   --export-dynamic-symbol-list=FILE
@@ -188,6 +190,8 @@ Options:
   --warn-common               Warn about common symbols
     --no-warn-common
   --warn-once                 Ignored
+  --warn-rwx-segments         Warn about a segment that is writable and executable (default except on SPARC)
+    --no-warn-rwx-segments
   --warn-shared-textrel       Warn if the output .so needs text relocations
   --warn-textrel              Warn if the output file needs text relocations
   --warn-unresolved-symbols   Report unresolved symbols as warnings
@@ -206,7 +210,7 @@ Options:
   -z global                   Set DF_1_GLOBAL flag
   -z initfirst                Mark DSO to be initialized first at runtime
   -z interpose                Mark object to interpose all DSOs but the executable
-  -z keep-text-section-prefix Keep .text.{hot,unknown,unlikely,startup,exit} as separate sections in the final binary
+  -z keep-text-section-prefix Keep .text.{hot,unknown,unlikely} as separate sections in the final binary
     -z nokeep-text-section-prefix
   -z lazy                     Enable lazy function resolution (default)
   -z max-page-size=VALUE      Use VALUE as the memory page size
@@ -470,6 +474,7 @@ pub struct Args {
     pub eh_frame_hdr: bool,
     pub emit_relocs: bool,
     pub enable_new_dtags: bool,
+    pub error_rwx_segments: bool,
     pub execute_only: bool,
     pub export_dynamic: bool,
     pub fork: bool,
@@ -507,6 +512,7 @@ pub struct Args {
     pub undefined_version: bool,
     pub use_android_relr_tags: bool,
     pub warn_common: bool,
+    pub warn_rwx_segments: bool,
     pub warn_textrel: bool,
     pub z_copyreloc: bool,
     pub z_delete: bool,
@@ -534,6 +540,7 @@ pub struct Args {
     pub z_text: bool,
     pub zero_to_bss: bool,
     pub compress_debug_sections: DebugCompression,
+    pub fat_lto_objects: Option<bool>,
     pub filler: Option<u8>,
     pub spare_dynamic_tags: i64,
     pub spare_program_headers: i64,
@@ -615,6 +622,7 @@ impl Default for Args {
             eh_frame_hdr: true,
             emit_relocs: false,
             enable_new_dtags: true,
+            error_rwx_segments: false,
             execute_only: false,
             export_dynamic: false,
             fork: true,
@@ -652,6 +660,7 @@ impl Default for Args {
             undefined_version: false,
             use_android_relr_tags: false,
             warn_common: false,
+            warn_rwx_segments: true,
             warn_textrel: false,
             z_copyreloc: true,
             z_delete: true,
@@ -679,6 +688,7 @@ impl Default for Args {
             z_text: false,
             zero_to_bss: false,
             compress_debug_sections: DebugCompression::None,
+            fat_lto_objects: None,
             filler: None,
             spare_dynamic_tags: 5,
             spare_program_headers: 0,
@@ -1167,6 +1177,11 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
     // we write addends to relocated places.
     a.apply_dynamic_relocs = !matches!(target.family, Family::Sparc64 | Family::RiscV);
 
+    // SPARC's .plt is writable and executable because the dynamic loader
+    // writes code to it, so a segment that is both is normal there. As
+    // GNU ld does, we don't warn about one unless we are told to.
+    a.warn_rwx_segments = target.family != Family::Sparc64;
+
     let mut cursor = ArgCursor { args: raw_cmdline, index: 1 };
     let mut arg = "";
     let mut raw_arg = OsStr::new("");
@@ -1461,6 +1476,13 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             mold_common::error::set_color(false);
         } else if let Some(value) = cursor.read_switch("warn-common", "no-warn-common") {
             a.warn_common = value;
+        } else if let Some(value) = cursor.read_switch("warn-rwx-segments", "no-warn-rwx-segments")
+        {
+            a.warn_rwx_segments = value;
+        } else if let Some(value) =
+            cursor.read_switch("error-rwx-segments", "no-error-rwx-segments")
+        {
+            a.error_rwx_segments = value;
         } else if cursor.read_flag("warn-once") {
             // Ignored for GNU ld compatibility, as in C++ mold.
         } else if cursor.read_flag("warn-shared-textrel") {
@@ -1732,6 +1754,8 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             a.plugin_opt.push(raw_arg.as_encoded_bytes().to_vec());
         } else if let Some(option) = cursor.read_lto_option() {
             a.plugin_opt.push(option);
+        } else if let Some(value) = cursor.read_switch("--fat-lto-objects", "no-fat-lto-objects") {
+            a.fat_lto_objects = Some(value);
         } else if read_arg!("thread-count") {
             a.thread_count = Some(parse_number("thread-count", arg).max(1) as usize);
         } else if cursor.read_flag("threads") {
@@ -1826,10 +1850,10 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             || cursor.read_flag("nodefaultlibs")
             || cursor.read_flag("warn-constructors")
             || cursor.read_flag("warn-execstack")
+            || cursor.read_flag("warn-execstack-objects")
             || cursor.read_flag("no-warn-execstack")
+            || cursor.read_flag("error-execstack")
             || cursor.read_flag("no-error-execstack")
-            || cursor.read_flag("no-warn-rwx-segments")
-            || cursor.read_flag("no-error-rwx-segments")
             || cursor.read_flag("long-plt")
             || cursor.read_flag("secure-plt")
             || read_arg!("rpath-link", true)
