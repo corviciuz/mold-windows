@@ -18,7 +18,7 @@ use crate::input_files::{
 };
 use crate::pe::*;
 use crate::rsrc::{ResKey, ResourceEntry, build_manifest_xml, parse_res_bytes};
-use crate::symbol::{FileId, SymbolId, SymbolKind};
+use crate::symbol::{FileId, Symbol, SymbolId, SymbolKind};
 
 enum ParsedInput {
     Obj(ObjectFile),
@@ -325,7 +325,8 @@ fn add_object<E: Target>(
             match sym.kind {
                 SymbolKind::Undefined
                 | SymbolKind::DefinedCommon
-                | SymbolKind::WeakExternal => {
+                | SymbolKind::WeakExternal
+                | SymbolKind::Alias(_) => {
                     sym.kind = SymbolKind::DefinedSection;
                     sym.file = Some(FileId::Obj(obj_idx));
                     sym.index = sec_idx as u32;
@@ -382,13 +383,13 @@ fn add_object<E: Target>(
                 | SymbolKind::DefinedSynthetic
                 | SymbolKind::ImportSlot
                 | SymbolKind::ImportThunk
-                | SymbolKind::ImportDataPseudo
-                | SymbolKind::Alias(_) => {
+                | SymbolKind::ImportDataPseudo => {
                     if sym.file == Some(FileId::Internal) {
                         sym.kind = SymbolKind::DefinedSection;
                         sym.file = Some(FileId::Obj(obj_idx));
                         sym.index = sec_idx as u32;
                         sym.value = u64::from(ext.value);
+                        sym.comdat_selection = obj.sections[sec_idx].comdat_selection;
                     } else if ctx.args.force_multiple {
                         warn!(
                             "duplicate symbol: {} in {}",
@@ -415,7 +416,31 @@ fn add_object<E: Target>(
         } else if ext.sec_num == IMAGE_SYM_UNDEFINED {
             if ext.storage_class == IMAGE_SYM_CLASS_WEAK_EXTERNAL {
                 let target_raw = ext.weak_tag_index.unwrap_or(0) as usize;
-                let target_gid = local_to_global.get(target_raw).and_then(|o| *o);
+                let target_gid = local_to_global.get(target_raw).and_then(|o| *o).or_else(|| {
+                    match obj.reloc_targets.get(target_raw).copied() {
+                        Some(RelocTarget::Section { sec_idx, value }) => {
+                            let mut s = Symbol::new(b"<weak-static-target>");
+                            s.kind = SymbolKind::DefinedSection;
+                            s.file = Some(FileId::Obj(obj_idx));
+                            s.index = sec_idx;
+                            s.value = value;
+                            let id = ctx.symbols.syms.len() as SymbolId;
+                            ctx.symbols.syms.push(s);
+                            Some(id)
+                        }
+                        Some(RelocTarget::Absolute(val)) => {
+                            let mut s = Symbol::new(b"<weak-abs-target>");
+                            s.kind = SymbolKind::DefinedAbsolute;
+                            s.file = Some(FileId::Obj(obj_idx));
+                            s.value = val;
+                            s.rva = val;
+                            let id = ctx.symbols.syms.len() as SymbolId;
+                            ctx.symbols.syms.push(s);
+                            Some(id)
+                        }
+                        _ => None,
+                    }
+                });
                 if let Some(tgid) = target_gid {
                     let sym = &mut ctx.symbols.syms[gid as usize];
                     if matches!(sym.kind, SymbolKind::Undefined) {
@@ -523,7 +548,7 @@ fn add_bitcode<E: Target>(
         let sym = &mut ctx.symbols.syms[gid as usize];
         if entry.is_defined {
             let replace = match sym.kind {
-                SymbolKind::Undefined | SymbolKind::WeakExternal => true,
+                SymbolKind::Undefined | SymbolKind::WeakExternal | SymbolKind::Alias(_) => true,
                 SymbolKind::DefinedCommon => !entry.is_common,
                 SymbolKind::DefinedLto => !entry.is_weak && sym.value == 1,
                 _ => sym.file == Some(FileId::Internal),
@@ -973,7 +998,9 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
 
             let mut alias_activated = false;
             for &(from_id, to_id) in &state.alternates {
-                if !ctx.symbols.syms[from_id as usize].is_defined() {
+                if !ctx.symbols.syms[from_id as usize].is_defined()
+                    && ctx.symbols.resolve_alias(to_id) != from_id
+                {
                     ctx.symbols.syms[from_id as usize].kind = SymbolKind::Alias(to_id);
                     if !ctx.symbols.syms[to_id as usize].is_defined() {
                         state.undef_queue.push_back(to_id);
@@ -987,7 +1014,9 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
 
             let mut weak_activated = false;
             for &(sym_id, target_id, _chars) in &state.weak_externals {
-                if ctx.symbols.syms[sym_id as usize].kind == SymbolKind::WeakExternal {
+                if ctx.symbols.syms[sym_id as usize].kind == SymbolKind::WeakExternal
+                    && ctx.symbols.resolve_alias(target_id) != sym_id
+                {
                     ctx.symbols.syms[sym_id as usize].kind = SymbolKind::Alias(target_id);
                     if !ctx.symbols.syms[target_id as usize].is_defined() {
                         state.undef_queue.push_back(target_id);
@@ -1923,5 +1952,66 @@ mod tests {
         assert_eq!(next_free_ordinal(&used, &mut next), Some(u16::MAX));
         used.insert(u16::MAX);
         assert_eq!(next_free_ordinal(&used, &mut next), None);
+    }
+
+    #[test]
+    fn strong_object_definition_overrides_alias() {
+        use crate::cmdline::ParsedArgs;
+        use crate::input_files::{InputSection, ObjectFile, ParsedObjSymbol};
+        use crate::x86_64::X86_64;
+
+        let mut ctx = Context::<X86_64>::new(ParsedArgs::default());
+        let a_id = ctx.symbols.get_or_intern(b"weak_or_alt");
+        let b_id = ctx.symbols.get_or_intern(b"fallback");
+        ctx.symbols.syms[a_id as usize].kind = SymbolKind::Alias(b_id);
+
+        let obj = ObjectFile {
+            name: PathBuf::from("strong.obj"),
+            sections: vec![InputSection {
+                name: b".text",
+                base_name: b".text",
+                suffix: b"",
+                characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+                align: 16,
+                raw_size: 1,
+                data: &[0xC3],
+                relocs: &[],
+                comdat_selection: 0,
+                comdat_assoc_sec: None,
+                comdat_checksum: 0,
+                comdat_leader_sym: None,
+                live: true,
+                addrsig: false,
+                folded_into: None,
+                out_sec_idx: 0,
+                out_offset: 0,
+            }],
+            drectve: &[],
+            ext_symbols: vec![ParsedObjSymbol {
+                sym_idx: 0,
+                name: b"weak_or_alt",
+                value: 0,
+                sec_num: 1,
+                storage_class: IMAGE_SYM_CLASS_EXTERNAL,
+                weak_tag_index: None,
+                weak_characteristics: 0,
+            }],
+            reloc_targets: vec![RelocTarget::Section { sec_idx: 0, value: 0 }],
+            num_raw_syms: 1,
+            guard_fids: Vec::new(),
+            guard_longjmp: Vec::new(),
+            guard_iat: Vec::new(),
+            guard_ehcont: Vec::new(),
+            sxdata: Vec::new(),
+            feat_00: None,
+            has_addrsig: false,
+            addrsig_syms: Vec::new(),
+            llvm_lto_bitcode: None,
+        };
+
+        let mut state = ResolutionState::new();
+        add_object(&mut ctx, &mut state, obj);
+        assert_eq!(ctx.symbols.syms[a_id as usize].kind, SymbolKind::DefinedSection);
+        assert_eq!(ctx.symbols.syms[a_id as usize].file, Some(FileId::Obj(0)));
     }
 }
