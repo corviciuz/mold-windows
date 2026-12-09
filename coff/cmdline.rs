@@ -177,6 +177,7 @@ pub struct ParsedArgs {
     pub opt_ref: Option<bool>,
     pub opt_icf: IcfMode,
     pub ltcg: bool,
+    pub fat_lto_objects: bool,
     pub lto_library: Option<PathBuf>,
     pub lto_cache_dir: Option<PathBuf>,
     pub lto_cache_policy: Option<String>,
@@ -265,6 +266,7 @@ impl Default for ParsedArgs {
             opt_ref: None,
             opt_icf: IcfMode::None,
             ltcg: false,
+            fat_lto_objects: false,
             lto_library: None,
             lto_cache_dir: None,
             lto_cache_policy: None,
@@ -663,6 +665,10 @@ fn apply_flag(
             }
         } else if key.eq_ignore_ascii_case("ltcg") {
             parsed.ltcg = !matches!(val, Some(v) if v.eq_ignore_ascii_case("off"));
+        } else if key.eq_ignore_ascii_case("fat-lto-objects") {
+            parsed.fat_lto_objects = !matches!(val, Some(v) if v.eq_ignore_ascii_case("no"));
+        } else if key.eq_ignore_ascii_case("no-fat-lto-objects") {
+            parsed.fat_lto_objects = false;
         } else if key.eq_ignore_ascii_case("lld-lto-cache")
             || key.eq_ignore_ascii_case("lldltocache")
             || key.eq_ignore_ascii_case("lto-cache")
@@ -875,6 +881,7 @@ mod tests {
             "/BASE:0x140000000",
             "/FIXED",
             "/RELEASE",
+            "/fat-lto-objects",
             "--version",
             "main.obj",
         ]);
@@ -900,7 +907,11 @@ mod tests {
         assert_eq!(parsed.image_base, Some(0x140000000));
         assert!(parsed.fixed);
         assert!(parsed.release);
+        assert!(parsed.fat_lto_objects);
         assert_eq!(parsed.inputs, vec![PathBuf::from("main.obj")]);
+
+        let no_fat = parse_args(&to_args(&["lld-link", "/fat-lto-objects", "/fat-lto-objects:no", "a.obj"]));
+        assert!(!no_fat.fat_lto_objects);
     }
 
     #[test]

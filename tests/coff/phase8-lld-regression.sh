@@ -167,3 +167,30 @@ not "$LLD_LINK_MOLD" /nologo /machine:x64 /out:"$win_t/bad3.exe" "$win_t/layout_
 printf '\x00\x00\x00\x00\x20\x00\x00\x00\xff\xff\x00\x00\xff\xff\x00\x00\x10\x00\x00\x00\x20\x00\x00\x00' > "$t/bad.res"
 not "$LLD_LINK_MOLD" /nologo /machine:x64 /out:"$win_t/bad4.exe" "$win_t/layout_test.obj" "$win_t/bad.res" 2> "$t/bad4.err"
 ! grep -q "panicked at" "$t/bad4.err"
+
+# -----------------------------------------------------------------------------
+# 5. .text.startup and .text.exit ordering at the beginning of code
+# -----------------------------------------------------------------------------
+cat <<'EOF' > "$t/startup_order.c"
+#include <stdio.h>
+
+__attribute__((section(".text.startup.early")))
+int startup_helper(void) { return 10; }
+
+__attribute__((section(".text.exit.cleanup")))
+int exit_helper(void) { return 20; }
+
+int regular_helper(void) { return 30; }
+
+int main(void) {
+  uintptr_t s = (uintptr_t)&startup_helper;
+  uintptr_t e = (uintptr_t)&exit_helper;
+  uintptr_t r = (uintptr_t)&regular_helper;
+  uintptr_t m = (uintptr_t)&main;
+  printf("order:%d:%d:%d:%d\n", s < e, e < r, r < m || m < r, startup_helper() + exit_helper() + regular_helper());
+  return (s < e && e < r && e < m) ? 0 : 1;
+}
+EOF
+"$clang_bin" -O2 -c "$t/startup_order.c" -o "$t/startup_order.o"
+"$clang_bin" -fuse-ld="$MOLD" "$t/startup_order.o" -o "$t/startup_order.exe"
+"$t/startup_order.exe" | grep -q '^order:1:1:1:60$'

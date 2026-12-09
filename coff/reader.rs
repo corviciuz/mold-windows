@@ -566,6 +566,27 @@ fn add_import<E: Target>(ctx: &mut Context<E>, mut imp: ImportMember) {
     ctx.imports.push(imp);
 }
 
+fn consume_parsed_non_container<E: Target>(
+    ctx: &mut Context<E>,
+    state: &mut ResolutionState,
+    item: ParsedInput,
+) {
+    match item {
+        ParsedInput::Obj(obj) => {
+            if ctx.args.fat_lto_objects
+                && let Some(bitcode) = obj.llvm_lto_bitcode
+            {
+                add_bitcode(ctx, state, obj.name, bitcode);
+            } else {
+                add_object(ctx, state, obj);
+            }
+        }
+        ParsedInput::Bitcode(bname, data) => add_bitcode(ctx, state, bname, data),
+        ParsedInput::Import(imp) => add_import(ctx, imp),
+        ParsedInput::Archive(_) | ParsedInput::Res(_) => unreachable!(),
+    }
+}
+
 fn open_default_libs<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) -> bool {
     let mut added_archive = false;
     while let Some(lib_name) = state.defaultlib_queue.pop_front() {
@@ -594,10 +615,8 @@ fn open_default_libs<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionStat
                 ctx.archives.push(ar);
                 added_archive = true;
             }
-            ParsedInput::Obj(obj) => add_object(ctx, state, obj),
-            ParsedInput::Bitcode(bname, data) => add_bitcode(ctx, state, bname, data),
-            ParsedInput::Import(imp) => add_import(ctx, imp),
             ParsedInput::Res(res) => ctx.resources.extend(res),
+            other => consume_parsed_non_container(ctx, state, other),
         }
     }
     added_archive
@@ -643,12 +662,7 @@ fn pull_archives<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) -
                 String::from_utf8_lossy(sym_name)
             );
         }
-        match parse_member_bytes::<E>(member_name, member_bytes) {
-            ParsedInput::Obj(obj) => add_object(ctx, state, obj),
-            ParsedInput::Bitcode(bname, data) => add_bitcode(ctx, state, bname, data),
-            ParsedInput::Import(imp) => add_import(ctx, imp),
-            ParsedInput::Archive(_) | ParsedInput::Res(_) => unreachable!(),
-        }
+        consume_parsed_non_container(ctx, state, parse_member_bytes::<E>(member_name, member_bytes));
         loaded_any = true;
     }
     loaded_any
@@ -860,9 +874,6 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
 
     for (idx, item) in parsed.into_iter().enumerate() {
         match item {
-            ParsedInput::Obj(obj) => add_object(ctx, &mut state, obj),
-            ParsedInput::Bitcode(bname, data) => add_bitcode(ctx, &mut state, bname, data),
-            ParsedInput::Import(imp) => add_import(ctx, imp),
             ParsedInput::Res(res) => ctx.resources.extend(res),
             ParsedInput::Archive(ar) => {
                 let fname_lower = input_paths[idx]
@@ -881,20 +892,18 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                             continue;
                         }
                         if let Some((full_name, member_bytes)) = ar.read_member(off) {
-                            match parse_member_bytes::<E>(full_name, member_bytes) {
-                                ParsedInput::Obj(obj) => add_object(ctx, &mut state, obj),
-                                ParsedInput::Bitcode(bname, data) => {
-                                    add_bitcode(ctx, &mut state, bname, data)
-                                }
-                                ParsedInput::Import(imp) => add_import(ctx, imp),
-                                ParsedInput::Archive(_) | ParsedInput::Res(_) => unreachable!(),
-                            }
+                            consume_parsed_non_container(
+                                ctx,
+                                &mut state,
+                                parse_member_bytes::<E>(full_name, member_bytes),
+                            );
                         }
                     }
                 } else {
                     ctx.archives.push(ar);
                 }
             }
+            other => consume_parsed_non_container(ctx, &mut state, other),
         }
     }
 

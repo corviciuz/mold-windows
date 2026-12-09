@@ -131,21 +131,35 @@ fn is_dtor_sec(name: &[u8]) -> bool {
     name == b".dtors" || name.starts_with(b".dtors.")
 }
 
+#[inline]
+fn is_text_startup_sec(name: &[u8]) -> bool {
+    name == b".text.startup" || name.starts_with(b".text.startup.")
+}
+
+#[inline]
+fn is_text_exit_sec(name: &[u8]) -> bool {
+    name == b".text.exit" || name.starts_with(b".text.exit.")
+}
+
 fn section_order_rank(name: &[u8], chars: u32) -> (u8, &[u8]) {
-    let cat = if name == b".text" || (chars & IMAGE_SCN_MEM_EXECUTE) != 0 {
+    let cat = if name == b".text.startup" {
         0
-    } else if name == b".rdata" {
+    } else if name == b".text.exit" {
         1
-    } else if name == b".data" {
+    } else if name == b".text" || (chars & IMAGE_SCN_MEM_EXECUTE) != 0 {
         2
-    } else if name == b".pdata" {
+    } else if name == b".rdata" {
         3
-    } else if (chars & IMAGE_SCN_MEM_DISCARDABLE) != 0 || name.starts_with(b".debug_") {
-        6
-    } else if (chars & IMAGE_SCN_MEM_WRITE) == 0 {
+    } else if name == b".data" {
         4
-    } else {
+    } else if name == b".pdata" {
         5
+    } else if (chars & IMAGE_SCN_MEM_DISCARDABLE) != 0 || name.starts_with(b".debug_") {
+        8
+    } else if (chars & IMAGE_SCN_MEM_WRITE) == 0 {
+        6
+    } else {
+        7
     };
     (cat, name)
 }
@@ -324,18 +338,29 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
     // For MinGW `.rdata`, place normal `.rdata`/`.CRT`/`.xdata` first, then `.ctors*`, then `.dtors*`.
     // For `.idata`, keep classic GNU `dlltool` members grouped per DLL as `(Head, Stubs..., Tail)`.
     for osec in &mut osecs {
+        let is_text = osec.name == b".text";
         let is_mingw_rdata = ctx.args.mingw && osec.name == b".rdata";
         let is_idata = osec.name == b".idata";
         osec.members.sort_by(|&(ao, as_idx), &(bo, bs_idx)| {
             let sa = &ctx.objs[ao as usize].sections[as_idx as usize];
             let sb = &ctx.objs[bo as usize].sections[bs_idx as usize];
             let group_rank = |base: &[u8]| -> u8 {
-                if !is_mingw_rdata {
-                    0
-                } else if is_ctor_sec(base) {
-                    1
-                } else if is_dtor_sec(base) {
-                    2
+                if is_text {
+                    if is_text_startup_sec(base) {
+                        0
+                    } else if is_text_exit_sec(base) {
+                        1
+                    } else {
+                        2
+                    }
+                } else if is_mingw_rdata {
+                    if is_ctor_sec(base) {
+                        1
+                    } else if is_dtor_sec(base) {
+                        2
+                    } else {
+                        0
+                    }
                 } else {
                     0
                 }

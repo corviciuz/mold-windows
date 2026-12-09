@@ -182,3 +182,61 @@ fi
 printf '\x00\x00\xff\xff\x01\x00\x64\x86\x00\x00\x00\x00\x38\xfe\xb3\x0c\xa5\xd9\xab\x4d\xac\x9b\xd6\xb6\x22\x26\x53\xc2' > "$t/msvc_gl.obj"
 not "$LLD_LINK_MOLD" /nologo "$t/msvc_gl.obj" "/out:$t/gl_err.exe" > "$t/gl.out" 2>&1
 grep -qi "MSVC /GL" "$t/gl.out"
+
+# 6. LLVM FAT LTO objects (-ffat-lto-objects / .llvm.lto)
+if "$clang_bin" -flto -ffat-lto-objects -c -xc /dev/null -o "$t/fat_probe.o" 2>/dev/null; then
+  cat <<'EOF' > "$t/fat_a.c"
+int fat_compute(int x) { return x * 10 + 7; }
+int fat_unused_helper(int y) { return y + 123456; }
+EOF
+
+  cat <<'EOF' > "$t/fat_b.c"
+#include <stdio.h>
+int fat_compute(int x);
+int main(void) {
+  printf("fat-lto:%d\n", fat_compute(5));
+  return 0;
+}
+EOF
+
+  "$clang_bin" -O2 -flto -ffat-lto-objects -c "$t/fat_a.c" -o "$t/fat_a.o"
+  "$clang_bin" -O2 -flto -ffat-lto-objects -c "$t/fat_b.c" -o "$t/fat_b.o"
+
+  if command -v llvm-readobj >/dev/null 2>&1; then
+    llvm-readobj --sections "$t/fat_a.o" | grep -q '\.llvm\.lto'
+  fi
+
+  # MinGW driver: -flto passes --fat-lto-objects, inlining fat_compute into main
+  "$clang_bin" -fuse-ld="$MOLD" -O2 -flto "$t/fat_a.o" "$t/fat_b.o" -o "$t/fat_mingw1.exe"
+  "$t/fat_mingw1.exe" | grep -q '^fat-lto:57$'
+  if command -v llvm-nm >/dev/null 2>&1; then
+    ! llvm-nm "$t/fat_mingw1.exe" 2>/dev/null | grep -q ' fat_compute$'
+  fi
+
+  # Without -flto (native COFF path) or with --no-fat-lto-objects: native code retained
+  "$clang_bin" -fuse-ld="$MOLD" -O2 "$t/fat_a.o" "$t/fat_b.o" -o "$t/fat_mingw2.exe"
+  "$t/fat_mingw2.exe" | grep -q '^fat-lto:57$'
+
+  "$clang_bin" -fuse-ld="$MOLD" -O2 -flto -Wl,--no-fat-lto-objects "$t/fat_a.o" "$t/fat_b.o" -o "$t/fat_mingw3.exe"
+  "$t/fat_mingw3.exe" | grep -q '^fat-lto:57$'
+  if command -v llvm-nm >/dev/null 2>&1; then
+    llvm-nm "$t/fat_mingw3.exe" 2>/dev/null | grep -q ' fat_compute$'
+  fi
+
+  # FAT LTO object pulled from an archive
+  rm -f "$t/libfat.a"
+  "$llvm_ar" rcs "$t/libfat.a" "$t/fat_a.o"
+  "$clang_bin" -fuse-ld="$MOLD" -O2 -flto "$t/fat_b.o" "$t/libfat.a" -o "$t/fat_mingw_ar.exe"
+  "$t/fat_mingw_ar.exe" | grep -q '^fat-lto:57$'
+  if command -v llvm-nm >/dev/null 2>&1; then
+    ! llvm-nm "$t/fat_mingw_ar.exe" 2>/dev/null | grep -q ' fat_compute$'
+  fi
+
+  # COFF /fat-lto-objects flag + freestanding COFF fat objects
+  "$clang_bin" --target=x86_64-pc-windows-msvc -O2 -flto -ffat-lto-objects -fno-stack-protector -ffreestanding -c "$t/bc_mod.c" -o "$t/fat_mod.obj"
+  "$clang_bin" --target=x86_64-pc-windows-msvc -O2 -flto -ffat-lto-objects -fno-stack-protector -ffreestanding -c "$t/bc_main.c" -o "$t/fat_main.obj"
+  "$LLD_LINK_MOLD" /nologo /subsystem:console /fat-lto-objects \
+    "$t/fat_main.obj" "$t/fat_mod.obj" "$t/native_caller.obj" "$t/bc_lib.lib" "$t/k32.lib" \
+    "/out:$t/fat_coff.exe"
+  "$t/fat_coff.exe"
+fi

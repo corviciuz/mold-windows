@@ -445,6 +445,10 @@ pub fn parse_args(args: &[Cow<'_, OsStr>]) -> ParsedArgs {
             parsed.opt_icf = crate::cmdline::IcfMode::Safe;
         } else if k == "-icf=all" {
             parsed.opt_icf = crate::cmdline::IcfMode::All;
+        } else if k == "-fat-lto-objects" {
+            parsed.fat_lto_objects = true;
+        } else if k == "-no-fat-lto-objects" {
+            parsed.fat_lto_objects = false;
         } else if k == "-lto-library" || k == "-lto_library" {
             parsed.lto_library = Some(PathBuf::from(next_arg(args, &mut i, s).as_ref()));
         } else if let Some(v) = k.strip_prefix("-lto-library=").or_else(|| k.strip_prefix("-lto_library=")) {
@@ -615,6 +619,8 @@ mod tests {
             "--defsym=alias_a=target_b",
             "-u",
             "forced_sym",
+            "--no-fat-lto-objects",
+            "--fat-lto-objects",
         ]));
 
         assert!(parsed.mingw);
@@ -636,9 +642,11 @@ mod tests {
         assert!(parsed.exclude_libs.contains("libfoo.a"));
         assert!(parsed.exclude_libs.contains("libbar.a"));
         assert_eq!(parsed.opt_icf, crate::cmdline::IcfMode::All);
+        assert!(parsed.fat_lto_objects);
 
-        let pe32 = parse_args(&to_args(&["ld", "-m", "i386pe", "a.o"]));
+        let pe32 = parse_args(&to_args(&["ld", "--fat-lto-objects", "--no-fat-lto-objects", "-m", "i386pe", "a.o"]));
         assert_eq!(pe32.machine, "i386");
+        assert!(!pe32.fat_lto_objects);
         let pe_arm = parse_args(&to_args(&["ld", "-m", "arm64pe", "a.o"]));
         assert_eq!(pe_arm.machine, "arm64");
         let _ = std::fs::remove_dir_all(&dir);

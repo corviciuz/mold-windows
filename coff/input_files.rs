@@ -21,6 +21,11 @@ pub enum FileKind {
     Unknown,
 }
 
+#[inline]
+pub fn is_llvm_bitcode(data: &[u8]) -> bool {
+    data.starts_with(b"BC\xc0\xde") || data.starts_with(&[0xDE, 0xC0, 0x17, 0x0B])
+}
+
 pub fn identify_file(data: &[u8]) -> FileKind {
     if data.starts_with(b"!<arch>\n") || data.starts_with(b"!<thin>\n") {
         return FileKind::Archive;
@@ -28,7 +33,7 @@ pub fn identify_file(data: &[u8]) -> FileKind {
     if data.starts_with(&crate::rsrc::RES_MAGIC_PREFIX) {
         return FileKind::Res;
     }
-    if data.starts_with(b"BC\xc0\xde") || data.starts_with(&[0xDE, 0xC0, 0x17, 0x0B]) {
+    if is_llvm_bitcode(data) {
         return FileKind::LlvmBitcode;
     }
     if data.len() >= 20 {
@@ -119,6 +124,7 @@ pub struct ObjectFile {
     pub feat_00: Option<u32>,
     pub has_addrsig: bool,
     pub addrsig_syms: Vec<u32>,
+    pub llvm_lto_bitcode: Option<&'static [u8]>,
 }
 
 #[derive(Debug)]
@@ -302,6 +308,7 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
     let mut feat_00: Option<u32> = None;
     let mut has_addrsig = false;
     let mut addrsig_syms = Vec::new();
+    let mut llvm_lto_bitcode: Option<&'static [u8]> = None;
 
     let push_sym_indices = |dst: &mut Vec<u32>, bytes: &[u8]| {
         for chunk in bytes.chunks_exact(4) {
@@ -345,6 +352,8 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
             while !cur.is_empty() {
                 addrsig_syms.push(mold_common::leb128::read_uleb(&mut cur) as u32);
             }
+        } else if sec_name == b".llvm.lto" && is_llvm_bitcode(sec_data) {
+            llvm_lto_bitcode = Some(sec_data);
         }
 
         let relocs: &'static [CoffReloc] = {
@@ -505,5 +514,6 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
         feat_00,
         has_addrsig,
         addrsig_syms,
+        llvm_lto_bitcode,
     }
 }
