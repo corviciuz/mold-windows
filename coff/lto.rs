@@ -1,11 +1,12 @@
 //! LLVM LTO and ThinLTO integration via dynamic loading of `libLTO.dll` / `LTO.dll`.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use mold_common::mem::leak_bytes;
 use mold_common::path::path_bytes;
+use mold_common::siphash::SipHashTmpl;
 use mold_common::sys::DynamicLibrary;
 use mold_common::{fatal, warn};
 
@@ -55,20 +56,7 @@ pub struct LtoPlugin {
         unsafe extern "C" fn(*mut c_void, *const c_char, c_int),
     pub thinlto_codegen_add_module:
         unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, c_int),
-    pub thinlto_codegen_set_cache_dir: unsafe extern "C" fn(*mut c_void, *const c_char),
     pub thinlto_codegen_set_cpu: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
-    pub thinlto_codegen_set_cache_pruning_interval:
-        Option<unsafe extern "C" fn(*mut c_void, c_int)>,
-    pub thinlto_codegen_set_cache_entry_expiration:
-        Option<unsafe extern "C" fn(*mut c_void, c_uint)>,
-    pub thinlto_codegen_set_cache_size_bytes:
-        Option<unsafe extern "C" fn(*mut c_void, c_uint)>,
-    pub thinlto_codegen_set_cache_size_megabytes:
-        Option<unsafe extern "C" fn(*mut c_void, c_uint)>,
-    pub thinlto_codegen_set_cache_size_files:
-        Option<unsafe extern "C" fn(*mut c_void, c_uint)>,
-    pub thinlto_codegen_set_final_cache_size_relative_to_available_space:
-        Option<unsafe extern "C" fn(*mut c_void, c_uint)>,
     pub thinlto_codegen_process: unsafe extern "C" fn(*mut c_void),
     pub thinlto_module_get_num_objects: unsafe extern "C" fn(*mut c_void) -> u32,
     pub thinlto_module_get_object: unsafe extern "C" fn(*mut c_void, u32) -> LtoObjectBuffer,
@@ -220,32 +208,7 @@ pub fn load_plugin(explicit: Option<&Path>) -> LtoPlugin {
                         c"thinlto_codegen_add_cross_referenced_symbol",
                     ),
                     thinlto_codegen_add_module: dlsym(&lib, c"thinlto_codegen_add_module"),
-                    thinlto_codegen_set_cache_dir: dlsym(&lib, c"thinlto_codegen_set_cache_dir"),
                     thinlto_codegen_set_cpu: dlsym_opt(&lib, c"thinlto_codegen_set_cpu"),
-                    thinlto_codegen_set_cache_pruning_interval: dlsym_opt(
-                        &lib,
-                        c"thinlto_codegen_set_cache_pruning_interval",
-                    ),
-                    thinlto_codegen_set_cache_entry_expiration: dlsym_opt(
-                        &lib,
-                        c"thinlto_codegen_set_cache_entry_expiration",
-                    ),
-                    thinlto_codegen_set_cache_size_bytes: dlsym_opt(
-                        &lib,
-                        c"thinlto_codegen_set_cache_size_bytes",
-                    ),
-                    thinlto_codegen_set_cache_size_megabytes: dlsym_opt(
-                        &lib,
-                        c"thinlto_codegen_set_cache_size_megabytes",
-                    ),
-                    thinlto_codegen_set_cache_size_files: dlsym_opt(
-                        &lib,
-                        c"thinlto_codegen_set_cache_size_files",
-                    ),
-                    thinlto_codegen_set_final_cache_size_relative_to_available_space: dlsym_opt(
-                        &lib,
-                        c"thinlto_codegen_set_final_cache_size_relative_to_available_space",
-                    ),
                     thinlto_codegen_process: dlsym(&lib, c"thinlto_codegen_process"),
                     thinlto_module_get_num_objects: dlsym(&lib, c"thinlto_module_get_num_objects"),
                     thinlto_module_get_object: dlsym(&lib, c"thinlto_module_get_object"),
@@ -477,6 +440,26 @@ pub fn compile_lto_modules<E: Target>(
     let mllvm_ptrs: Vec<*const c_char> = mllvm.iter().map(|s| s.as_ptr()).collect();
 
     if all_thin {
+        let policy = ctx.args.lto_cache_policy.as_deref().map(|p| {
+            parse_cache_policy(p)
+                .unwrap_or_else(|e| fatal!("invalid ThinLTO cache policy '{p}': {e}"))
+        });
+        let cache_file = ctx
+            .args
+            .lto_cache_dir
+            .as_ref()
+            .map(|dir| thinlto_cache_path(dir, ctx, preserve, cross_refs));
+
+        if let Some(ref path) = cache_file
+            && let Some(cached) = read_thinlto_cache(path)
+        {
+            for m in &ctx.lto_modules {
+                unsafe { (plugin.module_dispose)(m.handle as *mut c_void) };
+            }
+            ctx.lto_modules.clear();
+            return cached;
+        }
+
         if !mllvm_ptrs.is_empty()
             && let Some(set_dbg) = plugin.thinlto_debug_options
         {
@@ -485,51 +468,6 @@ pub fn compile_lto_modules<E: Target>(
         let cg = unsafe { (plugin.thinlto_create_codegen)() };
         if cg.is_null() {
             fatal!("thinlto_create_codegen failed: {}", plugin.error_message());
-        }
-
-        if let Some(cache_dir) = &ctx.args.lto_cache_dir {
-            if !cache_dir.is_dir()
-                && let Err(e) = std::fs::create_dir_all(cache_dir)
-            {
-                warn!("unable to create ThinLTO cache directory {}: {e}", cache_dir.display());
-            } else if let Ok(c_dir) = CString::new(path_bytes(cache_dir)) {
-                unsafe { (plugin.thinlto_codegen_set_cache_dir)(cg, c_dir.as_ptr()) };
-            }
-        }
-        if let Some(policy_str) = &ctx.args.lto_cache_policy {
-            let pol = parse_cache_policy(policy_str)
-                .unwrap_or_else(|e| fatal!("invalid ThinLTO cache policy '{policy_str}': {e}"));
-            if let (Some(secs), Some(set)) =
-                (pol.prune_interval, plugin.thinlto_codegen_set_cache_pruning_interval)
-            {
-                unsafe { set(cg, secs as c_int) };
-            }
-            if let (Some(secs), Some(set)) =
-                (pol.prune_after, plugin.thinlto_codegen_set_cache_entry_expiration)
-            {
-                unsafe { set(cg, secs as c_uint) };
-            }
-            if let (Some(pct), Some(set)) = (
-                pol.cache_size_pct,
-                plugin.thinlto_codegen_set_final_cache_size_relative_to_available_space,
-            ) {
-                unsafe { set(cg, pct as c_uint) };
-            }
-            if let Some(bytes) = pol.cache_size_bytes {
-                if bytes <= u32::MAX as u64 {
-                    if let Some(set) = plugin.thinlto_codegen_set_cache_size_bytes {
-                        unsafe { set(cg, bytes as c_uint) };
-                    }
-                } else if let Some(set) = plugin.thinlto_codegen_set_cache_size_megabytes {
-                    let mb = (bytes / (1024 * 1024)).min(u32::MAX as u64);
-                    unsafe { set(cg, mb as c_uint) };
-                }
-            }
-            if let (Some(files), Some(set)) =
-                (pol.cache_size_files, plugin.thinlto_codegen_set_cache_size_files)
-            {
-                unsafe { set(cg, files as c_uint) };
-            }
         }
         if let (Some(cpu), Some(set_cpu)) = (&ctx.args.lto_cpu, plugin.thinlto_codegen_set_cpu)
             && let Ok(c_cpu) = CString::new(cpu.as_str())
@@ -591,6 +529,10 @@ pub fn compile_lto_modules<E: Target>(
             unsafe { (plugin.module_dispose)(m.handle as *mut c_void) };
         }
         ctx.lto_modules.clear();
+
+        if let Some(ref path) = cache_file {
+            write_thinlto_cache(path, &out, policy.as_ref());
+        }
         return out;
     }
 
@@ -637,6 +579,120 @@ pub fn compile_lto_modules<E: Target>(
     ctx.lto_modules.clear();
 
     vec![(PathBuf::from("lto-merged.obj"), leaked)]
+}
+
+fn thinlto_cache_path<E: Target>(
+    cache_dir: &Path,
+    ctx: &Context<E>,
+    preserve: &[&'static [u8]],
+    cross_refs: &[&'static [u8]],
+) -> PathBuf {
+    let mut h = SipHashTmpl::<2, 4, 128>::new(b"mold-thinlto-v01");
+    let feed = |h: &mut SipHashTmpl<2, 4, 128>, data: &[u8]| {
+        h.update_u64(data.len() as u64);
+        h.update(data);
+    };
+    feed(&mut h, ctx.args.machine.as_bytes());
+    feed(&mut h, ctx.args.lto_cpu.as_deref().unwrap_or("").as_bytes());
+    h.update_u64(ctx.args.mllvm.len() as u64);
+    for opt in &ctx.args.mllvm {
+        feed(&mut h, opt);
+    }
+    let mut p_sorted: Vec<&[u8]> = preserve.to_vec();
+    p_sorted.sort_unstable();
+    h.update_u64(p_sorted.len() as u64);
+    for s in p_sorted {
+        feed(&mut h, s);
+    }
+    let mut c_sorted: Vec<&[u8]> = cross_refs.to_vec();
+    c_sorted.sort_unstable();
+    h.update_u64(c_sorted.len() as u64);
+    for s in c_sorted {
+        feed(&mut h, s);
+    }
+    h.update_u64(ctx.lto_modules.len() as u64);
+    for m in &ctx.lto_modules {
+        feed(&mut h, path_bytes(&m.name));
+        feed(&mut h, m.data);
+    }
+    let mut digest = [0u8; 16];
+    h.finish(&mut digest);
+    let hi = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    let lo = u64::from_le_bytes(digest[8..].try_into().unwrap());
+    cache_dir.join(format!("llvmcache-{hi:016x}{lo:016x}"))
+}
+
+fn read_thinlto_cache(path: &Path) -> Option<Vec<(PathBuf, &'static [u8])>> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 8 || &bytes[..4] != b"MTHN" {
+        return None;
+    }
+    let count = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let mut off = 8usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let plen = u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?) as usize;
+        off += 4;
+        let pbytes = bytes.get(off..off + plen)?;
+        off += plen;
+        let dlen = u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?) as usize;
+        off += 4;
+        let dbytes = bytes.get(off..off + dlen)?;
+        off += dlen;
+        let path_str = String::from_utf8_lossy(pbytes).into_owned();
+        out.push((PathBuf::from(path_str), leak_bytes(dbytes.to_vec())));
+    }
+    (off == bytes.len()).then_some(out)
+}
+
+fn write_thinlto_cache(
+    path: &Path,
+    objs: &[(PathBuf, &'static [u8])],
+    policy: Option<&ThinLtoCachePolicy>,
+) {
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if !dir.is_dir()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        warn!("unable to create ThinLTO cache directory {}: {e}", dir.display());
+        return;
+    }
+    let mut buf = Vec::with_capacity(8 + objs.len() * 64);
+    buf.extend_from_slice(b"MTHN");
+    buf.extend_from_slice(&(objs.len() as u32).to_le_bytes());
+    for (p, data) in objs {
+        let pb = path_bytes(p);
+        buf.extend_from_slice(&(pb.len() as u32).to_le_bytes());
+        buf.extend_from_slice(pb);
+        buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        buf.extend_from_slice(data);
+    }
+    let tmp = dir.join(format!(
+        "{}.tmp.{}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, &buf).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+        let _ = std::fs::remove_file(&tmp);
+    }
+    if let Some(pol) = policy
+        && let Some(max_files) = pol.cache_size_files
+        && let Ok(rd) = std::fs::read_dir(dir)
+    {
+        let mut entries: Vec<_> = rd
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("llvmcache-"))
+            .collect();
+        if entries.len() > max_files as usize {
+            entries.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+            for old in entries.iter().take(entries.len() - max_files as usize) {
+                let _ = std::fs::remove_file(old.path());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
