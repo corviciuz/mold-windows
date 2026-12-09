@@ -172,10 +172,15 @@ fn build_hybrid_idata<E: Target>(
 
     if n_dlls == 0 {
         ctx.idata.bytes.clear();
-        ctx.idata.short_idt_bytes.resize(20, 0);
-        ctx.idata.short_idt_bytes.fill(0);
+        if ctx.idata.has_classic_terminator {
+            ctx.idata.short_idt_bytes.clear();
+            ctx.idata.idt_size = ctx.idata.classic_idt_bytes_len;
+        } else {
+            ctx.idata.short_idt_bytes.resize(20, 0);
+            ctx.idata.short_idt_bytes.fill(0);
+            ctx.idata.idt_size = ctx.idata.classic_idt_bytes_len + 20;
+        }
         ctx.idata.idt_rva = idata_rva;
-        ctx.idata.idt_size = ctx.idata.classic_idt_bytes_len + 20;
         ctx.idata.iat_rva = if ctx.idata.classic_iat_len > 0 {
             idata_rva + ctx.idata.classic_iat_off
         } else {
@@ -778,5 +783,16 @@ mod tests {
         assert_eq!(ctx.idata.iat_rva % 8, 0);
         assert_eq!(ctx.imports[0].iat_rva % 8, 0);
         assert_eq!(ctx.imports[1].iat_rva % 8, 0);
+    }
+
+    #[test]
+    fn skips_extra_terminator_when_classic_idata3_exists() {
+        let mut ctx = Context::<Arm64>::new(ParsedArgs::default());
+        ctx.idata.has_classic = true;
+        ctx.idata.has_classic_terminator = true;
+        ctx.idata.classic_idt_bytes_len = 40;
+        build_idata(&mut ctx, 0x4000);
+        assert!(ctx.idata.short_idt_bytes.is_empty());
+        assert_eq!(ctx.idata.idt_size, 40);
     }
 }

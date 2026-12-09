@@ -497,6 +497,9 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
                 .members
                 .iter()
                 .any(|&(oi, si)| ctx.objs[oi as usize].sections[si as usize].suffix == b"3");
+        if is_classic_idata {
+            ctx.idata.has_classic_terminator = has_classic_idata3;
+        }
         let short_idt_reserve = if is_classic_idata {
             if n_short_dlls > 0 {
                 (n_short_dlls + 1) * size_of::<ImportDescriptor>()

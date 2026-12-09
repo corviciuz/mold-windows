@@ -37,6 +37,7 @@ pub struct OutputSection {
 pub struct IdataLayout {
     pub sec_idx: Option<usize>,
     pub has_classic: bool,
+    pub has_classic_terminator: bool,
     pub bytes: Vec<u8>,
     pub short_idt_off: u32,
     pub short_idt_bytes: Vec<u8>,
