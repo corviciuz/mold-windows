@@ -73,22 +73,22 @@ pub fn parse_res_bytes(path: &Path, data: &[u8]) -> Vec<ResourceEntry> {
         }
         let data_size = read_ul32(&data[pos..]) as usize;
         let hdr_size = read_ul32(&data[pos + 4..]) as usize;
-        if hdr_size < 32 || pos + hdr_size > data.len() {
-            fatal!("{}: corrupt .res record header at 0x{pos:x}", path.display());
-        }
-
+        let hdr_end = pos
+            .checked_add(hdr_size)
+            .filter(|&e| hdr_size >= 32 && e <= data.len())
+            .unwrap_or_else(|| fatal!("{}: corrupt .res record header at 0x{pos:x}", path.display()));
         let mut cur = pos + 8;
         let res_type = read_res_key(data, &mut cur, path);
         let res_name = read_res_key(data, &mut cur, path);
         let rel_cur = align_to((cur - pos) as u64, 4) as usize;
         let fixed_off = pos + rel_cur;
-        if fixed_off + 16 > pos + hdr_size {
+        if fixed_off + 16 > hdr_end {
             fatal!("{}: truncated .res fixed header at 0x{pos:x}", path.display());
         }
         // MemoryFlags: fixed_off + 4..6, LanguageId: fixed_off + 6..8
         let lang = read_ul16(&data[fixed_off + 6..]);
 
-        let payload_start = pos + hdr_size;
+        let payload_start = hdr_end;
         let payload_end = payload_start
             .checked_add(data_size)
             .filter(|&e| e <= data.len())

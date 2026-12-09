@@ -1,0 +1,9 @@
+[package]
+name = "mold_phase8_rust_app"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+mold_phase8_rust_lib = { path = "../rust_lib" }

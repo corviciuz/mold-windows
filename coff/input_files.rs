@@ -353,10 +353,16 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
             if rel_ptr == 0 || (nrel == 0 && (chars & IMAGE_SCN_LNK_NRELOC_OVFL) == 0) {
                 &[]
             } else if (chars & IMAGE_SCN_LNK_NRELOC_OVFL) != 0 && nrel == 0xFFFF {
-                let first = read_record::<CoffReloc>(data.get(rel_ptr..).unwrap_or(&[]))
+                let rel_slice = data
+                    .get(rel_ptr..)
+                    .unwrap_or_else(|| fatal!("{}: truncated overflow relocation", name.display()));
+                let first = read_record::<CoffReloc>(rel_slice)
                     .unwrap_or_else(|| fatal!("{}: truncated overflow relocation", name.display()));
                 let total = first.virtual_address.get() as usize;
-                let all = read_records::<CoffReloc>(&data[rel_ptr..], total)
+                if total == 0 {
+                    fatal!("{}: invalid overflow relocation count 0", name.display());
+                }
+                let all = read_records::<CoffReloc>(rel_slice, total)
                     .unwrap_or_else(|| fatal!("{}: truncated relocations", name.display()));
                 &all[1..]
             } else {
@@ -391,7 +397,14 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
     let mut ext_symbols = Vec::new();
     let mut reloc_targets = vec![RelocTarget::None; num_syms];
     let symtab_bytes = if symtab_off != 0 && num_syms > 0 {
-        data.get(symtab_off..symtab_off + num_syms * sym_size)
+        let symtab_end = symtab_off
+            .checked_add(
+                num_syms
+                    .checked_mul(sym_size)
+                    .unwrap_or_else(|| fatal!("{}: symbol table size overflow", name.display())),
+            )
+            .unwrap_or_else(|| fatal!("{}: symbol table offset overflow", name.display()));
+        data.get(symtab_off..symtab_end)
             .unwrap_or_else(|| fatal!("{}: truncated symbol table", name.display()))
     } else {
         &[]
@@ -440,6 +453,9 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
 
         if sec_num > 0 {
             let sec_idx = (sec_num - 1) as u32;
+            if (sec_idx as usize) >= sections.len() {
+                fatal!("{}: symbol '{}' references out-of-range section {sec_num}", name.display(), String::from_utf8_lossy(sym_name));
+            }
             reloc_targets[i] = RelocTarget::Section { sec_idx, value: u64::from(value) };
         } else if sec_num == IMAGE_SYM_ABSOLUTE {
             reloc_targets[i] = RelocTarget::Absolute(u64::from(value));

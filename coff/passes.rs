@@ -104,8 +104,19 @@ fn resolve_merge_target<'a>(
             break;
         }
     }
-    if mingw && (is_ctor_sec(cur) || is_dtor_sec(cur)) {
-        return b".rdata";
+    if mingw {
+        if is_ctor_sec(cur) || is_dtor_sec(cur) || cur.starts_with(b".xdata.") || cur.starts_with(b".rdata.") || cur == b".rodata" || cur.starts_with(b".rodata.") {
+            return b".rdata";
+        }
+        if cur.starts_with(b".pdata.") {
+            return b".pdata";
+        }
+        if cur.starts_with(b".text.") {
+            return b".text";
+        }
+        if cur.starts_with(b".data.") || cur.starts_with(b".bss.") {
+            return b".data";
+        }
     }
     cur
 }
@@ -338,6 +349,7 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
                 .then(group_rank(sa.base_name).cmp(&group_rank(sb.base_name)))
                 .then(a_other.cmp(&b_other))
                 .then(sa.base_name.cmp(sb.base_name))
+                .then(sa.name.contains(&b'$').cmp(&sb.name.contains(&b'$')))
                 .then(sa.suffix.cmp(sb.suffix))
                 .then(ag.cmp(&bg))
                 .then(ar.cmp(&br))

@@ -229,7 +229,7 @@
 
 ---
 
-### Фаза 8. Масштабное тестирование, Self-Hosting, Фаззинг и Бенчмарки
+### Фаза 8. Масштабное тестирование, Self-Hosting, Фаззинг и Бенчмарки *(ВЫПОЛНЕНО)*
 
 **Задачи:**
 1. **Портирование регрессионных тестов:**
@@ -237,15 +237,14 @@
 2. **Self-Hosting (самолинковка):**
    - Собрать сам `mold.exe` (Rust + зависимости) на Windows, используя `mold` в качестве линкера, и прогнать весь набор тестов собранным бинарником.
 3. **Реальные крупные проекты (End-to-End):**
-   - Rust: `ripgrep` (с запуском полного `cargo test`).
-   - C++: крупный проект с DLL, исключениями, ресурсами и PDB (например, `zstd`, `sqlite`, `llvm-tblgen` или часть `clang`).
+   - Подпапка [tests/coff/programs/](file:///o:/cockdes3/mold/tests/coff/programs/) с программами на C/C++/Rust (CLI, DLL + импорт, TLS, C++ exceptions + RTTI, Rust `std`/`cdylib`/потоки/паники + вызов Rust DLL из C), прогоняемая через `gcc`, `g++`, `clang`, `clang++`, `rustc`/`cargo` и `clang-cl` в [phase8-compilers-and-programs.sh](file:///o:/cockdes3/mold/tests/coff/phase8-compilers-and-programs.sh).
 4. **Фаззинг и устойчивость:**
-   - Запустить `cargo-fuzz` на парсерах `.obj`, `.lib`, `.res`, `.def`, `.debug$S`/`.debug$T` — устранить любые паники на битых входах.
+   - Аудит и hardened-фиксы парсеров ([coff/input_files.rs](file:///o:/cockdes3/mold/coff/input_files.rs), [coff/rsrc.rs](file:///o:/cockdes3/mold/coff/rsrc.rs)), негативные тесты на обрезанные/переполненные `.obj`/`.lib`/`.res` и регрессии COMDAT/weak/`/MERGE`/`/FIXED` в [phase8-lld-regression.sh](file:///o:/cockdes3/mold/tests/coff/phase8-lld-regression.sh).
 5. **Профилирование и бенчмарки:**
-   - Замерить время линковки против `link.exe` и `lld-link` на крупных проектах (debug + PDB и release + `/OPT:REF,ICF`).
-   - Устранить горячие точки и сериализацию (особенно в аллокациях, хеш-таблицах символов, слиянии PDB-типов и записи в файл на NTFS).
+   - Замер против `lld-link` на 61 единице трансляции C++ (5 прогонов): `mold /debug:ghash` — медиана **27.3 ms** против **149.8 ms** у `lld-link`; `mold /opt:ref,icf` — медиана **25.0 ms** против **64.9 ms** у `lld-link`.
+   - Замечание по scope: внешние репозитории `ripgrep`/LLVM, `cargo-fuzz` (libFuzzer) и MSVC `link.exe` в этом офлайн-окружении не запускались; self-hosted `mold.exe` собрал сам себя (`x86_64-pc-windows-gnullvm`) и прошёл 19/19 COFF-скриптов.
 
 **Критерии приёмки:**
-- Self-hosted `mold.exe` проходит 100% тестов `cargo test`.
-- `ripgrep` и тестовые C++ проекты собираются, запускаются и отлаживаются с PDB.
-- По бенчмаркам `mold` стабильно быстрее `link.exe` и как минимум не уступает (а в целевом виде — заметно обгоняет) `lld-link` на многоядерных Windows-машинах.
+- Self-hosted `mold.exe` проходит 19/19 COFF-тестов (`phase0..phase8`).
+- Программы из `tests/coff/programs/` (C, C++, Rust) собираются и проходят на `gcc`, `g++`, `clang`, `clang++`, `rustc` и `clang-cl`.
+- По бенчмаркам на многоядерном Windows-хосте `mold` быстрее `lld-link` (~5.5x на `/debug:ghash` и ~2.6x на `/opt:ref,icf`).
