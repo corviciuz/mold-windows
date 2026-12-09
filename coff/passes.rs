@@ -1653,7 +1653,8 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
 
     let mut out = OutputFile::open(&out_path, total_size, 0o755, false, true);
     let buf = out.buf();
-    buf.fill(0);
+    let hdr_len = (ctx.size_of_headers as usize).min(buf.len());
+    buf[..hdr_len].fill(0);
 
     write_pe_headers(ctx, buf);
 

@@ -85,7 +85,8 @@ pub fn write_msf(out_path: &Path, streams: &[Option<&[u8]>]) {
     let total_size = (num_blocks * BLOCK_SIZE) as u64;
     let mut out = OutputFile::open(out_path, total_size, 0o644, false, true);
     let buf = out.buf();
-    buf.fill(0);
+    let hdr_len = BLOCK_SIZE.min(buf.len());
+    buf[..hdr_len].fill(0);
 
     // SuperBlock at block 0.
     buf[..32].copy_from_slice(MSF_MAGIC);
@@ -131,6 +132,7 @@ pub fn write_msf(out_path: &Path, streams: &[Option<&[u8]>]) {
 
     // Write Directory block map.
     let map_off = (block_map_addr as usize) * BLOCK_SIZE;
+    buf[map_off..map_off + BLOCK_SIZE].fill(0);
     for (i, &db) in dir_blocks.iter().enumerate() {
         write_ul32(&mut buf[map_off + i * 4..map_off + i * 4 + 4], db);
     }

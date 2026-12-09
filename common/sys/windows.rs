@@ -309,19 +309,7 @@ pub fn replace_file(tmp: &Path, dest: &Path) -> io::Result<()> {
 
 pub fn find_file(dir: &Path, name: &OsStr) -> Option<PathBuf> {
     let exact = dir.join(name);
-    if exact.is_file() {
-        return Some(exact);
-    }
-    let target = name.to_str()?;
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        if fname.to_str().is_some_and(|s| s.eq_ignore_ascii_case(target)) && entry.path().is_file()
-        {
-            return Some(entry.path());
-        }
-    }
-    None
+    exact.is_file().then_some(exact)
 }
 
 pub fn alloc_zeroed_pages(bufsize: usize) -> io::Result<*mut u8> {
