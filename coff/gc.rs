@@ -205,40 +205,46 @@ pub fn gc_sections<E: Target>(ctx: &mut Context<E>) {
 
     run_wavefront(frontier);
 
-    // Live-support pass for `.pdata` sections (both non-COMDAT and COMDAT with Selection != Associative,
-    // such as GNU/MinGW/Rust `.pdata$foo`): keep `.pdata` iff at least one referenced code section is live.
-    let mut pdata_frontier = Vec::new();
-    for (oi, obj) in ctx.objs.iter().enumerate() {
-        for (si, sec) in obj.sections.iter().enumerate() {
-            let flat = obj_offsets[oi] + si;
-            if !sec.live || visited[flat].load(Ordering::Relaxed) {
-                continue;
-            }
-            if sec.base_name == b".pdata" {
-                let any_target_live = sec.relocs.iter().any(|rel| {
-                    let sym_idx = rel.symbol_table_index.get() as usize;
-                    obj.reloc_targets
-                        .get(sym_idx)
-                        .and_then(|&t| target_section(ctx, oi as u32, t))
-                        .is_some_and(|(toi, tsi)| {
-                            visited[obj_offsets[toi as usize] + tsi as usize].load(Ordering::Relaxed)
-                        })
-                });
-                if any_target_live {
-                    mark_sec(
-                        &ctx.objs,
-                        &obj_offsets,
-                        &assoc_children,
-                        &visited,
-                        &mut pdata_frontier,
-                        oi as u32,
-                        si as u32,
-                    );
+    // Live-support fixed-point pass for `.pdata` sections: `.pdata` marks `.xdata`, which
+    // may mark personality routines and helpers whose own `.pdata` sections must then stay live.
+    loop {
+        let mut pdata_frontier = Vec::new();
+        for (oi, obj) in ctx.objs.iter().enumerate() {
+            for (si, sec) in obj.sections.iter().enumerate() {
+                let flat = obj_offsets[oi] + si;
+                if !sec.live || visited[flat].load(Ordering::Relaxed) {
+                    continue;
+                }
+                if sec.base_name == b".pdata" {
+                    let any_target_live = sec.relocs.iter().any(|rel| {
+                        let sym_idx = rel.symbol_table_index.get() as usize;
+                        obj.reloc_targets
+                            .get(sym_idx)
+                            .and_then(|&t| target_section(ctx, oi as u32, t))
+                            .is_some_and(|(toi, tsi)| {
+                                visited[obj_offsets[toi as usize] + tsi as usize]
+                                    .load(Ordering::Relaxed)
+                            })
+                    });
+                    if any_target_live {
+                        mark_sec(
+                            &ctx.objs,
+                            &obj_offsets,
+                            &assoc_children,
+                            &visited,
+                            &mut pdata_frontier,
+                            oi as u32,
+                            si as u32,
+                        );
+                    }
                 }
             }
         }
+        if pdata_frontier.is_empty() {
+            break;
+        }
+        run_wavefront(pdata_frontier);
     }
-    run_wavefront(pdata_frontier);
 
     ctx.objs.par_iter_mut().enumerate().for_each(|(oi, obj)| {
         let base = obj_offsets[oi];
