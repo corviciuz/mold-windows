@@ -1406,6 +1406,18 @@ fn kill_stdcall_at(name: &str) -> Option<&str> {
     }
 }
 
+fn next_free_ordinal(used_ordinals: &HashSet<u16>, next_auto: &mut u32) -> Option<u16> {
+    while *next_auto <= u32::from(u16::MAX) && used_ordinals.contains(&(*next_auto as u16)) {
+        *next_auto += 1;
+    }
+    if *next_auto > u32::from(u16::MAX) {
+        return None;
+    }
+    let assigned = *next_auto as u16;
+    *next_auto += 1;
+    Some(assigned)
+}
+
 fn finalize_exports<E: Target>(ctx: &mut Context<E>) {
     let mut raw_exports = std::mem::take(&mut ctx.args.exports);
     if ctx.args.dll
@@ -1482,18 +1494,15 @@ fn finalize_exports<E: Target>(ctx: &mut Context<E>) {
         }
     }
 
-    let mut next_auto: u16 = 1;
+    let mut next_auto: u32 = 1;
     let mut resolved = Vec::with_capacity(deduped.len());
     for exp in deduped {
         let ordinal = if let Some(ord) = exp.ordinal {
             ord
         } else {
-            while used_ordinals.contains(&next_auto) {
-                next_auto = next_auto.saturating_add(1);
-            }
-            let assigned = next_auto;
+            let assigned = next_free_ordinal(&used_ordinals, &mut next_auto)
+                .unwrap_or_else(|| fatal!("too many exports: ordinal space (1..=65535) exhausted"));
             used_ordinals.insert(assigned);
-            next_auto = next_auto.saturating_add(1);
             assigned
         };
 
@@ -1900,5 +1909,19 @@ fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
             _ => parse_object(name, bytes, E::MACHINE, false),
         };
         add_object(ctx, state, obj);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stops_gracefully_when_export_ordinals_exhausted() {
+        let mut used: HashSet<u16> = (1..=u16::MAX - 1).collect();
+        let mut next = 1u32;
+        assert_eq!(next_free_ordinal(&used, &mut next), Some(u16::MAX));
+        used.insert(u16::MAX);
+        assert_eq!(next_free_ordinal(&used, &mut next), None);
     }
 }

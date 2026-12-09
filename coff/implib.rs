@@ -136,6 +136,9 @@ pub fn build_implib_bytes<E: Target>(ctx: &Context<E>) -> Vec<u8> {
     syms.sort_by(|a, b| a.0.cmp(&b.0));
 
     let nmembers = member_bodies.len();
+    if nmembers > usize::from(u16::MAX) {
+        mold_common::fatal!("import library has too many members ({nmembers}; max 65535)");
+    }
     let nsyms = syms.len();
     let strtab_size: usize = syms.iter().map(|(s, _)| s.len() + 1).sum();
 
