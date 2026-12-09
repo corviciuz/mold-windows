@@ -150,7 +150,6 @@ fn candidate_paths(explicit: Option<&Path>) -> Vec<PathBuf> {
         for fallback in [
             r"C:\Program Files\LLVM\bin\LTO.dll",
             r"C:\Program Files\LLVM\bin\libLTO.dll",
-            r"D:\Programmezez\msys64\clang64\bin\libLTO.dll",
         ] {
             let p = Path::new(fallback);
             if p.is_file() {

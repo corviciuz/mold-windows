@@ -150,7 +150,6 @@ pub fn print_help() {
 pub fn parse_args(args: &[Cow<'_, OsStr>]) -> ParsedArgs {
     let mut parsed = ParsedArgs {
         mingw: true,
-        nologo: true,
         ..ParsedArgs::default()
     };
 
@@ -488,13 +487,11 @@ pub fn parse_args(args: &[Cow<'_, OsStr>]) -> ParsedArgs {
                 parsed.pdb_path = Some(PathBuf::from(v.as_ref()));
             }
             parsed.debug_info = true;
-            parsed.debug_mode = crate::cmdline::DebugMode::Full;
         } else if let Some(v) = k.strip_prefix("-pdb=") {
             if !v.is_empty() {
                 parsed.pdb_path = Some(PathBuf::from(v));
             }
             parsed.debug_info = true;
-            parsed.debug_mode = crate::cmdline::DebugMode::Full;
         } else if matches!(
             k,
             "-("

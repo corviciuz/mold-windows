@@ -199,6 +199,19 @@ fn seed_linker_symbols<E: Target>(ctx: &mut Context<E>) {
     }
 }
 
+fn flush_pending_directives<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
+    for name in std::mem::take(&mut ctx.args.forced_undefined) {
+        let id = ctx.symbols.get_or_intern(Vec::leak(name.into_bytes()));
+        ctx.forced_roots.push(id);
+        state.undef_queue.push_back(id);
+    }
+    for (from, to) in std::mem::take(&mut ctx.args.alternate_names) {
+        let from_id = ctx.symbols.get_or_intern(Vec::leak(from.into_bytes()));
+        let to_id = ctx.symbols.get_or_intern(Vec::leak(to.into_bytes()));
+        state.alternates.push((from_id, to_id));
+    }
+}
+
 fn add_object<E: Target>(
     ctx: &mut Context<E>,
     state: &mut ResolutionState,
@@ -224,16 +237,7 @@ fn add_object<E: Target>(
         for lib in added {
             state.defaultlib_queue.push_back(lib);
         }
-        for name in std::mem::take(&mut ctx.args.forced_undefined) {
-            let id = ctx.symbols.get_or_intern(Vec::leak(name.into_bytes()));
-            ctx.forced_roots.push(id);
-            state.undef_queue.push_back(id);
-        }
-        for (from, to) in std::mem::take(&mut ctx.args.alternate_names) {
-            let from_id = ctx.symbols.get_or_intern(Vec::leak(from.into_bytes()));
-            let to_id = ctx.symbols.get_or_intern(Vec::leak(to.into_bytes()));
-            state.alternates.push((from_id, to_id));
-        }
+        flush_pending_directives(ctx, state);
     }
 
     let mut local_to_global: Vec<Option<SymbolId>> = vec![None; obj.num_raw_syms];
@@ -530,16 +534,7 @@ fn add_bitcode<E: Target>(
         for lib in added {
             state.defaultlib_queue.push_back(lib);
         }
-        for fname in std::mem::take(&mut ctx.args.forced_undefined) {
-            let id = ctx.symbols.get_or_intern(Vec::leak(fname.into_bytes()));
-            ctx.forced_roots.push(id);
-            state.undef_queue.push_back(id);
-        }
-        for (from, to) in std::mem::take(&mut ctx.args.alternate_names) {
-            let from_id = ctx.symbols.get_or_intern(Vec::leak(from.into_bytes()));
-            let to_id = ctx.symbols.get_or_intern(Vec::leak(to.into_bytes()));
-            state.alternates.push((from_id, to_id));
-        }
+        flush_pending_directives(ctx, state);
     }
 
     let mod_idx = ctx.lto_modules.len() as u32;
@@ -847,16 +842,7 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
     for lib in std::mem::take(&mut ctx.args.default_libs) {
         state.defaultlib_queue.push_back(lib);
     }
-    for name in std::mem::take(&mut ctx.args.forced_undefined) {
-        let id = ctx.symbols.get_or_intern(Vec::leak(name.into_bytes()));
-        ctx.forced_roots.push(id);
-        state.undef_queue.push_back(id);
-    }
-    for (from, to) in std::mem::take(&mut ctx.args.alternate_names) {
-        let from_id = ctx.symbols.get_or_intern(Vec::leak(from.into_bytes()));
-        let to_id = ctx.symbols.get_or_intern(Vec::leak(to.into_bytes()));
-        state.alternates.push((from_id, to_id));
-    }
+    flush_pending_directives(ctx, &mut state);
 
     let mut queued_export_count = 0usize;
     let queue_new_exports = |ctx: &mut Context<E>, state: &mut ResolutionState, cursor: &mut usize| {
@@ -1978,7 +1964,6 @@ mod tests {
                 relocs: &[],
                 comdat_selection: 0,
                 comdat_assoc_sec: None,
-                comdat_checksum: 0,
                 comdat_leader_sym: None,
                 live: true,
                 addrsig: false,

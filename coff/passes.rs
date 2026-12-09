@@ -494,6 +494,7 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         let is_classic_idata = Some(osec_idx) == ctx.idata.sec_idx && ctx.idata.has_classic;
         let mut in_ctors = false;
         let mut in_dtors = false;
+        let mut has_ctor_trailer = false;
 
         let n_short_dlls = if is_classic_idata { count_short_import_dlls(ctx) } else { 0 };
         let has_classic_idata3 = is_classic_idata
@@ -557,9 +558,9 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
                         ctx.mingw.ctor_header_off = Some(init_off as u32);
                         init_off += slot_sz;
                     }
-                    if ctx.mingw.ctor_trailer_off.is_none() {
+                    if !has_ctor_trailer {
+                        has_ctor_trailer = true;
                         init_off = align_to(init_off, slot_sz);
-                        ctx.mingw.ctor_trailer_off = Some(init_off as u32);
                         init_off += slot_sz;
                     }
                     in_dtors = true;
@@ -605,9 +606,8 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
                 ctx.mingw.ctor_header_off = Some(init_off as u32);
                 init_off += slot_sz;
             }
-            if ctx.mingw.ctor_trailer_off.is_none() {
+            if !has_ctor_trailer {
                 init_off = align_to(init_off, slot_sz);
-                ctx.mingw.ctor_trailer_off = Some(init_off as u32);
                 init_off += slot_sz;
             }
             if !in_dtors {
@@ -615,11 +615,8 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
                 ctx.mingw.dtor_header_off = Some(init_off as u32);
                 init_off += slot_sz;
             }
-            if ctx.mingw.dtor_trailer_off.is_none() {
-                init_off = align_to(init_off, slot_sz);
-                ctx.mingw.dtor_trailer_off = Some(init_off as u32);
-                init_off += slot_sz;
-            }
+            init_off = align_to(init_off, slot_sz);
+            init_off += slot_sz;
             init_off = align_to(init_off, 4);
             ctx.mingw.pseudo_off = init_off as u32;
             if !ctx.mingw.pseudo_relocs.is_empty() {
@@ -769,14 +766,6 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         insert_range_islands(ctx);
         propagate_folded_offsets(ctx);
         assign_symbol_rvas(ctx);
-    }
-    if !ctx.delay.dlls.is_empty() {
-        let rdata_rva = ctx.output_sections.iter().find(|o| o.name == b".rdata").map_or(0, |o| o.rva);
-        let data_rva = ctx.output_sections.iter().find(|o| o.name == b".data").map_or(0, |o| o.rva);
-        build_delay_rdata(ctx, rdata_rva, data_rva);
-    }
-    if ctx.args.mingw && !ctx.mingw.pseudo_relocs.is_empty() {
-        build_pseudo_relocs(ctx);
     }
 
     // Collect base relocations unless /FIXED.
@@ -1276,16 +1265,10 @@ fn build_guard_tables<E: Target>(ctx: &mut Context<E>) {
     }
 
     ctx.guard.fids_rva = fids_rva;
-    ctx.guard.fids_count = fids_count;
     ctx.guard.longjmp_rva = longjmp_rva;
-    ctx.guard.longjmp_count = longjmp_count;
     ctx.guard.iat_rva = iat_rva;
-    ctx.guard.iat_count = iat_count;
     ctx.guard.ehcont_rva = ehcont_rva;
-    ctx.guard.ehcont_count = ehcont_count;
     ctx.guard.safeseh_rva = safeseh_rva;
-    ctx.guard.safeseh_count = safeseh_count;
-    ctx.guard.flags = flags;
     ctx.guard.rdata_bytes = bytes;
 
     let mut set_abs = |name: &[u8], val: u64| {

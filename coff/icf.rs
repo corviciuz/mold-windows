@@ -645,7 +645,6 @@ mod tests {
             relocs,
             comdat_selection: if (chars & IMAGE_SCN_LNK_COMDAT) != 0 { IMAGE_COMDAT_SELECT_ANY } else { 0 },
             comdat_assoc_sec: None,
-            comdat_checksum: 0,
             comdat_leader_sym: None,
             live: true,
             addrsig: false,

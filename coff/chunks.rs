@@ -50,12 +50,7 @@ pub fn build_idata<E: Target>(ctx: &mut Context<E>, idata_rva: u32) {
         }
     }
 
-    if ctx.idata.has_classic {
-        build_hybrid_idata(ctx, idata_rva, &mut by_dll);
-        return;
-    }
-
-    if by_dll.is_empty() {
+    if !ctx.idata.has_classic && by_dll.is_empty() {
         return;
     }
 
@@ -65,6 +60,11 @@ pub fn build_idata<E: Target>(ctx: &mut Context<E>, idata_rva: u32) {
             let ib = &ctx.imports[b];
             ia.import_name.cmp(ib.import_name).then(ia.ordinal_or_hint.cmp(&ib.ordinal_or_hint))
         });
+    }
+
+    if ctx.idata.has_classic {
+        build_hybrid_idata(ctx, idata_rva, &by_dll);
+        return;
     }
 
     let slot_sz = if E::IS_64 { 8 } else { 4 };
@@ -78,73 +78,16 @@ pub fn build_idata<E: Target>(ctx: &mut Context<E>, idata_rva: u32) {
     let strings_offset = iat_offset + iat_size;
 
     let mut buf = vec![0u8; strings_offset];
-
-    let mut dll_name_rvas = Vec::with_capacity(n_dlls);
-    let mut ilt_cursor = ilt_offset;
-    let mut iat_cursor = iat_offset;
-
-    for (dll_idx, indices) in by_dll.values().enumerate() {
-        let first_imp = &ctx.imports[indices[0]];
-        let dll_rva = idata_rva + buf.len() as u32;
-        dll_name_rvas.push((dll_rva, ilt_cursor, iat_cursor));
-        buf.extend_from_slice(first_imp.dll_name);
-        buf.push(0);
-        if buf.len() % 2 != 0 {
-            buf.push(0);
-        }
-
-        for &imp_idx in indices {
-            let entry_val: u64 = if ctx.imports[imp_idx].name_type == IMPORT_ORDINAL {
-                let ord = u64::from(ctx.imports[imp_idx].ordinal_or_hint);
-                if E::IS_64 { (1u64 << 63) | ord } else { (1u64 << 31) | ord }
-            } else {
-                let hn_rva = idata_rva + buf.len() as u32;
-                let hint = ctx.imports[imp_idx].ordinal_or_hint;
-                let name = ctx.imports[imp_idx].import_name;
-                buf.extend_from_slice(&hint.to_le_bytes());
-                buf.extend_from_slice(name);
-                buf.push(0);
-                if buf.len() % 2 != 0 {
-                    buf.push(0);
-                }
-                u64::from(hn_rva)
-            };
-
-            if E::IS_64 {
-                write_ul64(&mut buf[ilt_cursor..ilt_cursor + 8], entry_val);
-                write_ul64(&mut buf[iat_cursor..iat_cursor + 8], entry_val);
-            } else {
-                write_ul32(&mut buf[ilt_cursor..ilt_cursor + 4], entry_val as u32);
-                write_ul32(&mut buf[iat_cursor..iat_cursor + 4], entry_val as u32);
-            }
-
-            let slot_rva = idata_rva + iat_cursor as u32;
-            ctx.imports[imp_idx].iat_rva = slot_rva;
-            let imp_sym_id = ctx.imports[imp_idx].imp_sym_id;
-            ctx.symbols.syms[imp_sym_id as usize].rva = u64::from(slot_rva);
-            ctx.symbols.syms[imp_sym_id as usize].out_sec_idx =
-                ctx.idata.sec_idx.map_or(0, |i| (i + 1) as u16);
-            ctx.symbols.syms[imp_sym_id as usize].out_sec_rva = u64::from(idata_rva);
-
-            ilt_cursor += slot_sz;
-            iat_cursor += slot_sz;
-        }
-
-        // Null-terminated ILT & IAT runs per DLL (already zeroed).
-        ilt_cursor += slot_sz;
-        iat_cursor += slot_sz;
-
-        let desc_off = dll_idx * size_of::<ImportDescriptor>();
-        let (dll_rva, dll_ilt_off, dll_iat_off) = dll_name_rvas[dll_idx];
-        let desc = ImportDescriptor {
-            import_lookup_table_rva: U32::new(idata_rva + dll_ilt_off as u32),
-            time_date_stamp: U32::new(0),
-            forwarder_chain: U32::new(0),
-            name_rva: U32::new(dll_rva),
-            import_address_table_rva: U32::new(idata_rva + dll_iat_off as u32),
-        };
-        desc.write(&mut buf[desc_off..desc_off + size_of::<ImportDescriptor>()]);
-    }
+    let dll_name_rvas = encode_short_imports(
+        ctx,
+        &by_dll,
+        idata_rva,
+        idata_rva,
+        ilt_offset,
+        iat_offset,
+        &mut buf,
+    );
+    write_import_descriptors(&mut buf, idata_rva, &dll_name_rvas);
 
     ctx.idata.bytes = buf;
     ctx.idata.idt_rva = idata_rva;
@@ -156,16 +99,8 @@ pub fn build_idata<E: Target>(ctx: &mut Context<E>, idata_rva: u32) {
 fn build_hybrid_idata<E: Target>(
     ctx: &mut Context<E>,
     idata_rva: u32,
-    by_dll: &mut BTreeMap<String, Vec<usize>>,
+    by_dll: &BTreeMap<String, Vec<usize>>,
 ) {
-    for list in by_dll.values_mut() {
-        list.sort_by(|&a, &b| {
-            let ia = &ctx.imports[a];
-            let ib = &ctx.imports[b];
-            ia.import_name.cmp(ib.import_name).then(ia.ordinal_or_hint.cmp(&ib.ordinal_or_hint))
-        });
-    }
-
     let tail_rva = idata_rva + ctx.idata.short_tail_off;
     let slot_sz = if E::IS_64 { 8 } else { 4 };
     let n_dlls = by_dll.len();
@@ -200,70 +135,16 @@ fn build_hybrid_idata<E: Target>(
 
     let mut idt_buf = vec![0u8; short_idt_size];
     let mut tail_buf = vec![0u8; strings_offset];
-    let mut dll_name_rvas = Vec::with_capacity(n_dlls);
-    let mut ilt_cursor = ilt_offset;
-    let mut iat_cursor = iat_offset;
-
-    for (dll_idx, indices) in by_dll.values().enumerate() {
-        let first_imp = &ctx.imports[indices[0]];
-        let dll_rva = tail_rva + tail_buf.len() as u32;
-        dll_name_rvas.push((dll_rva, ilt_cursor, iat_cursor));
-        tail_buf.extend_from_slice(first_imp.dll_name);
-        tail_buf.push(0);
-        if tail_buf.len() % 2 != 0 {
-            tail_buf.push(0);
-        }
-
-        for &imp_idx in indices {
-            let entry_val: u64 = if ctx.imports[imp_idx].name_type == IMPORT_ORDINAL {
-                let ord = u64::from(ctx.imports[imp_idx].ordinal_or_hint);
-                if E::IS_64 { (1u64 << 63) | ord } else { (1u64 << 31) | ord }
-            } else {
-                let hn_rva = tail_rva + tail_buf.len() as u32;
-                let hint = ctx.imports[imp_idx].ordinal_or_hint;
-                let name = ctx.imports[imp_idx].import_name;
-                tail_buf.extend_from_slice(&hint.to_le_bytes());
-                tail_buf.extend_from_slice(name);
-                tail_buf.push(0);
-                if tail_buf.len() % 2 != 0 {
-                    tail_buf.push(0);
-                }
-                u64::from(hn_rva)
-            };
-
-            if E::IS_64 {
-                write_ul64(&mut tail_buf[ilt_cursor..ilt_cursor + 8], entry_val);
-                write_ul64(&mut tail_buf[iat_cursor..iat_cursor + 8], entry_val);
-            } else {
-                write_ul32(&mut tail_buf[ilt_cursor..ilt_cursor + 4], entry_val as u32);
-                write_ul32(&mut tail_buf[iat_cursor..iat_cursor + 4], entry_val as u32);
-            }
-
-            let slot_rva = tail_rva + iat_cursor as u32;
-            ctx.imports[imp_idx].iat_rva = slot_rva;
-            let imp_sym_id = ctx.imports[imp_idx].imp_sym_id;
-            ctx.symbols.syms[imp_sym_id as usize].rva = u64::from(slot_rva);
-            ctx.symbols.syms[imp_sym_id as usize].out_sec_idx =
-                ctx.idata.sec_idx.map_or(0, |i| (i + 1) as u16);
-            ctx.symbols.syms[imp_sym_id as usize].out_sec_rva = u64::from(idata_rva);
-
-            ilt_cursor += slot_sz;
-            iat_cursor += slot_sz;
-        }
-        ilt_cursor += slot_sz;
-        iat_cursor += slot_sz;
-
-        let desc_off = dll_idx * size_of::<ImportDescriptor>();
-        let (dll_rva, dll_ilt_off, dll_iat_off) = dll_name_rvas[dll_idx];
-        let desc = ImportDescriptor {
-            import_lookup_table_rva: U32::new(tail_rva + dll_ilt_off as u32),
-            time_date_stamp: U32::new(0),
-            forwarder_chain: U32::new(0),
-            name_rva: U32::new(dll_rva),
-            import_address_table_rva: U32::new(tail_rva + dll_iat_off as u32),
-        };
-        desc.write(&mut idt_buf[desc_off..desc_off + size_of::<ImportDescriptor>()]);
-    }
+    let dll_name_rvas = encode_short_imports(
+        ctx,
+        by_dll,
+        idata_rva,
+        tail_rva,
+        ilt_offset,
+        iat_offset,
+        &mut tail_buf,
+    );
+    write_import_descriptors(&mut idt_buf, tail_rva, &dll_name_rvas);
 
     ctx.idata.short_idt_bytes = idt_buf;
     ctx.idata.bytes = tail_buf;
@@ -279,6 +160,93 @@ fn build_hybrid_idata<E: Target>(
     } else {
         iat_size as u32
     };
+}
+
+fn encode_short_imports<E: Target>(
+    ctx: &mut Context<E>,
+    by_dll: &BTreeMap<String, Vec<usize>>,
+    idata_rva: u32,
+    tail_rva: u32,
+    ilt_offset: usize,
+    iat_offset: usize,
+    buf: &mut Vec<u8>,
+) -> Vec<(u32, usize, usize)> {
+    let slot_sz = if E::IS_64 { 8 } else { 4 };
+    let mut dll_name_rvas = Vec::with_capacity(by_dll.len());
+    let mut ilt_cursor = ilt_offset;
+    let mut iat_cursor = iat_offset;
+
+    for indices in by_dll.values() {
+        let first_imp = &ctx.imports[indices[0]];
+        let dll_rva = tail_rva + buf.len() as u32;
+        dll_name_rvas.push((dll_rva, ilt_cursor, iat_cursor));
+        buf.extend_from_slice(first_imp.dll_name);
+        buf.push(0);
+        if buf.len() % 2 != 0 {
+            buf.push(0);
+        }
+
+        for &imp_idx in indices {
+            let entry_val: u64 = if ctx.imports[imp_idx].name_type == IMPORT_ORDINAL {
+                let ord = u64::from(ctx.imports[imp_idx].ordinal_or_hint);
+                if E::IS_64 { (1u64 << 63) | ord } else { (1u64 << 31) | ord }
+            } else {
+                let hn_rva = tail_rva + buf.len() as u32;
+                let hint = ctx.imports[imp_idx].ordinal_or_hint;
+                let name = ctx.imports[imp_idx].import_name;
+                buf.extend_from_slice(&hint.to_le_bytes());
+                buf.extend_from_slice(name);
+                buf.push(0);
+                if buf.len() % 2 != 0 {
+                    buf.push(0);
+                }
+                u64::from(hn_rva)
+            };
+
+            if E::IS_64 {
+                write_ul64(&mut buf[ilt_cursor..ilt_cursor + 8], entry_val);
+                write_ul64(&mut buf[iat_cursor..iat_cursor + 8], entry_val);
+            } else {
+                write_ul32(&mut buf[ilt_cursor..ilt_cursor + 4], entry_val as u32);
+                write_ul32(&mut buf[iat_cursor..iat_cursor + 4], entry_val as u32);
+            }
+
+            let slot_rva = tail_rva + iat_cursor as u32;
+            ctx.imports[imp_idx].iat_rva = slot_rva;
+            let imp_sym_id = ctx.imports[imp_idx].imp_sym_id;
+            ctx.symbols.syms[imp_sym_id as usize].rva = u64::from(slot_rva);
+            ctx.symbols.syms[imp_sym_id as usize].out_sec_idx =
+                ctx.idata.sec_idx.map_or(0, |i| (i + 1) as u16);
+            ctx.symbols.syms[imp_sym_id as usize].out_sec_rva = u64::from(idata_rva);
+
+            ilt_cursor += slot_sz;
+            iat_cursor += slot_sz;
+        }
+
+        // Null-terminated ILT & IAT runs per DLL (already zeroed).
+        ilt_cursor += slot_sz;
+        iat_cursor += slot_sz;
+    }
+
+    dll_name_rvas
+}
+
+fn write_import_descriptors(
+    idt_buf: &mut [u8],
+    table_base_rva: u32,
+    dll_name_rvas: &[(u32, usize, usize)],
+) {
+    for (dll_idx, &(dll_rva, dll_ilt_off, dll_iat_off)) in dll_name_rvas.iter().enumerate() {
+        let desc_off = dll_idx * size_of::<ImportDescriptor>();
+        let desc = ImportDescriptor {
+            import_lookup_table_rva: U32::new(table_base_rva + dll_ilt_off as u32),
+            time_date_stamp: U32::new(0),
+            forwarder_chain: U32::new(0),
+            name_rva: U32::new(dll_rva),
+            import_address_table_rva: U32::new(table_base_rva + dll_iat_off as u32),
+        };
+        desc.write(&mut idt_buf[desc_off..desc_off + size_of::<ImportDescriptor>()]);
+    }
 }
 
 /// Builds `.edata` (Export Directory Table, EAT, Name Pointer Table, Ordinal Table, Strings).
@@ -359,7 +327,6 @@ pub fn build_edata<E: Target>(ctx: &mut Context<E>, edata_rva: u32) {
     };
     dir.write(&mut buf[..dir_size]);
 
-    ctx.edata.ordinal_base = min_ord;
     ctx.edata.bytes = buf;
 }
 

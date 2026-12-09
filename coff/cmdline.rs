@@ -99,15 +99,6 @@ pub enum IcfMode {
     All,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DebugMode {
-    #[default]
-    None,
-    Full,
-    GHash,
-    FastLink,
-}
-
 #[derive(Debug)]
 pub struct ParsedArgs {
     pub machine: &'static str,
@@ -139,7 +130,6 @@ pub struct ParsedArgs {
     pub large_address_aware_set: bool,
     pub release: bool,
     pub verbose: bool,
-    pub nologo: bool,
     pub version: bool,
     pub help: bool,
     pub mingw: bool,
@@ -176,7 +166,6 @@ pub struct ParsedArgs {
     pub brepro: bool,
     pub opt_ref: Option<bool>,
     pub opt_icf: IcfMode,
-    pub ltcg: bool,
     pub fat_lto_objects: bool,
     pub lto_library: Option<PathBuf>,
     pub lto_cache_dir: Option<PathBuf>,
@@ -184,7 +173,6 @@ pub struct ParsedArgs {
     pub lto_cpu: Option<String>,
     pub mllvm: Vec<Vec<u8>>,
     pub debug_info: bool,
-    pub debug_mode: DebugMode,
     pub pdb_path: Option<PathBuf>,
     pub pdb_alt_path: Option<PathBuf>,
     pub pdb_stripped_path: Option<PathBuf>,
@@ -229,7 +217,6 @@ impl Default for ParsedArgs {
             large_address_aware_set: false,
             release: false,
             verbose: false,
-            nologo: false,
             version: false,
             help: false,
             mingw: false,
@@ -266,7 +253,6 @@ impl Default for ParsedArgs {
             brepro: false,
             opt_ref: None,
             opt_icf: IcfMode::None,
-            ltcg: false,
             fat_lto_objects: false,
             lto_library: None,
             lto_cache_dir: None,
@@ -274,7 +260,6 @@ impl Default for ParsedArgs {
             lto_cpu: None,
             mllvm: Vec::new(),
             debug_info: false,
-            debug_mode: DebugMode::None,
             pdb_path: None,
             pdb_alt_path: None,
             pdb_stripped_path: None,
@@ -461,7 +446,7 @@ fn apply_flag(
         } else if key.eq_ignore_ascii_case("verbose") {
             parsed.verbose = true;
         } else if key.eq_ignore_ascii_case("nologo") && val.is_none() {
-            parsed.nologo = true;
+            // Accepted banner suppression flag.
         } else if key.eq_ignore_ascii_case("dll") && val.is_none() {
             parsed.dll = true;
         } else if key.eq_ignore_ascii_case("noentry") && val.is_none() {
@@ -666,7 +651,7 @@ fn apply_flag(
                 }
             }
         } else if key.eq_ignore_ascii_case("ltcg") {
-            parsed.ltcg = !matches!(val, Some(v) if v.eq_ignore_ascii_case("off"));
+            // Bitcode/LTO objects trigger LTCG automatically when present.
         } else if key.eq_ignore_ascii_case("fat-lto-objects") {
             parsed.fat_lto_objects = !matches!(val, Some(v) if v.eq_ignore_ascii_case("no"));
         } else if key.eq_ignore_ascii_case("no-fat-lto-objects") {
@@ -691,25 +676,19 @@ fn apply_flag(
             parsed.mllvm.push(v.as_bytes().to_vec());
         } else if key.eq_ignore_ascii_case("debug") {
             match val {
-                None => {
-                    parsed.debug_info = true;
-                    parsed.debug_mode = DebugMode::Full;
-                }
+                None => parsed.debug_info = true,
                 Some(v) => {
                     for part in v.split(',') {
                         let p = part.trim();
                         if p.eq_ignore_ascii_case("none") {
                             parsed.debug_info = false;
-                            parsed.debug_mode = DebugMode::None;
-                        } else if p.eq_ignore_ascii_case("full") || p.eq_ignore_ascii_case("dwarf") {
+                        } else if p.eq_ignore_ascii_case("full")
+                            || p.eq_ignore_ascii_case("dwarf")
+                            || p.eq_ignore_ascii_case("ghash")
+                            || p.eq_ignore_ascii_case("gchash")
+                            || p.eq_ignore_ascii_case("fastlink")
+                        {
                             parsed.debug_info = true;
-                            parsed.debug_mode = DebugMode::Full;
-                        } else if p.eq_ignore_ascii_case("ghash") || p.eq_ignore_ascii_case("gchash") {
-                            parsed.debug_info = true;
-                            parsed.debug_mode = DebugMode::GHash;
-                        } else if p.eq_ignore_ascii_case("fastlink") {
-                            parsed.debug_info = true;
-                            parsed.debug_mode = DebugMode::FastLink;
                         } else if p.eq_ignore_ascii_case("nodwarf") || p.eq_ignore_ascii_case("nopdb") {
                             // Accepted /DEBUG modifiers.
                         } else {
@@ -888,7 +867,6 @@ mod tests {
             "main.obj",
         ]);
         let parsed = parse_args(&args);
-        assert!(parsed.nologo);
         assert!(parsed.verbose);
         assert!(parsed.version);
         assert_eq!(parsed.output.as_deref(), Some(Path::new("bin/app.exe")));

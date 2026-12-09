@@ -1,7 +1,7 @@
 //! CodeView type parser, deduplicating TPI/IPI merger, Type Server (/Zi) & PCH (.debug$P),
 //! `.debug$H` ghash fast path, and PDB/CodeView hash functions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use mold_common::bytes::cstr_at;
@@ -21,8 +21,6 @@ pub const TPI_NUM_HASH_BUCKETS: u32 = 262_143; // 0x3FFFF
 
 // CodeView Type Leaf Kinds (`LF_*`)
 pub const LF_ENDPRECOMP: u16 = 0x0014;
-pub const LF_VTSHAPE: u16 = 0x000A;
-pub const LF_LABEL: u16 = 0x000E;
 
 pub const LF_MODIFIER: u16 = 0x1001;
 pub const LF_POINTER: u16 = 0x1002;
@@ -386,7 +384,7 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
     let mut ipi = TypeStreamBuilder::new();
     let mut func_id_to_type = HashMap::new();
     let mut udt_records = Vec::new();
-    let mut seen_udts: HashMap<Vec<u8>, u32> = HashMap::new();
+    let mut seen_udts: HashSet<Vec<u8>> = HashSet::new();
 
     // Cache for `.debug$H` global hashes (8-byte SHA1 prefix -> canonical MappedTi)
     let mut ghash_cache: HashMap<[u8; 8], MappedTi> = HashMap::new();
@@ -581,7 +579,7 @@ fn merge_record_stream(
     ipi: &mut TypeStreamBuilder,
     func_id_to_type: &mut HashMap<u32, u32>,
     udt_records: &mut Vec<(Vec<u8>, u32)>,
-    seen_udts: &mut HashMap<Vec<u8>, u32>,
+    seen_udts: &mut HashSet<Vec<u8>>,
     ghash_cache: &mut HashMap<[u8; 8], MappedTi>,
 ) {
     let mut buf = Vec::with_capacity(256);
@@ -607,8 +605,6 @@ fn merge_record_stream(
         buf.extend_from_slice(rec);
         // Ensure 4-byte padded length
         while buf.len() % 4 != 0 {
-            let pad = (4 - (buf.len() % 4)) as u8;
-            let _ = pad;
             buf.push(0);
         }
         let rec_len = (buf.len() - 2) as u16;
@@ -643,7 +639,7 @@ fn maybe_record_udt(
     payload: &[u8],
     global_ti: u32,
     udt_records: &mut Vec<(Vec<u8>, u32)>,
-    seen_udts: &mut HashMap<Vec<u8>, u32>,
+    seen_udts: &mut HashSet<Vec<u8>>,
 ) {
     let name: &[u8] = if kind == LF_ALIAS && payload.len() >= 5 {
         cstr_at(payload, 4)
@@ -655,9 +651,8 @@ fn maybe_record_udt(
     if name.is_empty() {
         return;
     }
-    if !seen_udts.contains_key(name) {
-        let owned = name.to_vec();
-        seen_udts.insert(owned.clone(), global_ti);
+    let owned = name.to_vec();
+    if seen_udts.insert(owned.clone()) {
         udt_records.push((owned, global_ti));
     }
 }
@@ -853,7 +848,7 @@ fn load_typeserver_pdb(
     ipi: &mut TypeStreamBuilder,
     func_id_to_type: &mut HashMap<u32, u32>,
     udt_records: &mut Vec<(Vec<u8>, u32)>,
-    seen_udts: &mut HashMap<Vec<u8>, u32>,
+    seen_udts: &mut HashSet<Vec<u8>>,
 ) -> (Vec<MappedTi>, Vec<MappedTi>) {
     let candidate = if Path::new(pdb_name).is_absolute() {
         Path::new(pdb_name).to_path_buf()
@@ -993,7 +988,7 @@ mod tests {
         let mut ipi = TypeStreamBuilder::new();
         let mut func_id_to_type = HashMap::new();
         let mut udts = Vec::new();
-        let mut seen = HashMap::new();
+        let mut seen = HashSet::new();
         let mut gcache = HashMap::new();
         let mut map1 = Vec::new();
         let mut map2 = Vec::new();
@@ -1073,7 +1068,7 @@ mod tests {
         let mut ipi = TypeStreamBuilder::new();
         let mut func_id_to_type = HashMap::new();
         let mut udts = Vec::new();
-        let mut seen = HashMap::new();
+        let mut seen = HashSet::new();
         let mut gcache = HashMap::new();
         let mut pch_map = Vec::new();
         merge_record_stream(

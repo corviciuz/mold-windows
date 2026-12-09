@@ -1791,7 +1791,6 @@ mod tests {
             relocs: &[],
             comdat_selection: 0,
             comdat_assoc_sec: None,
-            comdat_checksum: 0,
             comdat_leader_sym: None,
             live: true,
             addrsig: false,

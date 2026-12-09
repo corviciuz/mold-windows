@@ -81,7 +81,6 @@ pub struct InputSection {
     pub relocs: &'static [CoffReloc],
     pub comdat_selection: u8,
     pub comdat_assoc_sec: Option<u32>,
-    pub comdat_checksum: u32,
     pub comdat_leader_sym: Option<u32>,
     pub live: bool,
     pub addrsig: bool,
@@ -393,7 +392,6 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
             relocs,
             comdat_selection: 0,
             comdat_assoc_sec: None,
-            comdat_checksum: 0,
             comdat_leader_sym: None,
             live: !discarded,
             addrsig: false,
@@ -405,6 +403,9 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
 
     let mut ext_symbols = Vec::new();
     let mut reloc_targets = vec![RelocTarget::None; num_syms];
+    if num_syms > 0 && symtab_off == 0 {
+        fatal!("{}: truncated symbol table", name.display());
+    }
     let symtab_bytes = if symtab_off != 0 && num_syms > 0 {
         let symtab_end = symtab_off
             .checked_add(
@@ -440,7 +441,6 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
                     && (sec.characteristics & IMAGE_SCN_LNK_COMDAT) != 0
                 {
                     sec.comdat_selection = aux.selection;
-                    sec.comdat_checksum = aux.check_sum.get();
                     if aux.selection == IMAGE_COMDAT_SELECT_ASSOCIATIVE {
                         sec.comdat_assoc_sec = aux.assoc_section().checked_sub(1);
                     } else {

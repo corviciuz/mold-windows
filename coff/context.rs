@@ -70,9 +70,7 @@ pub struct PseudoRelocEntry {
 pub struct MinGwLayout {
     pub rdata_sec_idx: Option<usize>,
     pub ctor_header_off: Option<u32>,
-    pub ctor_trailer_off: Option<u32>,
     pub dtor_header_off: Option<u32>,
-    pub dtor_trailer_off: Option<u32>,
     pub pseudo_relocs: Vec<PseudoRelocEntry>,
     pub pseudo_off: u32,
     pub pseudo_bytes: Vec<u8>,
@@ -93,7 +91,6 @@ pub struct ResolvedExport {
 pub struct EdataLayout {
     pub sec_idx: Option<usize>,
     pub bytes: Vec<u8>,
-    pub ordinal_base: u16,
 }
 
 #[derive(Default)]
@@ -122,14 +119,8 @@ pub struct GuardLayout {
     pub iat_rva: u32,
     pub ehcont_rva: u32,
     pub safeseh_rva: u32,
-    pub fids_count: u64,
-    pub longjmp_count: u64,
-    pub iat_count: u64,
-    pub ehcont_count: u64,
-    pub safeseh_count: u64,
     pub rdata_off: u32,
     pub rdata_bytes: Vec<u8>,
-    pub flags: u32,
 }
 
 #[derive(Default)]
@@ -158,7 +149,6 @@ pub struct DelayDllLayout {
     pub module_handle_off: u32,
     pub iat_off: u32,
     pub int_off: u32,
-    pub tail_merge_off: u32,
     pub tail_merge_rva: u32,
 }
 
