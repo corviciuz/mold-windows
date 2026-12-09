@@ -301,10 +301,14 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         );
     }
 
+    let sym_ref = |name: &[u8]| {
+        ctx.symbols.lookup(name).is_some_and(|id| ctx.symbols.syms[id as usize].is_referenced())
+    };
     let need_mingw_rdata = ctx.args.mingw
         && (!ctx.mingw.pseudo_relocs.is_empty()
-            || ctx.symbols.lookup(b"__CTOR_LIST__").is_some_and(|id| ctx.symbols.syms[id as usize].is_referenced())
-            || ctx.symbols.lookup(b"__DTOR_LIST__").is_some_and(|id| ctx.symbols.syms[id as usize].is_referenced())
+            || sym_ref(b"__CTOR_LIST__")
+            || sym_ref(b"__DTOR_LIST__")
+            || (!E::IS_64 && (sym_ref(b"___CTOR_LIST__") || sym_ref(b"___DTOR_LIST__")))
             || osecs.iter().any(|o| {
                 o.members.iter().any(|&(oi, si)| {
                     let bn = ctx.objs[oi as usize].sections[si as usize].base_name;
@@ -965,39 +969,35 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         ctx.entry_rva = ctx.symbols.syms[resolved as usize].rva as u32;
     }
 
-    let lc_id = ctx
-        .symbols
-        .lookup(b"_load_config_used")
-        .or_else(|| if !E::IS_64 { ctx.symbols.lookup(b"__load_config_used") } else { None });
-    if let Some(lc_id) = lc_id {
-        let resolved = ctx.symbols.resolve_alias(lc_id);
-        let sym = &ctx.symbols.syms[resolved as usize];
-        if sym.kind == SymbolKind::DefinedSection {
-            ctx.load_config_rva = sym.rva as u32;
-            let obj = &ctx.objs[match sym.file.unwrap() {
-                crate::symbol::FileId::Obj(i) => i as usize,
-                _ => 0,
-            }];
-            let sec_data = obj.sections[sym.index as usize].data;
-            let avail = (sec_data.len() as u32).saturating_sub(sym.value as u32);
-            let decl_sz = sec_data
-                .get(sym.value as usize..sym.value as usize + 4)
-                .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-            ctx.load_config_size =
-                if decl_sz >= 4 { avail.min(decl_sz).min(320) } else { avail.min(320) };
-        }
+    let lc_names: &[&[u8]] = if E::IS_64 {
+        &[b"_load_config_used"]
+    } else {
+        &[b"_load_config_used", b"__load_config_used"]
+    };
+    if let Some(lc_id) = find_defined_section_sym(ctx, lc_names) {
+        let sym = &ctx.symbols.syms[lc_id as usize];
+        let lc_rva = sym.rva as u32;
+        let obj = &ctx.objs[match sym.file.unwrap() {
+            crate::symbol::FileId::Obj(i) => i as usize,
+            _ => 0,
+        }];
+        let sec_data = obj.sections[sym.index as usize].data;
+        let avail = (sec_data.len() as u32).saturating_sub(sym.value as u32);
+        let decl_sz = sec_data
+            .get(sym.value as usize..sym.value as usize + 4)
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        ctx.load_config_rva = lc_rva;
+        ctx.load_config_size =
+            if decl_sz >= 4 { avail.min(decl_sz).min(320) } else { avail.min(320) };
     }
-    let tls_id = ctx
-        .symbols
-        .lookup(b"_tls_used")
-        .or_else(|| if !E::IS_64 { ctx.symbols.lookup(b"__tls_used") } else { None });
-    if let Some(tls_id) = tls_id {
-        let resolved = ctx.symbols.resolve_alias(tls_id);
-        let sym = &ctx.symbols.syms[resolved as usize];
-        if sym.kind == SymbolKind::DefinedSection {
-            ctx.tls_rva = sym.rva as u32;
-            ctx.tls_size = if E::IS_64 { 40 } else { 24 };
-        }
+    let tls_names: &[&[u8]] = if E::IS_64 {
+        &[b"_tls_used"]
+    } else {
+        &[b"_tls_used", b"__tls_used"]
+    };
+    if let Some(tls_id) = find_defined_section_sym(ctx, tls_names) {
+        ctx.tls_rva = ctx.symbols.syms[tls_id as usize].rva as u32;
+        ctx.tls_size = if E::IS_64 { 40 } else { 24 };
     }
     if let Some(pdata) = ctx.output_sections.iter().find(|o| o.name == b".pdata") {
         ctx.exception_rva = pdata.rva;
@@ -1957,4 +1957,38 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
     }
 
     out.close();
+}
+
+fn find_defined_section_sym<E: Target>(
+    ctx: &Context<E>,
+    names: &[&[u8]],
+) -> Option<crate::symbol::SymbolId> {
+    for &name in names {
+        if let Some(id) = ctx.symbols.lookup(name) {
+            let resolved = ctx.symbols.resolve_alias(id);
+            if ctx.symbols.syms[resolved as usize].kind == SymbolKind::DefinedSection {
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmdline::ParsedArgs;
+    use crate::i386::I386;
+
+    #[test]
+    fn i386_load_config_lookup_skips_undefined_alias_candidate() {
+        let mut ctx = Context::<I386>::new(ParsedArgs::default());
+        let _undef = ctx.symbols.get_or_intern(b"_load_config_used");
+        let def_id = ctx.symbols.get_or_intern(b"__load_config_used");
+        ctx.symbols.syms[def_id as usize].kind = SymbolKind::DefinedSection;
+        ctx.symbols.syms[def_id as usize].rva = 0x5000;
+
+        let id = find_defined_section_sym(&ctx, &[b"_load_config_used", b"__load_config_used"]).unwrap();
+        assert_eq!(ctx.symbols.syms[id as usize].rva, 0x5000);
+    }
 }
