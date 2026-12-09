@@ -146,7 +146,6 @@ fn is_def_section_keyword(tok: &str) -> bool {
         "EXPORTS"
             | "LIBRARY"
             | "NAME"
-            | "BASE"
             | "STACKSIZE"
             | "HEAPSIZE"
             | "SECTIONS"
@@ -154,8 +153,6 @@ fn is_def_section_keyword(tok: &str) -> bool {
             | "VERSION"
             | "DESCRIPTION"
             | "STUB"
-            | "CODE"
-            | "DATA"
     )
 }
 
@@ -190,13 +187,25 @@ pub fn parse_def_file(path: &Path) -> DefFile {
             "HEAPSIZE" | "STACKSIZE" => {
                 if i < tokens.len() {
                     let pair = tokens[i].as_str();
+                    let trailing_comma = pair.ends_with(',');
                     let (res_s, com_s) = pair.split_once(',').unwrap_or((pair, ""));
                     let res = parse_def_int(res_s);
                     let mut com = if com_s.is_empty() { None } else { parse_def_int(com_s) };
                     i += 1;
-                    if com.is_none() && i < tokens.len() && tokens[i].starts_with(',') {
-                        com = parse_def_int(tokens[i].trim_start_matches(','));
-                        i += 1;
+                    if com.is_none() && i < tokens.len() {
+                        if tokens[i].starts_with(',') {
+                            let rest = tokens[i].trim_start_matches(',');
+                            i += 1;
+                            if rest.is_empty() && i < tokens.len() {
+                                com = parse_def_int(&tokens[i]);
+                                i += 1;
+                            } else {
+                                com = parse_def_int(rest);
+                            }
+                        } else if trailing_comma {
+                            com = parse_def_int(&tokens[i]);
+                            i += 1;
+                        }
                     }
                     if kw == "STACKSIZE" {
                         def.stack_reserve = res;
@@ -249,7 +258,7 @@ pub fn parse_def_file(path: &Path) -> DefFile {
                     };
 
                     while i < tokens.len() {
-                        let attr = tokens[i].as_str();
+                        let attr = tokens[i].trim_end_matches(',');
                         if let Some(ord_str) = attr.strip_prefix('@') {
                             let ord = ord_str
                                 .parse::<u16>()
@@ -296,15 +305,16 @@ pub fn write_output_def<E: Target>(ctx: &crate::context::Context<E>, path: &Path
     use std::fmt::Write as _;
     let mut out = String::from("EXPORTS\n");
     for exp in &ctx.exports {
-        let _ = write!(out, "    {} @{}", exp.name, exp.ordinal);
+        let _ = write!(out, "    {}", exp.name);
+        if let Some(fwd) = &exp.forward_to {
+            let _ = write!(out, " ={fwd}");
+        }
+        let _ = write!(out, " @{}", exp.ordinal);
         if exp.noname {
             out.push_str(" NONAME");
         }
         if exp.data {
             out.push_str(" DATA");
-        }
-        if let Some(fwd) = &exp.forward_to {
-            let _ = write!(out, " ={fwd}");
         }
         out.push('\n');
     }
@@ -343,7 +353,7 @@ mod tests {
         let p = dir.join("test.def");
         std::fs::write(
             &p,
-            "; comment\nLIBRARY mylib BASE=0x180000000\nEXPORTS\n  fn_a\n  fn_alias = fn_internal @12 NONAME\n  g_var DATA PRIVATE\n  fwd = other.target\n",
+            "; comment\nLIBRARY mylib BASE=0x180000000\nSTACKSIZE 1048576, 4096\nEXPORTS\n  DATA\n  fn_a\n  fn_alias = fn_internal @12, NONAME\n  g_var DATA PRIVATE\n  fwd = other.target @1\n",
         )
         .unwrap();
 
@@ -351,14 +361,18 @@ mod tests {
         assert!(def.is_dll);
         assert_eq!(def.output_name.as_deref(), Some("mylib.dll"));
         assert_eq!(def.base_address, Some(0x180000000));
-        assert_eq!(def.exports.len(), 4);
-        assert_eq!(def.exports[1].name, "fn_alias");
-        assert_eq!(def.exports[1].ext_name.as_deref(), Some("fn_internal"));
-        assert_eq!(def.exports[1].ordinal, Some(12));
-        assert!(def.exports[1].noname);
-        assert!(def.exports[2].data);
-        assert!(def.exports[2].private);
-        assert_eq!(def.exports[3].forward_to.as_deref(), Some("other.target"));
+        assert_eq!(def.stack_reserve, Some(1_048_576));
+        assert_eq!(def.stack_commit, Some(4096));
+        assert_eq!(def.exports.len(), 5);
+        assert_eq!(def.exports[0].name, "DATA");
+        assert_eq!(def.exports[2].name, "fn_alias");
+        assert_eq!(def.exports[2].ext_name.as_deref(), Some("fn_internal"));
+        assert_eq!(def.exports[2].ordinal, Some(12));
+        assert!(def.exports[2].noname);
+        assert!(def.exports[3].data);
+        assert!(def.exports[3].private);
+        assert_eq!(def.exports[4].forward_to.as_deref(), Some("other.target"));
+        assert_eq!(def.exports[4].ordinal, Some(1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
