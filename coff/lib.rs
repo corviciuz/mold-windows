@@ -9,6 +9,7 @@ pub mod context;
 pub mod cv;
 pub mod def;
 pub mod driver;
+pub mod fxhash;
 pub mod gc;
 pub mod i386;
 pub mod icf;

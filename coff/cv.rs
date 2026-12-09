@@ -1,14 +1,16 @@
 //! CodeView type parser, deduplicating TPI/IPI merger, Type Server (/Zi) & PCH (.debug$P),
 //! `.debug$H` ghash fast path, and PDB/CodeView hash functions.
 
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use mold_common::bytes::cstr_at;
 use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
+use mold_common::parallel::rayon;
+use mold_common::parallel::rayon::prelude::*;
 
 use crate::arch::Target;
 use crate::context::Context;
+use crate::fxhash::{FxHashMap, fx_hash64};
 use crate::msf::MsfFile;
 
 pub const CV_SIGNATURE_C13: u32 = 4;
@@ -78,10 +80,10 @@ pub const CV_PROP_FORWARD_REF: u16 = 0x0080;
 pub const CV_PROP_SCOPED: u16 = 0x0100;
 pub const CV_PROP_HAS_UNIQUE_NAME: u16 = 0x0200;
 
-/// Raw unreflected-init/final CRC32 matching LLVM's `pdb::hashBufferV8` for TPI/IPI records.
+/// Raw unreflected-init/final CRC32 matching LLVM's `pdb::hashBufferV8` for TPI/IPI records (slice-by-8).
 pub fn raw_crc32(data: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut t = [0u32; 256];
+    const TABLES: [[u32; 256]; 8] = {
+        let mut t = [[0u32; 256]; 8];
         let mut i = 0;
         while i < 256 {
             let mut c = i as u32;
@@ -94,14 +96,40 @@ pub fn raw_crc32(data: &[u8]) -> u32 {
                 };
                 j += 1;
             }
-            t[i] = c;
+            t[0][i] = c;
             i += 1;
+        }
+        let mut slice = 1;
+        while slice < 8 {
+            let mut i = 0;
+            while i < 256 {
+                let prev = t[slice - 1][i];
+                t[slice][i] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
+                i += 1;
+            }
+            slice += 1;
         }
         t
     };
+
     let mut crc = 0u32;
-    for &b in data {
-        crc = TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+    let mut i = 0;
+    while i + 8 <= data.len() {
+        crc ^= u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        let hi = u32::from_le_bytes([data[i + 4], data[i + 5], data[i + 6], data[i + 7]]);
+        crc = TABLES[7][(crc & 0xFF) as usize]
+            ^ TABLES[6][((crc >> 8) & 0xFF) as usize]
+            ^ TABLES[5][((crc >> 16) & 0xFF) as usize]
+            ^ TABLES[4][(crc >> 24) as usize]
+            ^ TABLES[3][(hi & 0xFF) as usize]
+            ^ TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ TABLES[0][(hi >> 24) as usize];
+        i += 8;
+    }
+    while i < data.len() {
+        crc = TABLES[0][((crc ^ u32::from(data[i])) & 0xFF) as usize] ^ (crc >> 8);
+        i += 1;
     }
     crc
 }
@@ -189,9 +217,9 @@ pub struct TypeStreamBuilder {
     pub hashes: Vec<u32>,
     /// TypeIndex -> byte offset checkpoints (every ~8KB) for PDB TPI/IPI Hash stream `TypeIndexOffsets`.
     pub ti_offset_chunks: Vec<(u32, u32)>,
-    /// Map from canonical remapped record bytes -> assigned global TI (`0x1000 + idx`).
-    dedup_by_bytes: HashMap<u64, Vec<u32>>,
-    /// Map from `(is_udt_name_key)` -> canonical TI (optional quick lookup; TPI allows forward ref + def).
+    /// Flat open-addressing dedup table storing `(h64, ti)` where `ti == 0` is empty.
+    dedup_slots: Vec<(u64, u32)>,
+    dedup_len: usize,
     next_chunk_offset: u32,
 }
 
@@ -202,7 +230,8 @@ impl TypeStreamBuilder {
             rec_offsets: Vec::new(),
             hashes: Vec::new(),
             ti_offset_chunks: Vec::new(),
-            dedup_by_bytes: HashMap::new(),
+            dedup_slots: vec![(0, 0); 1024],
+            dedup_len: 0,
             next_chunk_offset: 0,
         }
     }
@@ -219,6 +248,7 @@ impl TypeStreamBuilder {
         FIRST_NON_PRIM_TI + self.rec_offsets.len() as u32
     }
 
+    #[inline]
     pub fn record_bytes(&self, ti: u32) -> Option<&[u8]> {
         let idx = ti.checked_sub(FIRST_NON_PRIM_TI)? as usize;
         let start = *self.rec_offsets.get(idx)? as usize;
@@ -230,15 +260,48 @@ impl TypeStreamBuilder {
         self.data.get(start..end)
     }
 
-    /// Interns an already-canonical (remapped & 4-byte padded) record into the stream.
-    pub fn intern(&mut self, rec: &[u8]) -> u32 {
-        let h64 = fx_hash64(rec);
-        if let Some(cands) = self.dedup_by_bytes.get(&h64) {
-            for &cand_ti in cands {
-                if self.record_bytes(cand_ti) == Some(rec) {
-                    return cand_ti;
-                }
+    #[inline]
+    fn dedup_grow(&mut self) {
+        let new_cap = (self.dedup_slots.len() * 2).max(1024);
+        let mask = new_cap - 1;
+        let mut next = vec![(0u64, 0u32); new_cap];
+        for &(h, ti) in &self.dedup_slots {
+            if ti == 0 {
+                continue;
             }
+            let mut slot = (h as usize) & mask;
+            while next[slot].1 != 0 {
+                slot = (slot + 1) & mask;
+            }
+            next[slot] = (h, ti);
+        }
+        self.dedup_slots = next;
+    }
+
+    #[inline]
+    pub fn intern(&mut self, rec: &[u8]) -> u32 {
+        self.intern_opt(rec, true)
+    }
+
+    #[inline]
+    pub fn intern_deferred(&mut self, rec: &[u8]) -> u32 {
+        self.intern_opt(rec, false)
+    }
+
+    /// Interns an already-canonical (remapped & 4-byte padded) record into the stream.
+    fn intern_opt(&mut self, rec: &[u8], with_hash: bool) -> u32 {
+        let h64 = fx_hash64(rec);
+        let mask = self.dedup_slots.len() - 1;
+        let mut slot = (h64 as usize) & mask;
+        loop {
+            let (eh, eti) = self.dedup_slots[slot];
+            if eti == 0 {
+                break;
+            }
+            if eh == h64 && self.record_bytes(eti) == Some(rec) {
+                return eti;
+            }
+            slot = (slot + 1) & mask;
         }
 
         let ti = self.ti_end();
@@ -248,28 +311,38 @@ impl TypeStreamBuilder {
             self.next_chunk_offset = off.saturating_add(8192);
         }
 
-        let hash = compute_tpi_hash(rec);
         self.rec_offsets.push(off);
-        self.hashes.push(hash);
+        self.hashes.push(if with_hash { compute_tpi_hash(rec) } else { 0 });
         self.data.extend_from_slice(rec);
-        self.dedup_by_bytes.entry(h64).or_default().push(ti);
+
+        if (self.dedup_len + 1) * 10 >= self.dedup_slots.len() * 7 {
+            self.dedup_grow();
+            let mask = self.dedup_slots.len() - 1;
+            let mut nslot = (h64 as usize) & mask;
+            while self.dedup_slots[nslot].1 != 0 {
+                nslot = (nslot + 1) & mask;
+            }
+            self.dedup_slots[nslot] = (h64, ti);
+        } else {
+            self.dedup_slots[slot] = (h64, ti);
+        }
+        self.dedup_len += 1;
         ti
     }
-}
 
-#[inline]
-fn fx_hash64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0x517c_c1b7_2722_0a95;
-    let mut i = 0;
-    while i + 8 <= bytes.len() {
-        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
-        i += 8;
+    pub fn compute_hashes_par(&mut self) {
+        let n = self.rec_offsets.len();
+        let data = &self.data;
+        let offs = &self.rec_offsets;
+        self.hashes = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let start = offs[i] as usize;
+                let end = offs.get(i + 1).map(|&x| x as usize).unwrap_or(data.len());
+                compute_tpi_hash(&data[start..end])
+            })
+            .collect();
     }
-    for &b in &bytes[i..] {
-        h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    h
 }
 
 /// Computes full 32-bit TPI/IPI hash for a canonical record (`[len: u16, kind: u16, ...]`).
@@ -345,7 +418,7 @@ pub struct MergedTypes {
     /// Per `/Zi` object index -> separate IPI (Stream 4) ID map (`0x1000..` indexed by `id - 0x1000`).
     pub obj_ipi_maps: Vec<Vec<MappedTi>>,
     /// Maps IPI `LF_FUNC_ID` / `LF_MFUNC_ID` global TI -> TPI `LF_PROCEDURE` / `LF_MFUNCTION` global TI.
-    pub func_id_to_type: HashMap<u32, u32>,
+    pub func_id_to_type: FxHashMap<u32, u32>,
     /// Global UDT `(name, global_tpi_ti)` entries for GSI `S_UDT` emission.
     pub udt_records: Vec<(Vec<u8>, u32)>,
 }
@@ -378,21 +451,337 @@ impl MergedTypes {
     }
 }
 
+struct UdtIndexTable {
+    /// Open-addressing `(hash, index_in_udt_records + 1)`, 0 = empty.
+    slots: Vec<(u64, u32)>,
+    len: usize,
+}
+
+impl UdtIndexTable {
+    fn new() -> Self {
+        Self {
+            slots: vec![(0, 0); 1024],
+            len: 0,
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(1024);
+        let mask = new_cap - 1;
+        let mut next = vec![(0u64, 0u32); new_cap];
+        for &(h, idx1) in &self.slots {
+            if idx1 == 0 {
+                continue;
+            }
+            let mut slot = (h as usize) & mask;
+            while next[slot].1 != 0 {
+                slot = (slot + 1) & mask;
+            }
+            next[slot] = (h, idx1);
+        }
+        self.slots = next;
+    }
+
+    #[inline]
+    fn insert_if_new(&mut self, name: &[u8], global_ti: u32, udt_records: &mut Vec<(Vec<u8>, u32)>) {
+        let h = fx_hash64(name);
+        let mask = self.slots.len() - 1;
+        let mut slot = (h as usize) & mask;
+        loop {
+            let (eh, eidx1) = self.slots[slot];
+            if eidx1 == 0 {
+                break;
+            }
+            if eh == h && udt_records[(eidx1 - 1) as usize].0.as_slice() == name {
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+        udt_records.push((name.to_vec(), global_ti));
+        let idx1 = udt_records.len() as u32;
+        if (self.len + 1) * 10 >= self.slots.len() * 7 {
+            self.grow();
+            let mask = self.slots.len() - 1;
+            let mut nslot = (h as usize) & mask;
+            while self.slots[nslot].1 != 0 {
+                nslot = (nslot + 1) & mask;
+            }
+            self.slots[nslot] = (h, idx1);
+        } else {
+            self.slots[slot] = (h, idx1);
+        }
+        self.len += 1;
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CanonSlot {
+    h1: u64,
+    h2: u64,
+    ti: u32,
+    is_ipi: bool,
+}
+
+struct CanonCache {
+    slots: Vec<CanonSlot>,
+    len: usize,
+}
+
+impl CanonCache {
+    fn with_capacity(min_cap: usize) -> Self {
+        let cap = min_cap.next_power_of_two().max(1024);
+        Self {
+            slots: vec![CanonSlot::default(); cap],
+            len: 0,
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(1024);
+        let mask = new_cap - 1;
+        let mut next = vec![CanonSlot::default(); new_cap];
+        for &entry in &self.slots {
+            if entry.ti == 0 {
+                continue;
+            }
+            let mut slot = (entry.h1 as usize) & mask;
+            while next[slot].ti != 0 {
+                slot = (slot + 1) & mask;
+            }
+            next[slot] = entry;
+        }
+        self.slots = next;
+    }
+
+    #[inline]
+    fn get(&self, h1: u64, h2: u64) -> Option<MappedTi> {
+        let mask = self.slots.len() - 1;
+        let mut slot = (h1 as usize) & mask;
+        loop {
+            let entry = self.slots[slot];
+            if entry.ti == 0 {
+                return None;
+            }
+            if entry.h1 == h1 && entry.h2 == h2 {
+                return Some(MappedTi {
+                    is_ipi: entry.is_ipi,
+                    ti: entry.ti,
+                });
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, h1: u64, h2: u64, mapped: MappedTi) {
+        if (self.len + 1) * 10 >= self.slots.len() * 7 {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = (h1 as usize) & mask;
+        loop {
+            let entry = &mut self.slots[slot];
+            if entry.ti == 0 {
+                *entry = CanonSlot {
+                    h1,
+                    h2,
+                    ti: mapped.ti,
+                    is_ipi: mapped.is_ipi,
+                };
+                self.len += 1;
+                return;
+            }
+            if entry.h1 == h1 && entry.h2 == h2 {
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
+struct PreRec {
+    rec: &'static [u8],
+    h1: u64,
+    h2: u64,
+    ghash: u64,
+    has_hash: bool,
+    has_ghash: bool,
+}
+
+enum PreObjKind {
+    Empty,
+    Fast(Vec<PreRec>),
+    Special {
+        records: &'static [u8],
+        ghashes: Option<&'static [[u8; 8]]>,
+    },
+}
+
+#[inline]
+fn mix128_bytes(mut h1: u64, mut h2: u64, mut bytes: &[u8]) -> (u64, u64) {
+    const K1: u64 = 0x517c_c1b7_2722_0a95;
+    const K2: u64 = 0x9e37_79b9_7f4a_7c15;
+    while bytes.len() >= 8 {
+        let w = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        h1 = (h1.rotate_left(5) ^ w).wrapping_mul(K1);
+        h2 = (h2.rotate_right(7) ^ w.wrapping_add(1)).wrapping_mul(K2);
+        bytes = &bytes[8..];
+    }
+    if !bytes.is_empty() {
+        let mut w = 0u64;
+        for (i, &b) in bytes.iter().enumerate() {
+            w |= u64::from(b) << (i * 8);
+        }
+        h1 = (h1.rotate_left(5) ^ w).wrapping_mul(K1);
+        h2 = (h2.rotate_right(7) ^ w.wrapping_add(bytes.len() as u64)).wrapping_mul(K2);
+    }
+    (h1, h2)
+}
+
+#[inline]
+fn mix128_u64(h1: u64, h2: u64, a: u64, b: u64) -> (u64, u64) {
+    const K1: u64 = 0x517c_c1b7_2722_0a95;
+    const K2: u64 = 0x9e37_79b9_7f4a_7c15;
+    let h1 = (h1.rotate_left(5) ^ a).wrapping_mul(K1);
+    let h1 = (h1.rotate_left(5) ^ b).wrapping_mul(K1);
+    let h2 = (h2.rotate_right(7) ^ b).wrapping_mul(K2);
+    let h2 = (h2.rotate_right(7) ^ a.wrapping_add(0x9E37)).wrapping_mul(K2);
+    (h1, h2)
+}
+
+#[inline]
+fn compute_structural_hash(rec: &[u8], prev_hashes: &[(u64, u64, bool)]) -> (u64, u64, bool) {
+    if rec.len() < 4 {
+        return (0, 0, false);
+    }
+    let aligned_len = (rec.len() + 3) & !3;
+    let kind = read_ul16(&rec[2..4]);
+    let hdr = ((aligned_len as u64) << 16) | u64::from(kind);
+    let (mut h1, mut h2) = mix128_u64(
+        0x243F_6A88_85A3_08D3,
+        0x1319_8A2E_0370_7344,
+        hdr,
+        u64::from(kind),
+    );
+    let mut cursor = 4usize;
+    let mut valid = true;
+
+    visit_type_slots(rec, |slot_off| {
+        if !valid || slot_off < cursor || slot_off + 4 > rec.len() {
+            return;
+        }
+        if slot_off > cursor {
+            (h1, h2) = mix128_bytes(h1, h2, &rec[cursor..slot_off]);
+        }
+        let old_ti = read_ul32(&rec[slot_off..slot_off + 4]);
+        if old_ti < FIRST_NON_PRIM_TI {
+            (h1, h2) = mix128_u64(h1, h2, 0x1, u64::from(old_ti));
+        } else {
+            let idx = (old_ti - FIRST_NON_PRIM_TI) as usize;
+            if let Some(&(ch1, ch2, cvalid)) = prev_hashes.get(idx)
+                && cvalid
+            {
+                (h1, h2) = mix128_u64(h1, h2, ch1 ^ 0x55AA_55AA, ch2);
+            } else {
+                valid = false;
+            }
+        }
+        cursor = slot_off + 4;
+    });
+
+    if !valid {
+        return (0, 0, false);
+    }
+    if cursor < rec.len() {
+        let mut end = rec.len();
+        while end > cursor && rec[end - 1] == 0 {
+            end -= 1;
+        }
+        if end > cursor {
+            (h1, h2) = mix128_bytes(h1, h2, &rec[cursor..end]);
+        }
+        (h1, h2) = mix128_u64(h1, h2, (end - cursor) as u64, aligned_len as u64);
+    }
+    (h1, h2, true)
+}
+
+fn prescan_debug_t(debug_t: &'static [u8], debug_h: &'static [u8]) -> PreObjKind {
+    if debug_t.len() < 4 || read_ul32(&debug_t[0..4]) != CV_SIGNATURE_C13 {
+        return PreObjKind::Empty;
+    }
+    let records = &debug_t[4..];
+    let ghashes = parse_debug_h(debug_h);
+    if let Some((first_rec, _)) = next_cv_record(records) {
+        let first_kind = read_ul16(&first_rec[2..4]);
+        if first_kind == LF_TYPESERVER2 || first_kind == LF_PRECOMP {
+            return PreObjKind::Special { records, ghashes };
+        }
+    }
+
+    let approx = (records.len() / 32).max(16);
+    let mut out = Vec::with_capacity(approx);
+    let mut prev_hashes: Vec<(u64, u64, bool)> = Vec::with_capacity(approx);
+    let mut stream = records;
+    let mut rec_idx = 0usize;
+    while let Some((rec, rest)) = next_cv_record(stream) {
+        stream = rest;
+        let ghash_opt = ghashes.and_then(|g| g.get(rec_idx)).copied();
+        rec_idx += 1;
+        let kind = read_ul16(&rec[2..4]);
+        if kind == LF_ENDPRECOMP {
+            continue;
+        }
+        let (h1, h2, has_hash) = compute_structural_hash(rec, &prev_hashes);
+        prev_hashes.push((h1, h2, has_hash));
+        let (ghash, has_ghash) = match ghash_opt {
+            Some(g) => (u64::from_le_bytes(g), true),
+            None => (0, false),
+        };
+        out.push(PreRec {
+            rec,
+            h1,
+            h2,
+            ghash,
+            has_hash,
+            has_ghash,
+        });
+    }
+    PreObjKind::Fast(out)
+}
+
 /// Parses and deduplicates all `.debug$T` / `.debug$P` / `.debug$H` sections across `ctx.objs`.
 pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
     let mut tpi = TypeStreamBuilder::new();
     let mut ipi = TypeStreamBuilder::new();
-    let mut func_id_to_type = HashMap::new();
+    let mut func_id_to_type = FxHashMap::default();
     let mut udt_records = Vec::new();
-    let mut seen_udts: HashSet<Vec<u8>> = HashSet::new();
+    let mut seen_udts = UdtIndexTable::new();
 
     // Cache for `.debug$H` global hashes (8-byte SHA1 prefix -> canonical MappedTi)
-    let mut ghash_cache: HashMap<[u8; 8], MappedTi> = HashMap::new();
+    let mut ghash_cache: FxHashMap<u64, MappedTi> = FxHashMap::default();
     // Cache for loaded `/Zi` Type Server PDBs keyed by `(guid, age)` -> `(tpi_map, ipi_map)`
-    let mut typeserver_cache: HashMap<([u8; 16], u32), (Vec<MappedTi>, Vec<MappedTi>)> =
-        HashMap::new();
-    // Cache for `.debug$P` PCH streams keyed by `(signature, name)`
-    let mut pch_cache: HashMap<u32, Vec<MappedTi>> = HashMap::new();
+    let mut typeserver_cache: FxHashMap<([u8; 16], u32), (Vec<MappedTi>, Vec<MappedTi>)> =
+        FxHashMap::default();
+    // Cache for `.debug$P` PCH streams keyed by signature
+    let mut pch_cache: FxHashMap<u32, Vec<MappedTi>> = FxHashMap::default();
+
+    // Phase 1: Parallel scan + structural hashing of all regular `.debug$T` objects
+    let pre_objs: Vec<PreObjKind> = ctx
+        .objs
+        .par_iter()
+        .map(|obj| {
+            let mut debug_t: &'static [u8] = &[];
+            let mut debug_h: &'static [u8] = &[];
+            for sec in &obj.sections {
+                if sec.name == b".debug$T" {
+                    debug_t = sec.data;
+                } else if sec.name == b".debug$H" {
+                    debug_h = sec.data;
+                }
+            }
+            prescan_debug_t(debug_t, debug_h)
+        })
+        .collect();
 
     // First pass: collect any `.debug$P` (PCH) sections if present so objects referencing LF_PRECOMP find them
     for obj in &ctx.objs {
@@ -401,7 +790,7 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
                 && sec.data.len() >= 4
                 && read_ul32(&sec.data[0..4]) == CV_SIGNATURE_C13
             {
-                let (_, mut sig_opt) = (sec.data, None::<u32>);
+                let mut sig_opt = None::<u32>;
                 if let Some(last) = scan_last_record(&sec.data[4..])
                     && read_ul16(&last[2..4]) == LF_ENDPRECOMP
                     && last.len() >= 8
@@ -412,7 +801,7 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
                     && !pch_cache.contains_key(&sig)
                 {
                     let mut map = Vec::new();
-                    merge_record_stream(
+                    merge_record_stream_inner(
                         &sec.data[4..],
                         None,
                         &mut map,
@@ -422,6 +811,7 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
                         &mut udt_records,
                         &mut seen_udts,
                         &mut ghash_cache,
+                        true,
                     );
                     pch_cache.insert(sig, map);
                 }
@@ -431,95 +821,154 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
 
     let mut obj_maps = vec![Vec::new(); ctx.objs.len()];
     let mut obj_ipi_maps = vec![Vec::new(); ctx.objs.len()];
-    for (obj_idx, obj) in ctx.objs.iter().enumerate() {
-        let mut debug_t: &[u8] = &[];
-        let mut debug_h: &[u8] = &[];
-        for sec in &obj.sections {
-            if sec.name == b".debug$T" {
-                debug_t = sec.data;
-            } else if sec.name == b".debug$H" {
-                debug_h = sec.data;
-            }
-        }
-        if debug_t.len() < 4 || read_ul32(&debug_t[0..4]) != CV_SIGNATURE_C13 {
-            continue;
-        }
-        let records = &debug_t[4..];
-        let ghashes = parse_debug_h(debug_h);
+    let mut canon_cache = CanonCache::with_capacity(65536);
+    let mut buf = Vec::with_capacity(256);
+
+    // Phase 2: Sequential fast-merge with O(1) structural hash / ghash hits
+    for (obj_idx, pre) in pre_objs.into_iter().enumerate() {
         let map = &mut obj_maps[obj_idx];
+        match pre {
+            PreObjKind::Empty => continue,
+            PreObjKind::Fast(recs) => {
+                map.reserve(recs.len());
+                for pr in recs {
+                    if pr.has_ghash
+                        && let Some(&cached) = ghash_cache.get(&pr.ghash)
+                    {
+                        map.push(cached);
+                        continue;
+                    }
+                    if pr.has_hash
+                        && let Some(cached) = canon_cache.get(pr.h1, pr.h2)
+                    {
+                        if pr.has_ghash {
+                            ghash_cache.insert(pr.ghash, cached);
+                        }
+                        map.push(cached);
+                        continue;
+                    }
 
-        // Check if first record is LF_TYPESERVER2 or LF_PRECOMP
-        if let Some((first_rec, rest)) = next_cv_record(records) {
-            let first_kind = read_ul16(&first_rec[2..4]);
-            if first_kind == LF_TYPESERVER2 && first_rec.len() >= 25 {
-                let sig: [u8; 16] = first_rec[4..20].try_into().unwrap();
-                let age = read_ul32(&first_rec[20..24]);
-                let pdb_name = String::from_utf8_lossy(cstr_at(first_rec, 24)).into_owned();
-                if let Some((ts_tpi, ts_ipi)) = typeserver_cache.get(&(sig, age)) {
-                    *map = ts_tpi.clone();
-                    obj_ipi_maps[obj_idx] = ts_ipi.clone();
-                } else {
-                    let loaded = load_typeserver_pdb(
-                        &pdb_name,
-                        &obj.name,
-                        sig,
-                        age,
-                        &mut tpi,
-                        &mut ipi,
-                        &mut func_id_to_type,
-                        &mut udt_records,
-                        &mut seen_udts,
-                    );
-                    typeserver_cache.insert((sig, age), loaded.clone());
-                    *map = loaded.0;
-                    obj_ipi_maps[obj_idx] = loaded.1;
-                }
-                if !rest.is_empty() {
-                    merge_record_stream(
-                        rest,
-                        ghashes.map(|g| g.get(1..).unwrap_or(&[])),
-                        map,
-                        &mut tpi,
-                        &mut ipi,
-                        &mut func_id_to_type,
-                        &mut udt_records,
-                        &mut seen_udts,
-                        &mut ghash_cache,
-                    );
-                }
-                continue;
-            } else if first_kind == LF_PRECOMP && first_rec.len() >= 16 {
-                let precomp_sig = read_ul32(&first_rec[12..16]);
-                if let Some(pch_map) = pch_cache.get(&precomp_sig) {
-                    map.extend_from_slice(pch_map);
-                    merge_record_stream(
-                        rest,
-                        ghashes.map(|g| g.get(1..).unwrap_or(&[])),
-                        map,
-                        &mut tpi,
-                        &mut ipi,
-                        &mut func_id_to_type,
-                        &mut udt_records,
-                        &mut seen_udts,
-                        &mut ghash_cache,
-                    );
-                    continue;
+                    let kind = read_ul16(&pr.rec[2..4]);
+                    buf.clear();
+                    buf.extend_from_slice(pr.rec);
+                    while buf.len() % 4 != 0 {
+                        buf.push(0);
+                    }
+                    let rec_len = (buf.len() - 2) as u16;
+                    write_ul16(&mut buf[0..2], rec_len);
+                    remap_type_record(&mut buf, map);
+
+                    let is_ipi = is_ipi_leaf(kind);
+                    let global_ti = if is_ipi {
+                        ipi.intern_deferred(&buf)
+                    } else {
+                        tpi.intern_deferred(&buf)
+                    };
+                    let mapped = MappedTi {
+                        is_ipi,
+                        ti: global_ti,
+                    };
+                    if (kind == LF_FUNC_ID || kind == LF_MFUNC_ID) && buf.len() >= 12 {
+                        func_id_to_type.insert(global_ti, read_ul32(&buf[8..12]));
+                    } else if !is_ipi {
+                        maybe_record_udt_fast(
+                            kind,
+                            &buf[4..],
+                            global_ti,
+                            &mut udt_records,
+                            &mut seen_udts,
+                        );
+                    }
+                    if pr.has_hash {
+                        canon_cache.insert(pr.h1, pr.h2, mapped);
+                    }
+                    if pr.has_ghash {
+                        ghash_cache.insert(pr.ghash, mapped);
+                    }
+                    map.push(mapped);
                 }
             }
+            PreObjKind::Special { records, ghashes } => {
+                if let Some((first_rec, rest)) = next_cv_record(records) {
+                    let first_kind = read_ul16(&first_rec[2..4]);
+                    if first_kind == LF_TYPESERVER2 && first_rec.len() >= 25 {
+                        let sig: [u8; 16] = first_rec[4..20].try_into().unwrap();
+                        let age = read_ul32(&first_rec[20..24]);
+                        let pdb_name =
+                            String::from_utf8_lossy(cstr_at(first_rec, 24)).into_owned();
+                        if let Some((ts_tpi, ts_ipi)) = typeserver_cache.get(&(sig, age)) {
+                            *map = ts_tpi.clone();
+                            obj_ipi_maps[obj_idx] = ts_ipi.clone();
+                        } else {
+                            let loaded = load_typeserver_pdb_inner(
+                                &pdb_name,
+                                &ctx.objs[obj_idx].name,
+                                sig,
+                                age,
+                                &mut tpi,
+                                &mut ipi,
+                                &mut func_id_to_type,
+                                &mut udt_records,
+                                &mut seen_udts,
+                                true,
+                            );
+                            typeserver_cache.insert((sig, age), loaded.clone());
+                            *map = loaded.0;
+                            obj_ipi_maps[obj_idx] = loaded.1;
+                        }
+                        if !rest.is_empty() {
+                            merge_record_stream_inner(
+                                rest,
+                                ghashes.map(|g| g.get(1..).unwrap_or(&[])),
+                                map,
+                                &mut tpi,
+                                &mut ipi,
+                                &mut func_id_to_type,
+                                &mut udt_records,
+                                &mut seen_udts,
+                                &mut ghash_cache,
+                                true,
+                            );
+                        }
+                        continue;
+                    } else if first_kind == LF_PRECOMP && first_rec.len() >= 16 {
+                        let precomp_sig = read_ul32(&first_rec[12..16]);
+                        if let Some(pch_map) = pch_cache.get(&precomp_sig) {
+                            map.extend_from_slice(pch_map);
+                            merge_record_stream_inner(
+                                rest,
+                                ghashes.map(|g| g.get(1..).unwrap_or(&[])),
+                                map,
+                                &mut tpi,
+                                &mut ipi,
+                                &mut func_id_to_type,
+                                &mut udt_records,
+                                &mut seen_udts,
+                                &mut ghash_cache,
+                                true,
+                            );
+                            continue;
+                        }
+                    }
+                }
+                merge_record_stream_inner(
+                    records,
+                    ghashes,
+                    map,
+                    &mut tpi,
+                    &mut ipi,
+                    &mut func_id_to_type,
+                    &mut udt_records,
+                    &mut seen_udts,
+                    &mut ghash_cache,
+                    true,
+                );
+            }
         }
-
-        merge_record_stream(
-            records,
-            ghashes,
-            map,
-            &mut tpi,
-            &mut ipi,
-            &mut func_id_to_type,
-            &mut udt_records,
-            &mut seen_udts,
-            &mut ghash_cache,
-        );
     }
+
+    // Phase 3: Compute all TPI/IPI CRC32/name hashes in parallel
+    rayon::join(|| tpi.compute_hashes_par(), || ipi.compute_hashes_par());
 
     MergedTypes {
         tpi,
@@ -571,22 +1020,23 @@ fn scan_last_record(mut data: &[u8]) -> Option<&[u8]> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn merge_record_stream(
+fn merge_record_stream_inner(
     mut stream: &[u8],
     ghashes: Option<&[[u8; 8]]>,
     local_map: &mut Vec<MappedTi>,
     tpi: &mut TypeStreamBuilder,
     ipi: &mut TypeStreamBuilder,
-    func_id_to_type: &mut HashMap<u32, u32>,
+    func_id_to_type: &mut FxHashMap<u32, u32>,
     udt_records: &mut Vec<(Vec<u8>, u32)>,
-    seen_udts: &mut HashSet<Vec<u8>>,
-    ghash_cache: &mut HashMap<[u8; 8], MappedTi>,
+    seen_udts: &mut UdtIndexTable,
+    ghash_cache: &mut FxHashMap<u64, MappedTi>,
+    defer_hash: bool,
 ) {
     let mut buf = Vec::with_capacity(256);
     let mut rec_idx = 0usize;
     while let Some((rec, rest)) = next_cv_record(stream) {
         stream = rest;
-        let ghash = ghashes.and_then(|g| g.get(rec_idx)).copied();
+        let ghash = ghashes.and_then(|g| g.get(rec_idx)).copied().map(u64::from_le_bytes);
         rec_idx += 1;
 
         if let Some(gh) = ghash
@@ -603,7 +1053,6 @@ fn merge_record_stream(
 
         buf.clear();
         buf.extend_from_slice(rec);
-        // Ensure 4-byte padded length
         while buf.len() % 4 != 0 {
             buf.push(0);
         }
@@ -613,10 +1062,11 @@ fn merge_record_stream(
         remap_type_record(&mut buf, local_map);
 
         let is_ipi = is_ipi_leaf(kind);
-        let global_ti = if is_ipi {
-            ipi.intern(&buf)
-        } else {
-            tpi.intern(&buf)
+        let global_ti = match (is_ipi, defer_hash) {
+            (true, true) => ipi.intern_deferred(&buf),
+            (true, false) => ipi.intern(&buf),
+            (false, true) => tpi.intern_deferred(&buf),
+            (false, false) => tpi.intern(&buf),
         };
         let mapped = MappedTi {
             is_ipi,
@@ -625,7 +1075,7 @@ fn merge_record_stream(
         if (kind == LF_FUNC_ID || kind == LF_MFUNC_ID) && buf.len() >= 12 {
             func_id_to_type.insert(global_ti, read_ul32(&buf[8..12]));
         } else if !is_ipi {
-            maybe_record_udt(kind, &buf[4..], global_ti, udt_records, seen_udts);
+            maybe_record_udt_fast(kind, &buf[4..], global_ti, udt_records, seen_udts);
         }
         if let Some(gh) = ghash {
             ghash_cache.insert(gh, mapped);
@@ -634,12 +1084,13 @@ fn merge_record_stream(
     }
 }
 
-fn maybe_record_udt(
+#[inline]
+fn maybe_record_udt_fast(
     kind: u16,
     payload: &[u8],
     global_ti: u32,
     udt_records: &mut Vec<(Vec<u8>, u32)>,
-    seen_udts: &mut HashSet<Vec<u8>>,
+    seen_udts: &mut UdtIndexTable,
 ) {
     let name: &[u8] = if kind == LF_ALIAS && payload.len() >= 5 {
         cstr_at(payload, 4)
@@ -648,12 +1099,8 @@ fn maybe_record_udt(
     } else {
         return;
     };
-    if name.is_empty() {
-        return;
-    }
-    let owned = name.to_vec();
-    if seen_udts.insert(owned.clone()) {
-        udt_records.push((owned, global_ti));
+    if !name.is_empty() {
+        seen_udts.insert_if_new(name, global_ti, udt_records);
     }
 }
 
@@ -670,88 +1117,83 @@ fn remap_slot(buf: &mut [u8], off: usize, map: &[MappedTi]) {
     }
 }
 
-/// Remaps all `TypeIndex` slots inside one CodeView type/IPI record in place.
-pub fn remap_type_record(buf: &mut [u8], map: &[MappedTi]) {
+/// Visits every 4-byte `TypeIndex` slot byte-offset inside one CodeView type/IPI record in ascending order.
+#[inline]
+fn visit_type_slots(buf: &[u8], mut f: impl FnMut(usize)) {
     if buf.len() < 4 {
         return;
     }
     let kind = read_ul16(&buf[2..4]);
     match kind {
-        LF_MODIFIER => remap_slot(buf, 4, map),
+        LF_MODIFIER | LF_BITFIELD | LF_STRING_ID | LF_ALIAS | LF_VECTOR | LF_MATRIX => f(4),
         LF_POINTER => {
-            remap_slot(buf, 4, map);
+            f(4);
             if buf.len() >= 12 {
                 let attrs = read_ul32(&buf[8..12]);
                 let ptr_mode = (attrs >> 5) & 0x7;
                 if (ptr_mode == 2 || ptr_mode == 3) && buf.len() >= 16 {
-                    remap_slot(buf, 12, map);
+                    f(12);
                 }
             }
         }
         LF_PROCEDURE => {
-            remap_slot(buf, 4, map);
-            remap_slot(buf, 12, map);
+            f(4);
+            f(12);
         }
         LF_MFUNCTION => {
-            remap_slot(buf, 4, map);
-            remap_slot(buf, 8, map);
-            remap_slot(buf, 12, map);
-            remap_slot(buf, 20, map);
+            f(4);
+            f(8);
+            f(12);
+            f(20);
         }
         LF_ARGLIST | LF_SUBSTR_LIST => {
             if buf.len() >= 8 {
                 let cnt = read_ul32(&buf[4..8]) as usize;
-                for i in 0..cnt {
-                    remap_slot(buf, 8 + i * 4, map);
+                let max_cnt = (buf.len() - 8) / 4;
+                for i in 0..cnt.min(max_cnt) {
+                    f(8 + i * 4);
                 }
             }
         }
         LF_BUILDINFO => {
             if buf.len() >= 6 {
                 let cnt = read_ul16(&buf[4..6]) as usize;
-                for i in 0..cnt {
-                    remap_slot(buf, 6 + i * 4, map);
+                let max_cnt = (buf.len() - 6) / 4;
+                for i in 0..cnt.min(max_cnt) {
+                    f(6 + i * 4);
                 }
             }
         }
-        LF_BITFIELD | LF_STRING_ID | LF_ALIAS | LF_VECTOR | LF_MATRIX => remap_slot(buf, 4, map),
-        LF_ARRAY | LF_STRIDED_ARRAY => {
-            remap_slot(buf, 4, map);
-            remap_slot(buf, 8, map);
+        LF_ARRAY | LF_STRIDED_ARRAY | LF_VFTABLE | LF_FUNC_ID | LF_MFUNC_ID | LF_UDT_SRC_LINE
+        | LF_UDT_MOD_SRC_LINE => {
+            f(4);
+            f(8);
         }
         LF_CLASS | LF_STRUCTURE | LF_INTERFACE => {
-            remap_slot(buf, 8, map);
-            remap_slot(buf, 12, map);
-            remap_slot(buf, 16, map);
+            f(8);
+            f(12);
+            f(16);
         }
-        LF_UNION => remap_slot(buf, 8, map),
+        LF_UNION => f(8),
         LF_ENUM => {
-            remap_slot(buf, 8, map);
-            remap_slot(buf, 12, map);
-        }
-        LF_VFTABLE => {
-            remap_slot(buf, 4, map);
-            remap_slot(buf, 8, map);
-        }
-        LF_FUNC_ID | LF_MFUNC_ID | LF_UDT_SRC_LINE | LF_UDT_MOD_SRC_LINE => {
-            remap_slot(buf, 4, map);
-            remap_slot(buf, 8, map);
+            f(8);
+            f(12);
         }
         LF_METHODLIST => {
             let mut off = 4usize;
             while off + 8 <= buf.len() {
                 let attrs = read_ul16(&buf[off..off + 2]);
                 let prop = (attrs >> 2) & 0x7;
-                remap_slot(buf, off + 4, map);
+                f(off + 4);
                 off += if prop == 4 || prop == 6 { 12 } else { 8 };
             }
         }
-        LF_FIELDLIST => remap_fieldlist(buf, map),
+        LF_FIELDLIST => visit_fieldlist_slots(buf, f),
         _ => {}
     }
 }
 
-fn remap_fieldlist(buf: &mut [u8], map: &[MappedTi]) {
+fn visit_fieldlist_slots(buf: &[u8], mut f: impl FnMut(usize)) {
     let mut off = 4usize;
     while off + 2 <= buf.len() {
         while off < buf.len() && buf[off] >= 0xF0 {
@@ -768,17 +1210,15 @@ fn remap_fieldlist(buf: &mut [u8], map: &[MappedTi]) {
         off += 2;
         match kind {
             LF_BCLASS | LF_BINTERFACE => {
-                // [attr: u16, type: TI, offset: CV_NUMERIC]
-                remap_slot(buf, off + 2, map);
+                f(off + 2);
                 let Some(nlen) = cv_numeric_len(buf.get(off + 6..).unwrap_or(&[])) else {
                     break;
                 };
                 off += 6 + nlen;
             }
             LF_VBCLASS | LF_IVBCLASS => {
-                // [attr: u16, dbtype: TI, vbtype: TI, vbpoff: CV_NUMERIC, vboff: CV_NUMERIC]
-                remap_slot(buf, off + 2, map);
-                remap_slot(buf, off + 6, map);
+                f(off + 2);
+                f(off + 6);
                 let Some(n1) = cv_numeric_len(buf.get(off + 10..).unwrap_or(&[])) else {
                     break;
                 };
@@ -788,17 +1228,14 @@ fn remap_fieldlist(buf: &mut [u8], map: &[MappedTi]) {
                 off += 10 + n1 + n2;
             }
             LF_INDEX | LF_VFUNCTAB | LF_FRIENDCLS => {
-                // [pad: u16, type: TI]
-                remap_slot(buf, off + 2, map);
+                f(off + 2);
                 off += 6;
             }
             LF_VFUNCOFF => {
-                // [pad: u16, type: TI, offset: u32]
-                remap_slot(buf, off + 2, map);
+                f(off + 2);
                 off += 10;
             }
             LF_ENUMERATE => {
-                // [attr: u16, value: CV_NUMERIC, name: cstr]
                 let Some(nlen) = cv_numeric_len(buf.get(off + 2..).unwrap_or(&[])) else {
                     break;
                 };
@@ -806,8 +1243,7 @@ fn remap_fieldlist(buf: &mut [u8], map: &[MappedTi]) {
                 off += 2 + nlen + name.len() + 1;
             }
             LF_MEMBER => {
-                // [attr: u16, type: TI, offset: CV_NUMERIC, name: cstr]
-                remap_slot(buf, off + 2, map);
+                f(off + 2);
                 let Some(nlen) = cv_numeric_len(buf.get(off + 6..).unwrap_or(&[])) else {
                     break;
                 };
@@ -815,19 +1251,17 @@ fn remap_fieldlist(buf: &mut [u8], map: &[MappedTi]) {
                 off += 6 + nlen + name.len() + 1;
             }
             LF_STMEMBER | LF_METHOD | LF_NESTTYPE | LF_NESTTYPEEX | LF_FRIENDFCN => {
-                // [u16, type: TI, name: cstr]
-                remap_slot(buf, off + 2, map);
+                f(off + 2);
                 let name = cstr_at(buf, off + 6);
                 off += 6 + name.len() + 1;
             }
             LF_ONEMETHOD => {
-                // [attr: u16, type: TI, (vbaseoff: u32 if Intro/PureIntro), name: cstr]
                 if off + 6 > buf.len() {
                     break;
                 }
                 let attrs = read_ul16(&buf[off..off + 2]);
                 let prop = (attrs >> 2) & 0x7;
-                remap_slot(buf, off + 2, map);
+                f(off + 2);
                 let name_off = off + if prop == 4 || prop == 6 { 10 } else { 6 };
                 let name = cstr_at(buf, name_off);
                 off = name_off + name.len() + 1;
@@ -837,18 +1271,40 @@ fn remap_fieldlist(buf: &mut [u8], map: &[MappedTi]) {
     }
 }
 
+/// Remaps all `TypeIndex` slots inside one CodeView type/IPI record in place.
+pub fn remap_type_record(buf: &mut [u8], map: &[MappedTi]) {
+    let mut off_buf = [0u16; 32];
+    let mut n = 0usize;
+    let mut extra = Vec::new();
+    visit_type_slots(buf, |off| {
+        if n < off_buf.len() {
+            off_buf[n] = off as u16;
+            n += 1;
+        } else {
+            extra.push(off);
+        }
+    });
+    for &off in &off_buf[..n] {
+        remap_slot(buf, off as usize, map);
+    }
+    for off in extra {
+        remap_slot(buf, off, map);
+    }
+}
+
 /// Loads `/Zi` Type Server `.pdb` TPI (Stream 2) and IPI (Stream 4) into the merged builders.
 #[allow(clippy::too_many_arguments)]
-fn load_typeserver_pdb(
+fn load_typeserver_pdb_inner(
     pdb_name: &str,
     obj_path: &Path,
     expected_sig: [u8; 16],
     _expected_age: u32,
     tpi: &mut TypeStreamBuilder,
     ipi: &mut TypeStreamBuilder,
-    func_id_to_type: &mut HashMap<u32, u32>,
+    func_id_to_type: &mut FxHashMap<u32, u32>,
     udt_records: &mut Vec<(Vec<u8>, u32)>,
-    seen_udts: &mut HashSet<Vec<u8>>,
+    seen_udts: &mut UdtIndexTable,
+    defer_hash: bool,
 ) -> (Vec<MappedTi>, Vec<MappedTi>) {
     let candidate = if Path::new(pdb_name).is_absolute() {
         Path::new(pdb_name).to_path_buf()
@@ -863,7 +1319,6 @@ fn load_typeserver_pdb(
     let Ok(msf) = MsfFile::parse(&bytes) else {
         return (Vec::new(), Vec::new());
     };
-    // Verify PDB Info (Stream 1) GUID if present
     if let Some(info) = msf.read_stream(1)
         && info.len() >= 28
     {
@@ -877,11 +1332,11 @@ fn load_typeserver_pdb(
     if let Some(tpi_stream) = msf.read_stream(2)
         && tpi_stream.len() >= 56
     {
-        let mut dummy_ghash = HashMap::new();
+        let mut dummy_ghash = FxHashMap::default();
         let hdr_size = read_ul32(&tpi_stream[4..8]) as usize;
         let rec_bytes_len = read_ul32(&tpi_stream[16..20]) as usize;
         if let Some(recs) = tpi_stream.get(hdr_size..hdr_size.saturating_add(rec_bytes_len)) {
-            merge_record_stream(
+            merge_record_stream_inner(
                 recs,
                 None,
                 &mut tpi_map,
@@ -891,6 +1346,7 @@ fn load_typeserver_pdb(
                 udt_records,
                 seen_udts,
                 &mut dummy_ghash,
+                defer_hash,
             );
         }
     }
@@ -901,7 +1357,6 @@ fn load_typeserver_pdb(
         let hdr_size = read_ul32(&ipi_stream[4..8]) as usize;
         let rec_bytes_len = read_ul32(&ipi_stream[16..20]) as usize;
         if let Some(recs) = ipi_stream.get(hdr_size..hdr_size.saturating_add(rec_bytes_len)) {
-            // IPI records may reference TPI records, so pass `tpi_map` when remapping
             let mut stream = recs;
             let mut buf = Vec::new();
             while let Some((rec, rest)) = next_cv_record(stream) {
@@ -914,7 +1369,6 @@ fn load_typeserver_pdb(
                 }
                 let rlen = (buf.len() - 2) as u16;
                 write_ul16(&mut buf[0..2], rlen);
-                // Remap TPI references first, then self IPI references via a small combined helper
                 match kind {
                     LF_UDT_SRC_LINE | LF_UDT_MOD_SRC_LINE => {
                         remap_slot(&mut buf, 4, &tpi_map);
@@ -926,7 +1380,11 @@ fn load_typeserver_pdb(
                     }
                     _ => remap_type_record(&mut buf, &ipi_map),
                 }
-                let global_ti = ipi.intern(&buf);
+                let global_ti = if defer_hash {
+                    ipi.intern_deferred(&buf)
+                } else {
+                    ipi.intern(&buf)
+                };
                 if (kind == LF_FUNC_ID || kind == LF_MFUNC_ID) && buf.len() >= 12 {
                     func_id_to_type.insert(global_ti, read_ul32(&buf[8..12]));
                 }
@@ -986,14 +1444,14 @@ mod tests {
 
         let mut tpi = TypeStreamBuilder::new();
         let mut ipi = TypeStreamBuilder::new();
-        let mut func_id_to_type = HashMap::new();
+        let mut func_id_to_type = FxHashMap::default();
         let mut udts = Vec::new();
-        let mut seen = HashSet::new();
-        let mut gcache = HashMap::new();
+        let mut seen = UdtIndexTable::new();
+        let mut gcache = FxHashMap::default();
         let mut map1 = Vec::new();
         let mut map2 = Vec::new();
 
-        merge_record_stream(
+        merge_record_stream_inner(
             &obj1[4..],
             None,
             &mut map1,
@@ -1003,8 +1461,9 @@ mod tests {
             &mut udts,
             &mut seen,
             &mut gcache,
+            false,
         );
-        merge_record_stream(
+        merge_record_stream_inner(
             &obj1[4..],
             None,
             &mut map2,
@@ -1014,6 +1473,7 @@ mod tests {
             &mut udts,
             &mut seen,
             &mut gcache,
+            false,
         );
 
         assert_eq!(tpi.count(), 2);
@@ -1066,12 +1526,12 @@ mod tests {
 
         let mut tpi = TypeStreamBuilder::new();
         let mut ipi = TypeStreamBuilder::new();
-        let mut func_id_to_type = HashMap::new();
+        let mut func_id_to_type = FxHashMap::default();
         let mut udts = Vec::new();
-        let mut seen = HashSet::new();
-        let mut gcache = HashMap::new();
+        let mut seen = UdtIndexTable::new();
+        let mut gcache = FxHashMap::default();
         let mut pch_map = Vec::new();
-        merge_record_stream(
+        merge_record_stream_inner(
             &pch_stream,
             None,
             &mut pch_map,
@@ -1081,6 +1541,7 @@ mod tests {
             &mut udts,
             &mut seen,
             &mut gcache,
+            false,
         );
         assert_eq!(pch_map.len(), 1);
         assert_eq!(pch_map[0].ti, 0x1000);
@@ -1090,10 +1551,45 @@ mod tests {
             ipi: TypeStreamBuilder::new(),
             obj_maps: vec![vec![MappedTi { is_ipi: false, ti: 0x1005 }]],
             obj_ipi_maps: vec![vec![MappedTi { is_ipi: true, ti: 0x2009 }]],
-            func_id_to_type: HashMap::new(),
+            func_id_to_type: FxHashMap::default(),
             udt_records: Vec::new(),
         };
         assert_eq!(merged.map_local_ti(0, 0x1000).ti, 0x1005);
         assert_eq!(merged.map_local_id(0, 0x1000).ti, 0x2009);
+    }
+
+    #[test]
+    fn structural_hash_matches_padded_and_dedups_via_canon_cache() {
+        let r_unpadded = vec![
+            0x0C, 0x00, 0x01, 0x16, // LF_FUNC_ID, unpadded 14 bytes (2-byte aligned)
+            0x00, 0x00, 0x00, 0x00,
+            0x74, 0x00, 0x00, 0x00,
+            b'f', 0x00,
+        ];
+        let mut r_padded = vec![0u8; 16];
+        r_padded[..14].copy_from_slice(&r_unpadded);
+        write_ul16(&mut r_padded[0..2], 14);
+
+        let h_unpad = compute_structural_hash(&r_unpadded, &[]);
+        let h_pad = compute_structural_hash(&r_padded, &[]);
+        assert!(h_unpad.2 && h_pad.2);
+        assert_eq!((h_unpad.0, h_unpad.1), (h_pad.0, h_pad.1));
+
+        // Forward reference safely falls back (`has_hash = false`).
+        let fwd_rec = [0x06, 0x00, 0x01, 0x10, 0x00, 0x10, 0x00, 0x00];
+        assert!(!compute_structural_hash(&fwd_rec, &[]).2);
+
+        let mut cache = CanonCache::with_capacity(16);
+        let m = MappedTi { is_ipi: false, ti: 0x1042 };
+        cache.insert(h_unpad.0, h_unpad.1, m);
+        assert_eq!(cache.get(h_pad.0, h_pad.1).unwrap().ti, 0x1042);
+
+        let mut tb_fast = TypeStreamBuilder::new();
+        let ti = tb_fast.intern_deferred(&r_padded);
+        assert_eq!(ti, 0x1000);
+        tb_fast.compute_hashes_par();
+        let mut tb_sync = TypeStreamBuilder::new();
+        tb_sync.intern(&r_padded);
+        assert_eq!(tb_fast.hashes, tb_sync.hashes);
     }
 }

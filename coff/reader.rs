@@ -12,6 +12,7 @@ use crate::archive::ArchiveFile;
 use crate::cmdline::{ManifestMode, Subsystem, find_library, normalize_lib_name, parse_directives};
 use crate::context::{Context, GuardTarget, PseudoRelocEntry, ResolvedExport};
 use crate::def::{ExportSpec, parse_def_file};
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::input_files::{
     FileKind, ImportMember, ObjectFile, RelocTarget, identify_file, parse_import_object,
     parse_object,
@@ -60,10 +61,10 @@ fn parse_member_bytes<E: Target>(name: PathBuf, data: &'static [u8]) -> ParsedIn
 }
 
 struct ResolutionState {
-    comdat_winners: HashMap<SymbolId, (u32, u32)>,
+    comdat_winners: FxHashMap<SymbolId, (u32, u32)>,
     undef_queue: VecDeque<SymbolId>,
     defaultlib_queue: VecDeque<String>,
-    visited_libs: HashSet<String>,
+    visited_libs: FxHashSet<String>,
     fail_if_mismatch: HashMap<String, String>,
     alternates: Vec<(SymbolId, SymbolId)>,
     weak_externals: Vec<(SymbolId, SymbolId, u32)>,
@@ -72,10 +73,10 @@ struct ResolutionState {
 impl ResolutionState {
     fn new() -> Self {
         Self {
-            comdat_winners: HashMap::new(),
+            comdat_winners: FxHashMap::default(),
             undef_queue: VecDeque::new(),
             defaultlib_queue: VecDeque::new(),
-            visited_libs: HashSet::new(),
+            visited_libs: FxHashSet::default(),
             fail_if_mismatch: HashMap::new(),
             alternates: Vec::new(),
             weak_externals: Vec::new(),
@@ -584,7 +585,7 @@ fn consume_parsed_non_container<E: Target>(
 }
 
 fn open_default_libs<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) -> bool {
-    let mut added_archive = false;
+    let mut batch = Vec::new();
     while let Some(lib_name) = state.defaultlib_queue.pop_front() {
         if ctx.args.nodefaultlib_all || ctx.args.no_default_libs.contains(&lib_name) {
             continue;
@@ -605,8 +606,22 @@ fn open_default_libs<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionStat
         if ctx.args.verbose {
             notice!("mold-coff: loading defaultlib {}", path.display());
         }
-        let mf = MappedFile::must_open(&path);
-        match parse_mapped_input::<E>(mf) {
+        batch.push(path);
+    }
+
+    if batch.is_empty() {
+        return false;
+    }
+
+    let parsed: Vec<ParsedInput> = if batch.len() >= 2 {
+        batch.par_iter().map(|path| parse_mapped_input::<E>(MappedFile::must_open(path))).collect()
+    } else {
+        batch.iter().map(|path| parse_mapped_input::<E>(MappedFile::must_open(path))).collect()
+    };
+
+    let mut added_archive = false;
+    for input in parsed {
+        match input {
             ParsedInput::Archive(ar) => {
                 ctx.archives.push(ar);
                 added_archive = true;
@@ -620,23 +635,25 @@ fn open_default_libs<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionStat
 
 fn pull_archives<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) -> bool {
     let mut loaded_any = false;
+    let mut imp_buf = Vec::new();
     while let Some(sym_id) = state.undef_queue.pop_front() {
         if ctx.symbols.syms[sym_id as usize].is_defined() {
             continue;
         }
         let sym_name = ctx.symbols.syms[sym_id as usize].name;
-        let imp_prefixed: Option<Vec<u8>> = (ctx.args.mingw && !sym_name.starts_with(b"__imp_"))
-            .then(|| {
-                let mut v = Vec::with_capacity(6 + sym_name.len());
-                v.extend_from_slice(b"__imp_");
-                v.extend_from_slice(sym_name);
-                v
-            });
+        let has_imp = if ctx.args.mingw && !sym_name.starts_with(b"__imp_") {
+            imp_buf.clear();
+            imp_buf.extend_from_slice(b"__imp_");
+            imp_buf.extend_from_slice(sym_name);
+            true
+        } else {
+            false
+        };
         let mut found: Option<(usize, usize)> = None;
         for (ar_idx, ar) in ctx.archives.iter().enumerate() {
             let lookup_off = ar
                 .lookup(sym_name)
-                .or_else(|| imp_prefixed.as_deref().and_then(|p| ar.lookup(p)));
+                .or_else(|| if has_imp { ar.lookup(&imp_buf) } else { None });
             if let Some(off) = lookup_off
                 && !ar.loaded_offsets.contains(&off)
             {

@@ -3,8 +3,9 @@
 //! Reads COFF 2nd linker members (LE) when available, falling back to 1st linker
 //! members (BE), plus `//` longnames.
 
-use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use mold_common::bytes::cstr_at;
 use mold_common::endian::{read_ub32, read_ul16, read_ul32};
@@ -42,9 +43,9 @@ fn parse_decimal(bytes: &[u8]) -> usize {
 pub struct ArchiveFile {
     pub mf: &'static MappedFile,
     /// Map from exported symbol name to the byte offset of the member header inside `mf`.
-    pub sym_to_offset: HashMap<&'static [u8], usize>,
+    pub sym_to_offset: FxHashMap<&'static [u8], usize>,
     pub longnames: &'static [u8],
-    pub loaded_offsets: HashSet<usize>,
+    pub loaded_offsets: FxHashSet<usize>,
     pub first_member_offset: usize,
 }
 
@@ -96,7 +97,7 @@ impl ArchiveFile {
             pos = body_end;
         }
 
-        let mut sym_to_offset = HashMap::new();
+        let mut sym_to_offset = FxHashMap::default();
         if let Some(sec) = second_linker_member {
             parse_second_linker_member(mf, sec, &mut sym_to_offset);
         } else if let Some(sym64) = sym64_member {
@@ -109,7 +110,7 @@ impl ArchiveFile {
             mf,
             sym_to_offset,
             longnames,
-            loaded_offsets: HashSet::new(),
+            loaded_offsets: FxHashSet::default(),
             first_member_offset: pos,
         }
     }
@@ -176,7 +177,7 @@ fn resolve_member_name<'a>(raw: &'a [u8], longnames: &'a [u8]) -> &'a [u8] {
 fn parse_sym64_member(
     mf: &MappedFile,
     data: &'static [u8],
-    out: &mut HashMap<&'static [u8], usize>,
+    out: &mut FxHashMap<&'static [u8], usize>,
 ) {
     if data.len() < 8 {
         return;
@@ -186,6 +187,7 @@ fn parse_sym64_member(
     if offsets_end > data.len() {
         fatal!("{}: truncated /SYM64/ archive member", mf.name.display());
     }
+    out.reserve(nsyms);
     let mut str_off = offsets_end;
     for i in 0..nsyms {
         let off_start = 8 + i * 8;
@@ -203,7 +205,7 @@ fn parse_sym64_member(
 fn parse_first_linker_member(
     mf: &MappedFile,
     data: &'static [u8],
-    out: &mut HashMap<&'static [u8], usize>,
+    out: &mut FxHashMap<&'static [u8], usize>,
 ) {
     if data.len() < 4 {
         return;
@@ -213,6 +215,7 @@ fn parse_first_linker_member(
     if offsets_end > data.len() {
         fatal!("{}: truncated 1st archive linker member", mf.name.display());
     }
+    out.reserve(nsyms);
     let mut str_off = offsets_end;
     for i in 0..nsyms {
         let member_off = read_ub32(&data[4 + i * 4..]) as usize;
@@ -228,7 +231,7 @@ fn parse_first_linker_member(
 fn parse_second_linker_member(
     mf: &MappedFile,
     data: &'static [u8],
-    out: &mut HashMap<&'static [u8], usize>,
+    out: &mut FxHashMap<&'static [u8], usize>,
 ) {
     if data.len() < 8 {
         return;

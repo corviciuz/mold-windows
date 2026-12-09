@@ -154,20 +154,31 @@ pub fn write_msf(out_path: &Path, streams: &[Option<&[u8]>]) {
             let Some(data) = stream_opt else {
                 return;
             };
-            let ptr = base_addr as *mut u8;
-            for (bi, &blk) in blocks.iter().enumerate() {
-                let src_off = bi * BLOCK_SIZE;
-                let copy_len = (data.len() - src_off).min(BLOCK_SIZE);
-                let dst_off = (blk as usize) * BLOCK_SIZE;
-                debug_assert!(dst_off + copy_len <= buf_len);
-                // SAFETY: `BlockAlloc` hands out strictly unique block indices per stream chunk.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        data.as_ptr().add(src_off),
-                        ptr.add(dst_off),
-                        copy_len,
-                    );
+            let copy_chunk = |chunk_idx_start: usize, chunk: &[u32]| {
+                let ptr = base_addr as *mut u8;
+                for (i, &blk) in chunk.iter().enumerate() {
+                    let src_off = (chunk_idx_start + i) * BLOCK_SIZE;
+                    let copy_len = (data.len() - src_off).min(BLOCK_SIZE);
+                    let dst_off = (blk as usize) * BLOCK_SIZE;
+                    debug_assert!(dst_off + copy_len <= buf_len);
+                    // SAFETY: `BlockAlloc` hands out strictly unique block indices per stream chunk.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            data.as_ptr().add(src_off),
+                            ptr.add(dst_off),
+                            copy_len,
+                        );
+                    }
                 }
+            };
+            // Sub-split large streams (e.g. TPI/IPI/DBI) across workers so single-stream copy saturates RAM bandwidth.
+            if blocks.len() > 256 {
+                const CHUNK: usize = 64;
+                blocks.par_chunks(CHUNK).enumerate().for_each(|(ci, chunk)| {
+                    copy_chunk(ci * CHUNK, chunk);
+                });
+            } else {
+                copy_chunk(0, blocks);
             }
         });
 

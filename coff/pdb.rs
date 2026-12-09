@@ -1,11 +1,12 @@
 //! Full Windows PDB v7 generator (DBI, TPI/IPI hashes, GSI/PSI publics & globals,
 //! `/names`, parallel `.debug$S` rewriter, `* Linker *` module, `/PDBSTRIPPED:`).
 
-use std::collections::HashMap;
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use mold_common::bytes::cstr_at;
 use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
+use mold_common::parallel::rayon;
 use mold_common::parallel::rayon::prelude::*;
 
 use crate::arch::Target;
@@ -14,6 +15,7 @@ use crate::cv::{
     self, CV_SIGNATURE_C13, MergedTypes, TPI_NUM_HASH_BUCKETS, TypeStreamBuilder,
     cv_hash_string_v1, cv_numeric_len, raw_crc32,
 };
+use crate::fxhash::{FxHashMap, FxHashSet, fx_hash64};
 use crate::input_files::{ObjectFile, RelocTarget};
 use crate::msf::write_msf;
 use crate::pe::*;
@@ -186,14 +188,28 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
     // 1. Merge `.debug$T` / `.debug$H` / `.debug$P` / TypeServers into global TPI & IPI
     let merged = cv::merge_all_types(ctx);
 
-    // 2. Build `/names` string table (interning PDB path first at offset 1 just like LLD)
+    // 2. Collect file checksums in parallel, then intern `/names` string table (PDB path first at offset 1 just like LLD)
+    let prep_files: Vec<(Vec<RawFileChecksum>, FxHashMap<(usize, u32), u32>)> = ctx
+        .objs
+        .par_iter()
+        .map(|obj| prepare_obj_file_checksums(obj, ctx))
+        .collect();
+
     let mut names = StringTableBuilder::new();
     let pdb_ni = names.intern(pdb_display.as_bytes());
-    let mut mod_file_tables: Vec<Vec<FileChecksumEntry>> = Vec::with_capacity(ctx.objs.len());
-    let mut mod_file_maps: Vec<HashMap<(usize, u32), u32>> = Vec::with_capacity(ctx.objs.len());
-
-    for obj in &ctx.objs {
-        let (entries, off_map) = collect_obj_file_checksums(obj, ctx, &mut names);
+    let mut mod_file_tables: Vec<Vec<FileChecksumEntry>> = Vec::with_capacity(prep_files.len());
+    let mut mod_file_maps: Vec<FxHashMap<(usize, u32), u32>> = Vec::with_capacity(prep_files.len());
+    for (raw_entries, off_map) in prep_files {
+        let mut entries = Vec::with_capacity(raw_entries.len());
+        for raw in raw_entries {
+            let name_id = names.intern(raw.norm_fname.as_ref());
+            entries.push(FileChecksumEntry {
+                name_id,
+                checksum_len: raw.checksum_len,
+                checksum_kind: raw.checksum_kind,
+                checksum: raw.checksum,
+            });
+        }
         mod_file_tables.push(entries);
         mod_file_maps.push(off_map);
     }
@@ -220,58 +236,71 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
     let sec_hdr_stream = build_section_headers_stream(ctx);
     let sec_map_bytes = build_section_map(ctx);
     let sec_contribs_bytes = build_section_contribs(ctx);
-
-    // 5. Assemble Symbol Records (Stream 8), GSI Globals (Stream 6), PSI Publics + AddrMap (Stream 7)
-    let (sym_recs_stream, gsi_stream, psi_stream, stripped_sym_recs, stripped_psi) =
-        build_globals_and_publics(ctx, &merged, &rewritten_mods);
-
-    // 6. Build TPI & IPI streams + their hash streams
-    let tpi_stream = serialize_type_stream(&merged.tpi, STREAM_TPI_HASH as u16);
-    let ipi_stream = serialize_type_stream(&merged.ipi, STREAM_IPI_HASH as u16);
-    let tpi_hash_stream = serialize_tpi_hash_stream(&merged.tpi);
-    let ipi_hash_stream = serialize_tpi_hash_stream(&merged.ipi);
-
-    // 7. Build DBI stream + `/names` + PDB Info stream
     let ec_substream = {
         let mut ec = StringTableBuilder::new();
         ec.intern(pdb_display.as_bytes());
         ec.finish()
     };
-    let mut mod_streams: Vec<Vec<u8>> = Vec::with_capacity(rewritten_mods.len() + 1);
-    for m in &rewritten_mods {
-        mod_streams.push(m.bytes.clone());
-    }
     let linker_sym_len = linker_mod_stream.len() as u32 - 4;
-    let _ = linker_sym_len;
     let linker_bytes = {
         let mut v = linker_mod_stream;
         v.extend_from_slice(&0u32.to_le_bytes()); // GlobalRefs size = 0
         v
     };
-    mod_streams.push(linker_bytes);
+    let total_mods = rewritten_mods.len() + 1;
 
-    let dbi_stream = build_dbi_stream(
-        ctx,
-        &rewritten_mods,
-        mod_streams.len(),
-        pdb_ni,
-        mod_streams.last().unwrap().len() as u32 - 4,
-        &sec_contribs_bytes,
-        &sec_map_bytes,
-        &mod_file_tables,
-        &names,
-        &ec_substream,
-        false,
-    );
+    // 5 & 6 & 7. Build Globals/Publics, TPI/IPI & Hashes, DBI, `/names` in parallel before moving `rewritten_mods`!
+    let ((sym_recs_stream, gsi_stream, psi_stream, stripped_sym_recs, stripped_psi), ((tpi_stream, ipi_stream, tpi_hash_stream, ipi_hash_stream), (dbi_stream, names_stream))) =
+        rayon::join(
+            || build_globals_and_publics(ctx, &merged, &rewritten_mods),
+            || {
+                rayon::join(
+                    || {
+                        let ((tpi_s, ipi_s), (tpi_h, ipi_h)) = rayon::join(
+                            || {
+                                rayon::join(
+                                    || serialize_type_stream(&merged.tpi, STREAM_TPI_HASH as u16),
+                                    || serialize_type_stream(&merged.ipi, STREAM_IPI_HASH as u16),
+                                )
+                            },
+                            || {
+                                rayon::join(
+                                    || serialize_tpi_hash_stream(&merged.tpi),
+                                    || serialize_tpi_hash_stream(&merged.ipi),
+                                )
+                            },
+                        );
+                        (tpi_s, ipi_s, tpi_h, ipi_h)
+                    },
+                    || {
+                        let dbi = build_dbi_stream(
+                            ctx,
+                            &rewritten_mods,
+                            total_mods,
+                            pdb_ni,
+                            linker_sym_len,
+                            &sec_contribs_bytes,
+                            &sec_map_bytes,
+                            &mod_file_tables,
+                            &names,
+                            &ec_substream,
+                            false,
+                        );
+                        let nm = names.finish();
+                        (dbi, nm)
+                    },
+                )
+            },
+        );
 
-    let names_stream = names.finish();
     let pdb_info_stream = build_pdb_info_stream(
         ctx.debug.pdb_guid,
         ctx.debug.pdb_age,
         &[(b"/LinkInfo", STREAM_LINK_INFO as u32), (b"/names", STREAM_NAMES as u32)],
     );
 
-    let mut streams: Vec<Vec<u8>> = vec![
+    let mut streams: Vec<Vec<u8>> = Vec::with_capacity(FIRST_MOD_STREAM + total_mods);
+    streams.extend([
         Vec::new(),      // 0: Old MSF Dir
         pdb_info_stream, // 1: PDB Info
         tpi_stream,      // 2: TPI
@@ -282,17 +311,22 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
         psi_stream,      // 7: PSI Publics
         sym_recs_stream, // 8: Symbol Records
         tpi_hash_stream, // 9: TPI Hash
-        sec_hdr_stream.clone(), // 10: Section Headers
+        sec_hdr_stream,  // 10: Section Headers
         names_stream,    // 11: /names
         ipi_hash_stream, // 12: IPI Hash
-    ];
-    streams.extend(mod_streams);
+    ]);
+    for m in rewritten_mods {
+        streams.push(m.bytes);
+    }
+    streams.push(linker_bytes);
 
     let stream_slices: Vec<Option<&[u8]>> = streams.iter().map(|v| Some(v.as_slice())).collect();
     write_msf(&pdb_path, &stream_slices);
 
     // 8. Optional `/PDBSTRIPPED:<path>` public-only PDB
     if let Some(stripped_path) = &ctx.args.pdb_stripped_path {
+        let stripped_sec_hdr = std::mem::take(&mut streams[10]);
+        drop(streams);
         let empty_tpi = TypeStreamBuilder::new();
         let empty_ipi = TypeStreamBuilder::new();
         let empty_names = StringTableBuilder::new();
@@ -327,7 +361,7 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
             stripped_psi,
             stripped_sym_recs,
             serialize_tpi_hash_stream(&empty_tpi),
-            sec_hdr_stream,
+            stripped_sec_hdr,
             Vec::new(),
             serialize_tpi_hash_stream(&empty_ipi),
         ];
@@ -345,32 +379,70 @@ struct FileChecksumEntry {
 
 struct StringTableBuilder {
     buf: Vec<u8>,
-    map: HashMap<Vec<u8>, u32>,
-    strings: Vec<(u32, Vec<u8>)>,
+    /// Open-addressing `(fx_hash64(s), id_offset)` where `id_offset == 0` is empty.
+    slots: Vec<(u64, u32)>,
+    offsets: Vec<u32>,
 }
 
 impl StringTableBuilder {
     fn new() -> Self {
         Self {
             buf: vec![0u8],
-            map: HashMap::new(),
-            strings: Vec::new(),
+            slots: vec![(0, 0); 2048],
+            offsets: Vec::with_capacity(512),
         }
     }
 
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(2048);
+        let mask = new_cap - 1;
+        let mut next = vec![(0u64, 0u32); new_cap];
+        for &(h, id) in &self.slots {
+            if id == 0 {
+                continue;
+            }
+            let mut slot = (h as usize) & mask;
+            while next[slot].1 != 0 {
+                slot = (slot + 1) & mask;
+            }
+            next[slot] = (h, id);
+        }
+        self.slots = next;
+    }
+
     fn intern(&mut self, s: &[u8]) -> u32 {
-        if let Some(&id) = self.map.get(s) {
-            return id;
+        let h = fx_hash64(s);
+        let mask = self.slots.len() - 1;
+        let mut slot = (h as usize) & mask;
+        loop {
+            let (eh, eid) = self.slots[slot];
+            if eid == 0 {
+                break;
+            }
+            if eh == h && self.string_at(eid) == s {
+                return eid;
+            }
+            slot = (slot + 1) & mask;
         }
         let id = self.buf.len() as u32;
         self.buf.extend_from_slice(s);
         self.buf.push(0);
-        let owned = s.to_vec();
-        self.map.insert(owned.clone(), id);
-        self.strings.push((id, owned));
+        self.offsets.push(id);
+        if (self.offsets.len() + 1) * 10 >= self.slots.len() * 7 {
+            self.grow();
+            let mask = self.slots.len() - 1;
+            let mut nslot = (h as usize) & mask;
+            while self.slots[nslot].1 != 0 {
+                nslot = (nslot + 1) & mask;
+            }
+            self.slots[nslot] = (h, id);
+        } else {
+            self.slots[slot] = (h, id);
+        }
         id
     }
 
+    #[inline]
     fn string_at(&self, id: u32) -> &[u8] {
         cstr_at(&self.buf, id as usize)
     }
@@ -382,27 +454,35 @@ impl StringTableBuilder {
         out.extend_from_slice(&(self.buf.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.buf);
 
-        let bucket_count = (self.strings.len() * 2 + 1).next_power_of_two().max(4);
+        let bucket_count = (self.offsets.len() * 2 + 1).next_power_of_two().max(4);
         let mut buckets = vec![0u32; bucket_count];
-        for (id, s) in &self.strings {
+        for &id in &self.offsets {
+            let s = self.string_at(id);
             let mut slot = (cv_hash_string_v1(s) as usize) % bucket_count;
             while buckets[slot] != 0 {
                 slot = (slot + 1) % bucket_count;
             }
-            buckets[slot] = *id;
+            buckets[slot] = id;
         }
         out.extend_from_slice(&(bucket_count as u32).to_le_bytes());
         for b in buckets {
             out.extend_from_slice(&b.to_le_bytes());
         }
-        out.extend_from_slice(&(self.strings.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.offsets.len() as u32).to_le_bytes());
         out
     }
 }
 
-fn normalize_source_path<E: Target>(ctx: &Context<E>, raw: &[u8]) -> Vec<u8> {
+struct RawFileChecksum {
+    norm_fname: Cow<'static, [u8]>,
+    checksum_len: u8,
+    checksum_kind: u8,
+    checksum: [u8; 32],
+}
+
+fn normalize_source_path<E: Target>(ctx: &Context<E>, raw: &'static [u8]) -> Cow<'static, [u8]> {
     if ctx.args.pdb_source_paths.is_empty() {
-        return raw.to_vec();
+        return Cow::Borrowed(raw);
     }
     let s = String::from_utf8_lossy(raw);
     let p = std::path::Path::new(s.as_ref());
@@ -410,16 +490,16 @@ fn normalize_source_path<E: Target>(ctx: &Context<E>, raw: &[u8]) -> Vec<u8> {
         for base in &ctx.args.pdb_source_paths {
             let joined = base.join(p);
             if joined.exists() {
-                return joined.to_string_lossy().into_owned().into_bytes();
+                return Cow::Owned(joined.to_string_lossy().into_owned().into_bytes());
             }
         }
     }
-    raw.to_vec()
+    Cow::Borrowed(raw)
 }
 
 #[inline]
 fn resolve_file_id(
-    file_off_map: &HashMap<(usize, u32), u32>,
+    file_off_map: &FxHashMap<(usize, u32), u32>,
     sec_idx: usize,
     old_fid: u32,
 ) -> Option<u32> {
@@ -429,7 +509,7 @@ fn resolve_file_id(
         .or_else(|| file_off_map.get(&(usize::MAX, old_fid)).copied())
 }
 
-fn find_section_strtab(sec_data: &[u8]) -> Option<&[u8]> {
+fn find_section_strtab(sec_data: &'static [u8]) -> Option<&'static [u8]> {
     let mut cur = sec_data.get(4..)?;
     while cur.len() >= 8 {
         let stype = read_ul32(&cur[0..4]);
@@ -444,16 +524,15 @@ fn find_section_strtab(sec_data: &[u8]) -> Option<&[u8]> {
     None
 }
 
-fn collect_obj_file_checksums<E: Target>(
+fn prepare_obj_file_checksums<E: Target>(
     obj: &ObjectFile,
     ctx: &Context<E>,
-    names: &mut StringTableBuilder,
-) -> (Vec<FileChecksumEntry>, HashMap<(usize, u32), u32>) {
+) -> (Vec<RawFileChecksum>, FxHashMap<(usize, u32), u32>) {
     let mut entries = Vec::new();
-    let mut off_map = HashMap::new();
+    let mut off_map = FxHashMap::default();
     let mut cur_c13_off = 0u32;
 
-    let first_obj_strtab: &[u8] = obj
+    let first_obj_strtab: &'static [u8] = obj
         .sections
         .iter()
         .find_map(|sec| {
@@ -494,17 +573,15 @@ fn collect_obj_file_checksums<E: Target>(
                         break;
                     }
                     csum[..copy_len].copy_from_slice(&body[pos + 6..pos + 6 + copy_len]);
-                    let raw_fname = cstr_at(sec_strtab, str_off);
-                    let norm_fname = normalize_source_path(ctx, raw_fname);
-                    let name_id = names.intern(&norm_fname);
-
                     if !off_map.contains_key(&(sec_idx, pos as u32)) {
+                        let raw_fname = cstr_at(sec_strtab, str_off);
+                        let norm_fname = normalize_source_path(ctx, raw_fname);
                         off_map.insert((sec_idx, pos as u32), cur_c13_off);
                         off_map.entry((usize::MAX, pos as u32)).or_insert(cur_c13_off);
                         let stored_len = copy_len as u8;
                         let rec_len = align4(6 + usize::from(stored_len)) as u32;
-                        entries.push(FileChecksumEntry {
-                            name_id,
+                        entries.push(RawFileChecksum {
+                            norm_fname,
                             checksum_len: stored_len,
                             checksum_kind: c_kind,
                             checksum: csum,
@@ -605,7 +682,7 @@ fn rewrite_module_debug_s<E: Target>(
     obj: &ObjectFile,
     merged: &MergedTypes,
     file_entries: &[FileChecksumEntry],
-    file_off_map: &HashMap<(usize, u32), u32>,
+    file_off_map: &FxHashMap<(usize, u32), u32>,
 ) -> RewrittenModule {
     let mut sym_out = Vec::new();
     sym_out.extend_from_slice(&CV_SIGNATURE_C13.to_le_bytes());
@@ -738,7 +815,7 @@ fn rewrite_sym_subsection<E: Target>(
     body: &[u8],
     sec_base: u32,
     relocs: &[CoffReloc],
-    file_off_map: &HashMap<(usize, u32), u32>,
+    file_off_map: &FxHashMap<(usize, u32), u32>,
     out: &mut Vec<u8>,
     proc_refs: &mut Vec<GlobalProcRef>,
     global_syms: &mut Vec<(Vec<u8>, Vec<u8>)>,
@@ -965,7 +1042,7 @@ fn rewrite_lines_subsection<E: Target>(
     body: &[u8],
     sec_base: u32,
     relocs: &[CoffReloc],
-    file_off_map: &HashMap<(usize, u32), u32>,
+    file_off_map: &FxHashMap<(usize, u32), u32>,
     out: &mut Vec<u8>,
 ) {
     if body.len() < 12 {
@@ -1014,7 +1091,7 @@ fn rewrite_inlinee_lines_subsection(
     sec_idx: usize,
     merged: &MergedTypes,
     body: &[u8],
-    file_off_map: &HashMap<(usize, u32), u32>,
+    file_off_map: &FxHashMap<(usize, u32), u32>,
     out: &mut Vec<u8>,
 ) {
     if body.len() < 4 {
@@ -1170,9 +1247,9 @@ fn build_globals_and_publics<E: Target>(
     merged: &MergedTypes,
     mods: &[RewrittenModule],
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
-    let mut sym_recs = Vec::new();
-    let mut global_entries: Vec<(Vec<u8>, u32)> = Vec::new();
-    let mut public_entries: Vec<(Vec<u8>, u32, u16, u32)> = Vec::new(); // (name, rec_off, seg, off)
+    let mut sym_recs = Vec::with_capacity(mods.len() * 1024 + ctx.symbols.syms.len() * 48);
+    let mut global_entries: Vec<(&[u8], u32)> = Vec::new();
+    let mut public_entries: Vec<(&[u8], u32, u16, u32)> = Vec::with_capacity(ctx.symbols.syms.len());
 
     // 1. Publics (`S_PUB32`) for all defined live symbols
     for sym in &ctx.symbols.syms {
@@ -1218,14 +1295,18 @@ fn build_globals_and_publics<E: Target>(
             b.extend_from_slice(sym.name);
             b.push(0);
         });
-        public_entries.push((sym.name.to_vec(), rec_off, seg, off));
+        public_entries.push((sym.name, rec_off, seg, off));
     }
 
     // Stripped PDB only retains S_PUB32 records in its SymbolRecords stream!
-    let stripped_sym_recs = sym_recs.clone();
-    let stripped_psi = build_psi_stream(&public_entries);
+    let (stripped_sym_recs, stripped_psi) = if ctx.args.pdb_stripped_path.is_some() {
+        (sym_recs.clone(), build_psi_stream(&public_entries))
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     // 2. Globals (`S_PROCREF` / `S_LPROCREF` + `S_GDATA32` / `S_UDT` / `S_CONSTANT`)
+    let mut seen_udt_names: FxHashSet<&[u8]> = FxHashSet::default();
     for m in mods {
         for pref in &m.proc_refs {
             let rec_off = sym_recs.len() as u32;
@@ -1237,54 +1318,62 @@ fn build_globals_and_publics<E: Target>(
                 b.extend_from_slice(&pref.name);
                 b.push(0);
             });
-            global_entries.push((pref.name.clone(), rec_off));
+            global_entries.push((pref.name.as_slice(), rec_off));
         }
         for (name, rec_bytes) in &m.global_syms {
             let rec_off = sym_recs.len() as u32;
             sym_recs.extend_from_slice(rec_bytes);
-            global_entries.push((name.clone(), rec_off));
-        }
-    }
-
-    // Also emit merged `S_UDT` entries from TPI (avoiding duplicates with module `S_UDT`)
-    let mut seen_udt_names: HashMap<Vec<u8>, ()> = HashMap::new();
-    for m in mods {
-        for (name, rec_bytes) in &m.global_syms {
+            global_entries.push((name.as_slice(), rec_off));
             if rec_bytes.len() >= 4 && read_ul16(&rec_bytes[2..4]) == S_UDT {
-                seen_udt_names.insert(name.clone(), ());
+                seen_udt_names.insert(name.as_slice());
             }
         }
     }
+
     for (name, ti) in &merged.udt_records {
-        if seen_udt_names.contains_key(name) {
+        if !seen_udt_names.insert(name.as_slice()) {
             continue;
         }
-        seen_udt_names.insert(name.clone(), ());
         let rec_off = sym_recs.len() as u32;
         push_sym_rec(&mut sym_recs, S_UDT, |b| {
             b.extend_from_slice(&ti.to_le_bytes());
             b.extend_from_slice(name);
             b.push(0);
         });
-        global_entries.push((name.clone(), rec_off));
+        global_entries.push((name.as_slice(), rec_off));
     }
 
-    let gsi_stream = build_gsi_hash(&global_entries);
-    let psi_stream = build_psi_stream(&public_entries);
+    let (gsi_stream, psi_stream) =
+        rayon::join(|| build_gsi_hash(&global_entries), || build_psi_stream(&public_entries));
 
     (sym_recs, gsi_stream, psi_stream, stripped_sym_recs, stripped_psi)
 }
 
-fn build_gsi_hash(entries: &[(Vec<u8>, u32)]) -> Vec<u8> {
-    let mut bucketed: Vec<(usize, u32, usize)> = entries
-        .iter()
-        .enumerate()
-        .map(|(idx, (name, rec_off))| {
-            let b = (cv_hash_string_v1(name) as usize) % IPHR_HASH;
-            (b, *rec_off, idx)
-        })
-        .collect();
-    bucketed.sort_by_key(|&(b, _, idx)| (b, idx));
+fn build_gsi_hash(entries: &[(&[u8], u32)]) -> Vec<u8> {
+    let mut bucketed: Vec<(usize, u32, usize)> = if entries.len() > 2048 {
+        entries
+            .par_iter()
+            .enumerate()
+            .map(|(idx, &(name, rec_off))| {
+                let b = (cv_hash_string_v1(name) as usize) % IPHR_HASH;
+                (b, rec_off, idx)
+            })
+            .collect()
+    } else {
+        entries
+            .iter()
+            .enumerate()
+            .map(|(idx, &(name, rec_off))| {
+                let b = (cv_hash_string_v1(name) as usize) % IPHR_HASH;
+                (b, rec_off, idx)
+            })
+            .collect()
+    };
+    if bucketed.len() > 2048 {
+        bucketed.par_sort_unstable_by_key(|&(b, _, idx)| (b, idx));
+    } else {
+        bucketed.sort_unstable_by_key(|&(b, _, idx)| (b, idx));
+    }
 
     let hr_bytes_len = (bucketed.len() * 8) as u32;
     let mut hr_bytes = Vec::with_capacity(hr_bytes_len as usize);
@@ -1322,18 +1411,28 @@ fn build_empty_gsi_stream() -> Vec<u8> {
     build_gsi_hash(&[])
 }
 
-fn build_psi_stream(publics: &[(Vec<u8>, u32, u16, u32)]) -> Vec<u8> {
-    let gsi_pairs: Vec<(Vec<u8>, u32)> = publics
-        .iter()
-        .map(|(n, off, _, _)| (n.clone(), *off))
-        .collect();
-    let gsi_bytes = build_gsi_hash(&gsi_pairs);
+fn build_psi_stream(publics: &[(&[u8], u32, u16, u32)]) -> Vec<u8> {
+    let gsi_pairs: Vec<(&[u8], u32)> =
+        publics.iter().map(|&(n, off, _, _)| (n, off)).collect();
 
-    let mut sorted_addr: Vec<(u16, u32, u32)> = publics
-        .iter()
-        .map(|(_, rec_off, seg, off)| (*seg, *off, *rec_off))
-        .collect();
-    sorted_addr.sort_unstable();
+    let sort_addr = || {
+        let mut sorted_addr: Vec<(u16, u32, u32)> = publics
+            .iter()
+            .map(|&(_, rec_off, seg, off)| (seg, off, rec_off))
+            .collect();
+        if sorted_addr.len() > 2048 {
+            sorted_addr.par_sort_unstable();
+        } else {
+            sorted_addr.sort_unstable();
+        }
+        sorted_addr
+    };
+
+    let (gsi_bytes, sorted_addr) = if publics.len() > 2048 {
+        rayon::join(|| build_gsi_hash(&gsi_pairs), sort_addr)
+    } else {
+        (build_gsi_hash(&gsi_pairs), sort_addr())
+    };
 
     let sym_hash = gsi_bytes.len() as u32;
     let addr_map_bytes = (sorted_addr.len() * 4) as u32;
@@ -1819,7 +1918,16 @@ mod tests {
 
         let ctx = Context::<X86_64>::new(ParsedArgs::default());
         let mut names = StringTableBuilder::new();
-        let (entries, off_map) = collect_obj_file_checksums(&obj, &ctx, &mut names);
+        let (raw_entries, off_map) = prepare_obj_file_checksums(&obj, &ctx);
+        let entries: Vec<FileChecksumEntry> = raw_entries
+            .into_iter()
+            .map(|r| FileChecksumEntry {
+                name_id: names.intern(r.norm_fname.as_ref()),
+                checksum_len: r.checksum_len,
+                checksum_kind: r.checksum_kind,
+                checksum: r.checksum,
+            })
+            .collect();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].checksum_len, 32);
         let id0 = resolve_file_id(&off_map, 0, 0).unwrap();

@@ -1,7 +1,8 @@
 //! Global symbol table and symbol resolution state for PE/COFF.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::fxhash::{FxBuildHasher, FxHashMap};
 
 pub type SymbolId = u32;
 
@@ -108,13 +109,16 @@ impl Symbol {
 }
 
 pub struct SymbolTable {
-    pub map: HashMap<&'static [u8], SymbolId>,
+    pub map: FxHashMap<&'static [u8], SymbolId>,
     pub syms: Vec<Symbol>,
 }
 
 impl Default for SymbolTable {
     fn default() -> Self {
-        Self { map: HashMap::with_capacity(4096), syms: Vec::with_capacity(4096) }
+        Self {
+            map: FxHashMap::with_capacity_and_hasher(16384, FxBuildHasher::default()),
+            syms: Vec::with_capacity(16384),
+        }
     }
 }
 
