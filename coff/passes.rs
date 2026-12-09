@@ -57,6 +57,8 @@ fn section_order_rank(name: &[u8], chars: u32) -> (u8, &[u8]) {
         2
     } else if name == b".pdata" {
         3
+    } else if (chars & IMAGE_SCN_MEM_DISCARDABLE) != 0 || name.starts_with(b".debug_") {
+        6
     } else if (chars & IMAGE_SCN_MEM_WRITE) == 0 {
         4
     } else {
@@ -105,6 +107,7 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
             grouped.insert(name.to_vec(), idx);
             osecs.push(OutputSection {
                 name: name.to_vec(),
+                name_off: 0,
                 characteristics: chars,
                 rva: 0,
                 vsize: 0,
@@ -289,6 +292,7 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         ctx.idata.sec_idx = Some(osecs.len());
         osecs.push(OutputSection {
             name: b".idata".to_vec(),
+            name_off: 0,
             characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA
                 | IMAGE_SCN_MEM_READ
                 | IMAGE_SCN_MEM_WRITE,
@@ -310,6 +314,7 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         ctx.edata.sec_idx = Some(osecs.len());
         osecs.push(OutputSection {
             name: b".edata".to_vec(),
+            name_off: 0,
             characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
             rva: 0,
             vsize: len,
@@ -330,6 +335,7 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         ctx.rsrc.sec_idx = Some(osecs.len());
         osecs.push(OutputSection {
             name: b".rsrc".to_vec(),
+            name_off: 0,
             characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
             rva: 0,
             vsize: len,
@@ -581,8 +587,11 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
                     if !sec.live || sec.is_bss() {
                         continue;
                     }
-                    let sec_rva =
-                        u64::from(ctx.output_sections[sec.out_sec_idx as usize].rva) + sec.out_offset;
+                    let osec = &ctx.output_sections[sec.out_sec_idx as usize];
+                    if (osec.characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0 {
+                        continue;
+                    }
+                    let sec_rva = u64::from(osec.rva) + sec.out_offset;
                     for rel in sec.relocs {
                         let rty = rel.reloc_type.get();
                         let Some(base_ty) = E::base_reloc_type(rty) else {
@@ -647,6 +656,7 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
             ctx.reloc.bytes = reloc_bytes;
             ctx.output_sections.push(OutputSection {
                 name: b".reloc".to_vec(),
+                name_off: 0,
                 characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA
                     | IMAGE_SCN_MEM_DISCARDABLE
                     | IMAGE_SCN_MEM_READ,
@@ -696,6 +706,23 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         }
     }
     ctx.size_of_image = rva_cursor as u32;
+
+    if ctx.output_sections.iter().any(|s| s.name.len() > 8) {
+        let mut strtab = Vec::with_capacity(256);
+        strtab.extend_from_slice(&0u32.to_le_bytes());
+        for osec in &mut ctx.output_sections {
+            if osec.name.len() > 8 {
+                osec.name_off = strtab.len() as u32;
+                strtab.extend_from_slice(&osec.name);
+                strtab.push(0);
+            }
+        }
+        let total_len = strtab.len() as u32;
+        strtab[..4].copy_from_slice(&total_len.to_le_bytes());
+        ctx.coff_strtab = strtab;
+    } else {
+        ctx.coff_strtab.clear();
+    }
 
     // Recompute symbol RVAs with final section RVAs (in case adding `.reloc` shifted header size).
     if let Some(idata_idx) = ctx.idata.sec_idx {
@@ -1363,8 +1390,9 @@ fn build_pseudo_relocs<E: Target>(ctx: &mut Context<E>) {
 
 pub fn write_output<E: Target>(ctx: &Context<E>) {
     let _t = ctx.timer("write_output");
-    let total_size = u64::from(ctx.size_of_headers)
+    let sections_end = u64::from(ctx.size_of_headers)
         + ctx.output_sections.iter().map(|s| u64::from(s.raw_size)).sum::<u64>();
+    let total_size = sections_end + ctx.coff_strtab.len() as u64;
 
     let out_path = ctx.resolved_output_path();
 
@@ -1650,6 +1678,11 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
 
     if let Some(err) = reloc_err.into_inner().unwrap() {
         fatal!("{err}");
+    }
+
+    if !ctx.coff_strtab.is_empty() {
+        let off = sections_end as usize;
+        buf[off..off + ctx.coff_strtab.len()].copy_from_slice(&ctx.coff_strtab);
     }
 
     if ctx.args.release {

@@ -16,6 +16,8 @@ use crate::symbol::{SymbolId, SymbolTable};
 #[derive(Debug)]
 pub struct OutputSection {
     pub name: Vec<u8>,
+    /// Offset into `Context::coff_strtab` if `name.len() > 8` (`0` otherwise).
+    pub name_off: u32,
     pub characteristics: u32,
     pub rva: u32,
     pub vsize: u32,
@@ -182,6 +184,7 @@ pub struct Context<E: Target> {
     pub debug: DebugLayout,
     pub reloc: RelocLayout,
     pub mingw: MinGwLayout,
+    pub coff_strtab: Vec<u8>,
     pub range_islands: Vec<RangeIsland>,
     pub range_thunk_map: HashMap<(u32, u32, u32), u32>,
     pub image_base: u64,
@@ -227,6 +230,7 @@ impl<E: Target> Context<E> {
             debug: DebugLayout::default(),
             reloc: RelocLayout::default(),
             mingw: MinGwLayout::default(),
+            coff_strtab: Vec::new(),
             range_islands: Vec::new(),
             range_thunk_map: HashMap::new(),
             image_base,

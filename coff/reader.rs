@@ -206,6 +206,14 @@ fn add_object<E: Target>(
 ) {
     let obj_idx = ctx.objs.len() as u32;
 
+    if ctx.args.strip_debug {
+        for sec in &mut obj.sections {
+            if sec.base_name.starts_with(b".debug_") {
+                sec.live = false;
+            }
+        }
+    }
+
     if !obj.drectve.is_empty() {
         let added = parse_directives(
             &obj.name,

@@ -352,6 +352,12 @@ pub fn write_pe_headers<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
         file_chars |= IMAGE_FILE_RELOCS_STRIPPED;
     }
 
+    let ptr_symtab = if ctx.coff_strtab.is_empty() {
+        0
+    } else {
+        ctx.size_of_headers
+            .saturating_add(ctx.output_sections.iter().map(|s| s.raw_size).sum::<u32>())
+    };
     let opt_size =
         if E::IS_64 { size_of::<OptionalHeader64>() } else { size_of::<OptionalHeader32>() };
     let coff_off = pe_off + 4;
@@ -359,7 +365,7 @@ pub fn write_pe_headers<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
         machine: U16::new(E::MACHINE),
         number_of_sections: U16::new(ctx.output_sections.len() as u16),
         time_date_stamp: U32::new(ctx.args.timestamp),
-        pointer_to_symbol_table: U32::new(0),
+        pointer_to_symbol_table: U32::new(ptr_symtab),
         number_of_symbols: U32::new(0),
         size_of_optional_header: U16::new(opt_size as u16),
         characteristics: U16::new(file_chars),
@@ -533,8 +539,15 @@ pub fn write_pe_headers<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     let sec_table_off = opt_off + opt_size;
     for (i, osec) in ctx.output_sections.iter().enumerate() {
         let mut name = [0u8; 8];
-        let copy_len = osec.name.len().min(8);
-        name[..copy_len].copy_from_slice(&osec.name[..copy_len]);
+        if osec.name_off > 0 {
+            let tag = format!("/{}", osec.name_off);
+            let b = tag.as_bytes();
+            let copy_len = b.len().min(8);
+            name[..copy_len].copy_from_slice(&b[..copy_len]);
+        } else {
+            let copy_len = osec.name.len().min(8);
+            name[..copy_len].copy_from_slice(&osec.name[..copy_len]);
+        }
         let sh = CoffSectionHeader {
             name,
             virtual_size: U32::new(osec.vsize),

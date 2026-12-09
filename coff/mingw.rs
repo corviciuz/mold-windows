@@ -425,6 +425,21 @@ pub fn parse_args(args: &[Cow<'_, OsStr>]) -> ParsedArgs {
             } else if let Some(m) = v.strip_prefix("-mllvm=") {
                 parsed.mllvm.push(m.as_bytes().to_vec());
             }
+        } else if matches!(k, "-s" | "-strip-all" | "-S" | "-strip-debug") {
+            parsed.strip_debug = true;
+        } else if k == "-pdb" {
+            let v = next_arg(args, &mut i, s);
+            if !v.is_empty() {
+                parsed.pdb_path = Some(PathBuf::from(v.as_ref()));
+            }
+            parsed.debug_info = true;
+            parsed.debug_mode = crate::cmdline::DebugMode::Full;
+        } else if let Some(v) = k.strip_prefix("-pdb=") {
+            if !v.is_empty() {
+                parsed.pdb_path = Some(PathBuf::from(v));
+            }
+            parsed.debug_info = true;
+            parsed.debug_mode = crate::cmdline::DebugMode::Full;
         } else if matches!(
             k,
             "-("
@@ -433,10 +448,6 @@ pub fn parse_args(args: &[Cow<'_, OsStr>]) -> ParsedArgs {
                 | "-end-group"
                 | "-as-needed"
                 | "-no-as-needed"
-                | "-s"
-                | "-strip-all"
-                | "-S"
-                | "-strip-debug"
                 | "-build-id"
                 | "-enable-auto-import"
                 | "-disable-auto-import"

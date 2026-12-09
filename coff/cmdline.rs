@@ -99,6 +99,15 @@ pub enum IcfMode {
     All,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DebugMode {
+    #[default]
+    None,
+    Full,
+    GHash,
+    FastLink,
+}
+
 #[derive(Debug)]
 pub struct ParsedArgs {
     pub machine: &'static str,
@@ -173,6 +182,12 @@ pub struct ParsedArgs {
     pub lto_cache_policy: Option<String>,
     pub mllvm: Vec<Vec<u8>>,
     pub debug_info: bool,
+    pub debug_mode: DebugMode,
+    pub pdb_path: Option<PathBuf>,
+    pub pdb_alt_path: Option<PathBuf>,
+    pub pdb_stripped_path: Option<PathBuf>,
+    pub pdb_source_paths: Vec<PathBuf>,
+    pub strip_debug: bool,
 }
 
 impl Default for ParsedArgs {
@@ -250,6 +265,12 @@ impl Default for ParsedArgs {
             lto_cache_policy: None,
             mllvm: Vec::new(),
             debug_info: false,
+            debug_mode: DebugMode::None,
+            pdb_path: None,
+            pdb_alt_path: None,
+            pdb_stripped_path: None,
+            pdb_source_paths: Vec::new(),
+            strip_debug: false,
         }
     }
 }
@@ -651,14 +672,52 @@ fn apply_flag(
             let v = val.unwrap_or_else(|| fatal!("missing value for /mllvm:"));
             parsed.mllvm.push(v.as_bytes().to_vec());
         } else if key.eq_ignore_ascii_case("debug") {
-            parsed.debug_info = !matches!(val, Some(v) if v.eq_ignore_ascii_case("none"));
+            match val {
+                None => {
+                    parsed.debug_info = true;
+                    parsed.debug_mode = DebugMode::Full;
+                }
+                Some(v) => {
+                    for part in v.split(',') {
+                        let p = part.trim();
+                        if p.eq_ignore_ascii_case("none") {
+                            parsed.debug_info = false;
+                            parsed.debug_mode = DebugMode::None;
+                        } else if p.eq_ignore_ascii_case("full") || p.eq_ignore_ascii_case("dwarf") {
+                            parsed.debug_info = true;
+                            parsed.debug_mode = DebugMode::Full;
+                        } else if p.eq_ignore_ascii_case("ghash") || p.eq_ignore_ascii_case("gchash") {
+                            parsed.debug_info = true;
+                            parsed.debug_mode = DebugMode::GHash;
+                        } else if p.eq_ignore_ascii_case("fastlink") {
+                            parsed.debug_info = true;
+                            parsed.debug_mode = DebugMode::FastLink;
+                        } else if p.eq_ignore_ascii_case("nodwarf") || p.eq_ignore_ascii_case("nopdb") {
+                            // Accepted /DEBUG modifiers.
+                        } else {
+                            fatal!("unknown /debug: option: {p}");
+                        }
+                    }
+                }
+            }
+        } else if key.eq_ignore_ascii_case("pdb") {
+            let v = val.unwrap_or_else(|| fatal!("missing value for /pdb:"));
+            parsed.pdb_path = Some(PathBuf::from(v));
+        } else if key.eq_ignore_ascii_case("pdbaltpath") {
+            let v = val.unwrap_or_else(|| fatal!("missing value for /pdbaltpath:"));
+            parsed.pdb_alt_path = Some(PathBuf::from(v));
+        } else if key.eq_ignore_ascii_case("pdbstripped") {
+            let v = val.unwrap_or_else(|| fatal!("missing value for /pdbstripped:"));
+            parsed.pdb_stripped_path = Some(PathBuf::from(v));
+        } else if key.eq_ignore_ascii_case("pdbsourcepath") {
+            let v = val.unwrap_or_else(|| fatal!("missing value for /pdbsourcepath:"));
+            parsed.pdb_source_paths.push(PathBuf::from(v));
         } else if key.eq_ignore_ascii_case("incremental")
             || key.eq_ignore_ascii_case("errorreport")
             || key.eq_ignore_ascii_case("tlbid")
             || key.eq_ignore_ascii_case("natvis")
-            || key.eq_ignore_ascii_case("pdb")
         {
-            // Ignored or deferred to later phases in Phase 1.
+            // Ignored or deferred to later phases.
         } else {
             return false;
         }
