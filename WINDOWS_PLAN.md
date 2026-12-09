@@ -206,9 +206,14 @@
 
 ---
 
-### Фаза 7. Расширенный MinGW-режим (DLL, старые GNU-импорты) и интеграция в экосистему
+### Фаза 7. Расширенный MinGW-режим (DLL, старые GNU-импорты) и интеграция в экосистему *(ВЫПОЛНЕНО)*
 
 > **Примечание:** базовый MinGW/GNU-драйвер (`coff/mingw.rs`, `-m i386pep`, `.exe`, `-shared` + `--out-implib` + `--export-all-symbols`, `clang`/`clang++`/`rustc` `gnullvm`, `__CTOR_LIST__`/`__DTOR_LIST__`, `.refptr.*`, runtime pseudo-relocations v2, `--whole-archive`) уже реализован в **Фазах 1–2**. В Фазе 7 закрываются оставшиеся возможности GNU-экосистемы:
+>
+> **Реализовано:**
+> - [coff/mingw.rs](file:///o:/cockdes3/mold/coff/mingw.rs), [coff/cmdline.rs](file:///o:/cockdes3/mold/coff/cmdline.rs), [coff/def.rs](file:///o:/cockdes3/mold/coff/def.rs), [coff/reader.rs](file:///o:/cockdes3/mold/coff/reader.rs): добавлены `--output-def` (`write_output_def`), `--kill-at`/`-k`, `--exclude-all-symbols`, `--exclude-symbols`, `--exclude-libs`, `--icf <none|safe|all>`, `--sysroot`, `--no-insert-timestamp` и детальные правила MinGW auto-export (фильтрация CRT-объектов `crt2.o`/`dllcrt2.o`/`crtbegin.o`/`crtend.o`, стандартных runtime-библиотек и `.idata$7`-стабов, снятие `_` и `@N` для `i386pe`).
+> - [coff/context.rs](file:///o:/cockdes3/mold/coff/context.rs), [coff/chunks.rs](file:///o:/cockdes3/mold/coff/chunks.rs), [coff/passes.rs](file:///o:/cockdes3/mold/coff/passes.rs), [coff/reader.rs](file:///o:/cockdes3/mold/coff/reader.rs): поддержка классических GNU `dlltool` `.dll.a` (`.idata$2`..`.idata$7`, группировка `Head -> Stubs -> Tail`, гибридная сборка IDT+IAT вместе с short-import библиотеками, auto-import и runtime pseudo-relocations через `.idata$5` `__imp_*`).
+> - Документация для Windows/MinGW/MSVC/Cargo/CMake в [README.md](file:///o:/cockdes3/mold/README.md) и автотест [phase7-mingw-toolchains.sh](file:///o:/cockdes3/mold/tests/coff/phase7-mingw-toolchains.sh) (`mingw64 g++` + GNU `dlltool` + auto-import, `--output-def`, `--kill-at` на `i386pe`, `--exclude-*`, `--icf all`, `clang-cl`, `CMake + Ninja`, `Cargo gnullvm`). *Замечание:* `nvcc` + MSVC `cl.exe` и реальный `rustc x86_64-pc-windows-gnu`/`arm64` runtime-запуск в этом окружении не гонялись (отсутствуют `cl.exe`, `gnu` Rust target и ARM64 железо).
 
 **Задачи:**
 1. **Расширение GNU-драйвера для PE/COFF (`MinGW`):**

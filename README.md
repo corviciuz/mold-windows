@@ -210,6 +210,35 @@ If you want to use mold for all projects, add the above snippet to
 
 </details>
 
+<details><summary>If you are on Windows (PE/COFF, MSVC, MinGW, Cargo, CMake)</summary>
+
+`mold` supports native Windows PE/COFF linking (`x86_64`, `i386`, `arm64`) with
+both MSVC (`lld-link` / `mold-link`) and GNU/MinGW (`-m i386pep` / `i386pe` /
+`arm64pe`) interfaces, including PDB (`CodeView` + `MSF` + `/DEBUG:GHASH`),
+DWARF, LTO/ThinLTO, `/OPT:REF,ICF`, `.dll` / `.lib` / classic `.dll.a`, and
+delay-load imports:
+
+- **MSVC / `clang-cl` / `nvcc`**: invoke `mold` as `lld-link.exe` /
+  `mold-link.exe` (via copy/symlink or `--flavor=coff`), e.g.:
+  `clang-cl -fuse-ld=lld ...` with `lld-link.exe` next to `clang-cl` or on `PATH`.
+- **Clang (`gnullvm`)**: pass `-fuse-ld=C:/path/to/mold.exe` (plus optional
+  `-Wl,--pdb=out.pdb` / `-Wl,--gc-sections`).
+- **GCC / `g++` (MSYS2 / MinGW-w64)**: copy/symlink `mold.exe` as `ld.exe` in
+  a directory `<dir>` and pass `-B<dir>` (or `-fuse-ld=mold` if on `PATH`).
+- **Cargo (`.cargo/config.toml`)**:
+  ```toml
+  [target.x86_64-pc-windows-msvc]
+  linker = "C:/path/to/lld-link.exe"
+
+  [target.x86_64-pc-windows-gnullvm]
+  rustflags = ["-C", "link-arg=-fuse-ld=C:/path/to/mold.exe"]
+  ```
+- **CMake + Ninja**: pass `-DCMAKE_C_FLAGS="-fuse-ld=C:/path/to/mold.exe"` and
+  `-DCMAKE_CXX_FLAGS="-fuse-ld=C:/path/to/mold.exe"` (or `CMAKE_LINKER` for
+  MSVC/`lld-link.exe`).
+
+</details>
+
 <details><summary>If you are using Nim</summary>
 
 Create `config.nims` in your project directory with the following:
