@@ -563,8 +563,7 @@ fn load_plugin<E: Target>(ctx: &Context<E>) {
     if LOADED.swap(true, Ordering::Relaxed) {
         return;
     }
-    let path = CString::new(ctx.args.plugin.as_os_str().as_encoded_bytes()).unwrap();
-    let lib = mold_common::sys::DynamicLibrary::open(&path)
+    let lib = mold_common::sys::DynamicLibrary::open(&ctx.args.plugin)
         .unwrap_or_else(|err| fatal!("could not open plugin file: {err}"));
     let onload = lib.symbol(c"onload").unwrap_or_else(|| {
         fatal!(

@@ -101,8 +101,7 @@ unsafe fn dlsym_opt<T>(lib: &DynamicLibrary, name: &CStr) -> Option<T> {
     Some(unsafe { std::mem::transmute_copy(&ptr) })
 }
 
-static LOADED_PLUGIN: OnceLock<LtoPlugin> = OnceLock::new();
-static LOADED_LIB: OnceLock<DynamicLibrary> = OnceLock::new();
+static LOADED_PLUGIN: OnceLock<(DynamicLibrary, LtoPlugin)> = OnceLock::new();
 
 fn candidate_paths(explicit: Option<&Path>) -> Vec<PathBuf> {
     let mut cands = Vec::new();
@@ -164,101 +163,98 @@ fn candidate_paths(explicit: Option<&Path>) -> Vec<PathBuf> {
 }
 
 pub fn load_plugin(explicit: Option<&Path>) -> LtoPlugin {
-    if let Some(p) = LOADED_PLUGIN.get() {
-        return *p;
-    }
-
-    let cands = candidate_paths(explicit);
-    let mut last_err = String::new();
-    let mut loaded: Option<DynamicLibrary> = None;
-    for path in &cands {
-        let Ok(c_path) = CString::new(path_bytes(path)) else {
-            continue;
-        };
-        match DynamicLibrary::open(&c_path) {
-            Ok(lib) => {
-                loaded = Some(lib);
-                break;
+    LOADED_PLUGIN
+        .get_or_init(|| {
+            let cands = candidate_paths(explicit);
+            let mut last_err = String::new();
+            let mut loaded: Option<DynamicLibrary> = None;
+            for path in &cands {
+                match DynamicLibrary::open(path) {
+                    Ok(lib) => {
+                        loaded = Some(lib);
+                        break;
+                    }
+                    Err(e) => last_err = format!("{}: {e}", path.display()),
+                }
             }
-            Err(e) => last_err = format!("{}: {e}", path.display()),
-        }
-    }
 
-    let lib = loaded.unwrap_or_else(|| {
-        fatal!(
-            "cannot link LLVM bitcode: failed to load LTO library (libLTO.dll / LTO.dll; pass /LTO-LIBRARY:<path> or add LLVM/Clang bin to PATH): {last_err}"
-        )
-    });
+            let lib = loaded.unwrap_or_else(|| {
+                fatal!(
+                    "cannot link LLVM bitcode: failed to load LTO library (libLTO.dll / LTO.dll; pass /LTO-LIBRARY:<path> or add LLVM/Clang bin to PATH): {last_err}"
+                )
+            });
 
-    let plugin = unsafe {
-        LtoPlugin {
-            get_error_message: dlsym(&lib, c"lto_get_error_message"),
-            module_create_from_memory_with_path: dlsym(
-                &lib,
-                c"lto_module_create_from_memory_with_path",
-            ),
-            module_dispose: dlsym(&lib, c"lto_module_dispose"),
-            module_get_num_symbols: dlsym(&lib, c"lto_module_get_num_symbols"),
-            module_get_symbol_name: dlsym(&lib, c"lto_module_get_symbol_name"),
-            module_get_symbol_attribute: dlsym(&lib, c"lto_module_get_symbol_attribute"),
-            module_get_target_triple: dlsym(&lib, c"lto_module_get_target_triple"),
-            module_get_linkeropts: dlsym_opt(&lib, c"lto_module_get_linkeropts"),
-            module_is_thinlto: dlsym(&lib, c"lto_module_is_thinlto"),
-            codegen_create: dlsym(&lib, c"lto_codegen_create"),
-            codegen_dispose: dlsym(&lib, c"lto_codegen_dispose"),
-            codegen_add_module: dlsym(&lib, c"lto_codegen_add_module"),
-            codegen_add_must_preserve_symbol: dlsym(&lib, c"lto_codegen_add_must_preserve_symbol"),
-            codegen_debug_options_array: dlsym_opt(&lib, c"lto_codegen_debug_options_array"),
-            codegen_optimize: dlsym(&lib, c"lto_codegen_optimize"),
-            codegen_compile_optimized: dlsym(&lib, c"lto_codegen_compile_optimized"),
-            codegen_set_cpu: dlsym_opt(&lib, c"lto_codegen_set_cpu"),
-            thinlto_debug_options: dlsym_opt(&lib, c"thinlto_debug_options"),
-            thinlto_create_codegen: dlsym(&lib, c"thinlto_create_codegen"),
-            thinlto_codegen_dispose: dlsym(&lib, c"thinlto_codegen_dispose"),
-            thinlto_codegen_add_must_preserve_symbol: dlsym(
-                &lib,
-                c"thinlto_codegen_add_must_preserve_symbol",
-            ),
-            thinlto_codegen_add_cross_referenced_symbol: dlsym(
-                &lib,
-                c"thinlto_codegen_add_cross_referenced_symbol",
-            ),
-            thinlto_codegen_add_module: dlsym(&lib, c"thinlto_codegen_add_module"),
-            thinlto_codegen_set_cache_dir: dlsym(&lib, c"thinlto_codegen_set_cache_dir"),
-            thinlto_codegen_set_cpu: dlsym_opt(&lib, c"thinlto_codegen_set_cpu"),
-            thinlto_codegen_set_cache_pruning_interval: dlsym_opt(
-                &lib,
-                c"thinlto_codegen_set_cache_pruning_interval",
-            ),
-            thinlto_codegen_set_cache_entry_expiration: dlsym_opt(
-                &lib,
-                c"thinlto_codegen_set_cache_entry_expiration",
-            ),
-            thinlto_codegen_set_cache_size_bytes: dlsym_opt(
-                &lib,
-                c"thinlto_codegen_set_cache_size_bytes",
-            ),
-            thinlto_codegen_set_cache_size_megabytes: dlsym_opt(
-                &lib,
-                c"thinlto_codegen_set_cache_size_megabytes",
-            ),
-            thinlto_codegen_set_cache_size_files: dlsym_opt(
-                &lib,
-                c"thinlto_codegen_set_cache_size_files",
-            ),
-            thinlto_codegen_set_final_cache_size_relative_to_available_space: dlsym_opt(
-                &lib,
-                c"thinlto_codegen_set_final_cache_size_relative_to_available_space",
-            ),
-            thinlto_codegen_process: dlsym(&lib, c"thinlto_codegen_process"),
-            thinlto_module_get_num_objects: dlsym(&lib, c"thinlto_module_get_num_objects"),
-            thinlto_module_get_object: dlsym(&lib, c"thinlto_module_get_object"),
-        }
-    };
-
-    let _ = LOADED_LIB.set(lib);
-    let _ = LOADED_PLUGIN.set(plugin);
-    plugin
+            let plugin = unsafe {
+                LtoPlugin {
+                    get_error_message: dlsym(&lib, c"lto_get_error_message"),
+                    module_create_from_memory_with_path: dlsym(
+                        &lib,
+                        c"lto_module_create_from_memory_with_path",
+                    ),
+                    module_dispose: dlsym(&lib, c"lto_module_dispose"),
+                    module_get_num_symbols: dlsym(&lib, c"lto_module_get_num_symbols"),
+                    module_get_symbol_name: dlsym(&lib, c"lto_module_get_symbol_name"),
+                    module_get_symbol_attribute: dlsym(&lib, c"lto_module_get_symbol_attribute"),
+                    module_get_target_triple: dlsym(&lib, c"lto_module_get_target_triple"),
+                    module_get_linkeropts: dlsym_opt(&lib, c"lto_module_get_linkeropts"),
+                    module_is_thinlto: dlsym(&lib, c"lto_module_is_thinlto"),
+                    codegen_create: dlsym(&lib, c"lto_codegen_create"),
+                    codegen_dispose: dlsym(&lib, c"lto_codegen_dispose"),
+                    codegen_add_module: dlsym(&lib, c"lto_codegen_add_module"),
+                    codegen_add_must_preserve_symbol: dlsym(
+                        &lib,
+                        c"lto_codegen_add_must_preserve_symbol",
+                    ),
+                    codegen_debug_options_array: dlsym_opt(&lib, c"lto_codegen_debug_options_array"),
+                    codegen_optimize: dlsym(&lib, c"lto_codegen_optimize"),
+                    codegen_compile_optimized: dlsym(&lib, c"lto_codegen_compile_optimized"),
+                    codegen_set_cpu: dlsym_opt(&lib, c"lto_codegen_set_cpu"),
+                    thinlto_debug_options: dlsym_opt(&lib, c"thinlto_debug_options"),
+                    thinlto_create_codegen: dlsym(&lib, c"thinlto_create_codegen"),
+                    thinlto_codegen_dispose: dlsym(&lib, c"thinlto_codegen_dispose"),
+                    thinlto_codegen_add_must_preserve_symbol: dlsym(
+                        &lib,
+                        c"thinlto_codegen_add_must_preserve_symbol",
+                    ),
+                    thinlto_codegen_add_cross_referenced_symbol: dlsym(
+                        &lib,
+                        c"thinlto_codegen_add_cross_referenced_symbol",
+                    ),
+                    thinlto_codegen_add_module: dlsym(&lib, c"thinlto_codegen_add_module"),
+                    thinlto_codegen_set_cache_dir: dlsym(&lib, c"thinlto_codegen_set_cache_dir"),
+                    thinlto_codegen_set_cpu: dlsym_opt(&lib, c"thinlto_codegen_set_cpu"),
+                    thinlto_codegen_set_cache_pruning_interval: dlsym_opt(
+                        &lib,
+                        c"thinlto_codegen_set_cache_pruning_interval",
+                    ),
+                    thinlto_codegen_set_cache_entry_expiration: dlsym_opt(
+                        &lib,
+                        c"thinlto_codegen_set_cache_entry_expiration",
+                    ),
+                    thinlto_codegen_set_cache_size_bytes: dlsym_opt(
+                        &lib,
+                        c"thinlto_codegen_set_cache_size_bytes",
+                    ),
+                    thinlto_codegen_set_cache_size_megabytes: dlsym_opt(
+                        &lib,
+                        c"thinlto_codegen_set_cache_size_megabytes",
+                    ),
+                    thinlto_codegen_set_cache_size_files: dlsym_opt(
+                        &lib,
+                        c"thinlto_codegen_set_cache_size_files",
+                    ),
+                    thinlto_codegen_set_final_cache_size_relative_to_available_space: dlsym_opt(
+                        &lib,
+                        c"thinlto_codegen_set_final_cache_size_relative_to_available_space",
+                    ),
+                    thinlto_codegen_process: dlsym(&lib, c"thinlto_codegen_process"),
+                    thinlto_module_get_num_objects: dlsym(&lib, c"thinlto_module_get_num_objects"),
+                    thinlto_module_get_object: dlsym(&lib, c"thinlto_module_get_object"),
+                }
+            };
+            (lib, plugin)
+        })
+        .1
 }
 
 #[derive(Clone, Debug)]

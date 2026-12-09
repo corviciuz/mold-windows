@@ -131,8 +131,10 @@ unsafe impl Send for DynamicLibrary {}
 unsafe impl Sync for DynamicLibrary {}
 
 impl DynamicLibrary {
-    pub fn open(path: &CStr) -> Result<Self, String> {
-        let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let c_path = CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|e| format!("invalid library path: {e}"))?;
+        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if handle.is_null() {
             let err = unsafe { libc::dlerror() };
             let msg = if err.is_null() {

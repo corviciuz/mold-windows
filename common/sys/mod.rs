@@ -80,4 +80,11 @@ mod tests {
         assert!(slice.iter().all(|&b| b == 0));
         unsafe { free_pages(ptr, len) };
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn loads_dynamic_library_via_wide_path() {
+        let lib = DynamicLibrary::open(std::path::Path::new("kernel32.dll")).unwrap();
+        assert!(lib.symbol(c"GetCurrentProcessId").is_some());
+    }
 }

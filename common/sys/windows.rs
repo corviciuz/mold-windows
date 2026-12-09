@@ -107,7 +107,7 @@ unsafe extern "system" {
         kernel: *mut FileTime,
         user: *mut FileTime,
     ) -> Bool;
-    fn LoadLibraryA(lib_file_name: *const i8) -> Handle;
+    fn LoadLibraryW(lib_file_name: *const u16) -> Handle;
     fn GetProcAddress(module: Handle, proc_name: *const i8) -> *mut c_void;
 }
 
@@ -377,8 +377,9 @@ unsafe impl Send for DynamicLibrary {}
 unsafe impl Sync for DynamicLibrary {}
 
 impl DynamicLibrary {
-    pub fn open(path: &CStr) -> Result<Self, String> {
-        let handle = unsafe { LoadLibraryA(path.as_ptr()) };
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let wide = to_wide_nul(path);
+        let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
         if handle.is_null() {
             return Err(io::Error::last_os_error().to_string());
         }
