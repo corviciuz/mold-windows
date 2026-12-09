@@ -3,7 +3,6 @@
 use std::path::Path;
 
 use mold_common::endian::write_ul32;
-use mold_common::fatal;
 use mold_common::output_file::OutputFile;
 use mold_common::parallel::rayon::prelude::*;
 
@@ -197,21 +196,37 @@ impl<'a> MsfFile<'a> {
         let dir_bytes_len = read_u32(44) as usize;
         let block_map_addr = read_u32(52) as usize;
 
-        if data.len() < num_blocks.saturating_mul(block_size) {
+        let total_bytes = num_blocks
+            .checked_mul(block_size)
+            .ok_or_else(|| "MSF block count overflow".to_owned())?;
+        if data.len() < total_bytes {
             return Err("truncated MSF file".to_owned());
+        }
+        if dir_bytes_len > data.len() {
+            return Err("MSF directory exceeds file size".to_owned());
         }
 
         let num_dir_blocks = dir_bytes_len.div_ceil(block_size);
-        let map_off = block_map_addr * block_size;
-        if map_off + num_dir_blocks * 4 > data.len() {
+        let map_off = block_map_addr
+            .checked_mul(block_size)
+            .ok_or_else(|| "MSF block map offset overflow".to_owned())?;
+        let map_bytes = num_dir_blocks
+            .checked_mul(4)
+            .and_then(|n| map_off.checked_add(n))
+            .ok_or_else(|| "MSF directory block map overflow".to_owned())?;
+        if map_bytes > data.len() {
             return Err("truncated MSF directory block map".to_owned());
         }
 
         let mut dir_bytes = Vec::with_capacity(num_dir_blocks * block_size);
         for i in 0..num_dir_blocks {
             let blk = read_u32(map_off + i * 4) as usize;
-            let off = blk * block_size;
-            let end = off.checked_add(block_size).filter(|&e| e <= data.len())
+            let off = blk
+                .checked_mul(block_size)
+                .ok_or_else(|| "MSF directory block offset overflow".to_owned())?;
+            let end = off
+                .checked_add(block_size)
+                .filter(|&e| e <= data.len())
                 .ok_or_else(|| "invalid MSF directory block index".to_owned())?;
             dir_bytes.extend_from_slice(&data[off..end]);
         }
@@ -225,9 +240,16 @@ impl<'a> MsfFile<'a> {
         };
         let num_streams = d_u32(0).unwrap() as usize;
         let mut cursor = 4usize;
+        let sizes_end = num_streams
+            .checked_mul(4)
+            .and_then(|n| cursor.checked_add(n))
+            .ok_or_else(|| "truncated stream sizes".to_owned())?;
+        if sizes_end > dir_bytes.len() {
+            return Err("truncated stream sizes".to_owned());
+        }
         let mut stream_sizes = Vec::with_capacity(num_streams);
         for _ in 0..num_streams {
-            stream_sizes.push(d_u32(cursor).ok_or_else(|| "truncated stream sizes".to_owned())?);
+            stream_sizes.push(d_u32(cursor).unwrap());
             cursor += 4;
         }
         let mut stream_blocks = Vec::with_capacity(num_streams);
@@ -237,9 +259,16 @@ impl<'a> MsfFile<'a> {
                 continue;
             }
             let nb = (sz as usize).div_ceil(block_size);
+            let blocks_end = nb
+                .checked_mul(4)
+                .and_then(|n| cursor.checked_add(n))
+                .ok_or_else(|| "truncated stream blocks".to_owned())?;
+            if blocks_end > dir_bytes.len() {
+                return Err("truncated stream blocks".to_owned());
+            }
             let mut blks = Vec::with_capacity(nb);
             for _ in 0..nb {
-                blks.push(d_u32(cursor).ok_or_else(|| "truncated stream blocks".to_owned())?);
+                blks.push(d_u32(cursor).unwrap());
                 cursor += 4;
             }
             stream_blocks.push(blks);
@@ -258,14 +287,15 @@ impl<'a> MsfFile<'a> {
             return None;
         }
         let sz = sz as usize;
+        if sz > self.data.len() {
+            return None;
+        }
         let mut out = Vec::with_capacity(sz);
         for &blk in &self.stream_blocks[idx] {
-            let off = (blk as usize) * self.block_size;
+            let off = (blk as usize).checked_mul(self.block_size)?;
             let take = (sz - out.len()).min(self.block_size);
-            if off + take > self.data.len() {
-                fatal!("corrupted MSF stream block {blk}");
-            }
-            out.extend_from_slice(&self.data[off..off + take]);
+            let end = off.checked_add(take).filter(|&e| e <= self.data.len())?;
+            out.extend_from_slice(&self.data[off..end]);
         }
         Some(out)
     }
@@ -324,5 +354,28 @@ mod tests {
         assert_eq!(&raw[4097 * BLOCK_SIZE..4097 * BLOCK_SIZE + 8], &[0xFF; 8]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_corrupt_msf_without_oom_or_panic() {
+        let mut buf = vec![0u8; 5 * BLOCK_SIZE];
+        buf[..32].copy_from_slice(MSF_MAGIC);
+        write_ul32(&mut buf[32..36], BLOCK_SIZE as u32);
+        write_ul32(&mut buf[36..40], 1);
+        write_ul32(&mut buf[40..44], 5);
+        write_ul32(&mut buf[44..48], 8);
+        write_ul32(&mut buf[52..56], 3);
+        write_ul32(&mut buf[3 * BLOCK_SIZE..3 * BLOCK_SIZE + 4], 4);
+        // Bogus huge num_streams inside an 8-byte directory must return Err without OOM.
+        write_ul32(&mut buf[4 * BLOCK_SIZE..4 * BLOCK_SIZE + 4], u32::MAX);
+        assert!(MsfFile::parse(&buf).is_err());
+
+        // Valid 1-stream directory pointing to out-of-range block must return None from read_stream.
+        write_ul32(&mut buf[44..48], 12);
+        write_ul32(&mut buf[4 * BLOCK_SIZE..4 * BLOCK_SIZE + 4], 1);
+        write_ul32(&mut buf[4 * BLOCK_SIZE + 4..4 * BLOCK_SIZE + 8], 16);
+        write_ul32(&mut buf[4 * BLOCK_SIZE + 8..4 * BLOCK_SIZE + 12], 999);
+        let parsed = MsfFile::parse(&buf).unwrap();
+        assert!(parsed.read_stream(0).is_none());
     }
 }
