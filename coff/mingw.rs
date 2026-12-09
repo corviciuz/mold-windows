@@ -89,6 +89,57 @@ pub fn is_pe_emulation(val: &str) -> bool {
 /// Returns `true` if `args` (or any `@file` response file referenced by `args`)
 /// specifies a Windows PE emulation (`-m i386pep` / `i386pe` / `arm64pe`).
 pub fn has_pe_emulation(args: &[OsString]) -> bool {
+    fn tokenize_response(bytes: &[u8]) -> Vec<String> {
+        let text_owned;
+        let s: &str = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+            let units: Vec<u16> =
+                rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            text_owned = String::from_utf16_lossy(&units);
+            &text_owned
+        } else {
+            let b = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            text_owned = String::from_utf8_lossy(b).into_owned();
+            &text_owned
+        };
+        let b = s.as_bytes();
+        let mut tokens = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i == b.len() {
+                break;
+            }
+            let mut tok = Vec::new();
+            let mut quote = None;
+            while i < b.len() {
+                let c = b[i];
+                if c == b'\\' && i + 1 < b.len() {
+                    tok.push(b[i + 1]);
+                    i += 2;
+                } else if let Some(q) = quote {
+                    if c == q {
+                        quote = None;
+                    } else {
+                        tok.push(c);
+                    }
+                    i += 1;
+                } else if c == b'\'' || c == b'"' {
+                    quote = Some(c);
+                    i += 1;
+                } else if c.is_ascii_whitespace() {
+                    break;
+                } else {
+                    tok.push(c);
+                    i += 1;
+                }
+            }
+            tokens.push(String::from_utf8_lossy(&tok).into_owned());
+        }
+        tokens
+    }
+
     fn scan_tokens(tokens: &[String], depth: usize) -> bool {
         if depth > 10 {
             return false;
@@ -105,9 +156,9 @@ pub fn has_pe_emulation(args: &[OsString]) -> bool {
                 return true;
             } else if let Some(rsp) = s.strip_prefix('@')
                 && !rsp.is_empty()
-                && let Ok(text) = std::fs::read_to_string(rsp)
+                && let Ok(bytes) = std::fs::read(rsp)
             {
-                let nested: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+                let nested = tokenize_response(&bytes);
                 if scan_tokens(&nested, depth + 1) {
                     return true;
                 }
@@ -665,6 +716,13 @@ mod tests {
         assert!(pe_arm.entry.is_none());
         assert_eq!(pe_arm.inputs, vec![PathBuf::from("a.o"), PathBuf::from("b.o")]);
         assert_eq!(pe_arm.machine, "arm64");
+
+        let rsp_path = dir.join("quoted.rsp");
+        std::fs::write(&rsp_path, "\"-m\" 'i386pep' \"foo.o\"\n").unwrap();
+        assert!(has_pe_emulation(&[
+            OsString::from("mold"),
+            OsString::from(format!("@{}", rsp_path.display())),
+        ]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
