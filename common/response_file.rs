@@ -40,7 +40,9 @@ fn response_file(arg: &[u8], macho: bool) -> Option<&Path> {
     if macho && DYLIB_PATHS.iter().any(|prefix| arg.starts_with(prefix)) {
         return None;
     }
-    arg.strip_prefix(b"@").map(|path| Path::new(os_str(path)))
+    arg.strip_prefix(b"@")
+        .filter(|p| !p.is_empty())
+        .map(|path| Path::new(os_str(path)))
 }
 
 /// Opens a response file, tokenizes its contents, and returns the tokens.

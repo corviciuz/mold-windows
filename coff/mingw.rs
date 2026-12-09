@@ -89,36 +89,35 @@ pub fn is_pe_emulation(val: &str) -> bool {
 /// Returns `true` if `args` (or any `@file` response file referenced by `args`)
 /// specifies a Windows PE emulation (`-m i386pep` / `i386pe` / `arm64pe`).
 pub fn has_pe_emulation(args: &[OsString]) -> bool {
-    let scan = |list: &[Cow<'_, OsStr>]| -> bool {
-        let mut it = list.iter().skip(1);
-        while let Some(arg) = it.next() {
-            let Some(s) = arg.to_str() else {
-                continue;
-            };
+    fn scan_tokens(tokens: &[String], depth: usize) -> bool {
+        if depth > 10 {
+            return false;
+        }
+        let mut it = tokens.iter();
+        while let Some(s) = it.next() {
             if s == "-m" {
-                if let Some(next) = it.next()
-                    && next.to_str().is_some_and(is_pe_emulation)
-                {
+                if it.next().is_some_and(|next| is_pe_emulation(next)) {
                     return true;
                 }
             } else if let Some(rest) = s.strip_prefix("-m")
                 && is_pe_emulation(rest)
             {
                 return true;
+            } else if let Some(rsp) = s.strip_prefix('@')
+                && !rsp.is_empty()
+                && let Ok(text) = std::fs::read_to_string(rsp)
+            {
+                let nested: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+                if scan_tokens(&nested, depth + 1) {
+                    return true;
+                }
             }
         }
         false
-    };
+    }
 
-    let borrowed: Vec<Cow<'_, OsStr>> = args.iter().map(|s| Cow::Borrowed(s.as_os_str())).collect();
-    if scan(&borrowed) {
-        return true;
-    }
-    if args.iter().skip(1).any(|a| a.to_str().is_some_and(|s| s.starts_with('@'))) {
-        let expanded = mold_common::response_file::expand_response_files(args.to_vec(), false);
-        return scan(&expanded);
-    }
-    false
+    let raw: Vec<String> = args.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    scan_tokens(&raw, 0)
 }
 
 pub fn print_version() {

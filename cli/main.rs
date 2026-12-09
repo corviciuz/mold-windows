@@ -106,12 +106,8 @@ fn link_fn<F: Copy>(targets: &[(&str, F)], target: &str) -> F {
 }
 
 fn exe_stem(argv0: &OsStr) -> String {
-    let name = Path::new(argv0).file_name().unwrap_or_default().to_string_lossy();
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
-        name[..name.len() - 4].to_ascii_lowercase()
-    } else {
-        name.to_ascii_lowercase()
-    }
+    let lower = Path::new(argv0).file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
 }
 
 // As with lld's ld64.lld, the name tells mold to act as Apple's linker,
@@ -169,7 +165,10 @@ fn extract_flavor(args: &mut Vec<OsString>) -> Option<Flavor> {
                 .strip_prefix("--flavor=")
                 .or_else(|| s.strip_prefix("-flavor="))
                 .or_else(|| {
-                    (s.len() >= 8 && s[..8].eq_ignore_ascii_case("/flavor:")).then(|| &s[8..])
+                    s.as_bytes()
+                        .get(..8)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"/flavor:"))
+                        .then(|| &s[8..])
                 })
             {
                 flavor = Some(parse_flavor(val));
@@ -190,7 +189,11 @@ fn main() {
         } else if args.first().is_some_and(|argv0| is_coff_driver(argv0)) {
             Flavor::Coff
         } else if args.first().is_some_and(|argv0| is_mingw_driver(argv0))
-            || mold_coff::mingw::has_pe_emulation(&args)
+            || (!args
+                .get(1)
+                .and_then(|a| a.to_str())
+                .is_some_and(|s| s == "-run" || s == "--run")
+                && mold_coff::mingw::has_pe_emulation(&args))
         {
             Flavor::CoffGnu
         } else {
@@ -236,6 +239,7 @@ mod tests {
         assert!(is_coff_driver(OsStr::new("mold-link.exe")));
         assert!(is_coff_driver(OsStr::new("link.exe")));
         assert!(!is_coff_driver(OsStr::new("mold.exe")));
+        assert!(!is_coff_driver(OsStr::new("🦀a")));
         assert!(is_ld64(OsStr::new("ld64.mold.exe")));
     }
 
@@ -262,6 +266,10 @@ mod tests {
         let mut args =
             vec![OsString::from("mold"), OsString::from("-flavor"), OsString::from("mingw")];
         assert_eq!(extract_flavor(&mut args), Some(Flavor::CoffGnu));
+
+        // Non-ASCII slash argument must not panic on UTF-8 boundary slicing.
+        let mut non_ascii = vec![OsString::from("mold"), OsString::from("/abcdef🦀")];
+        assert_eq!(extract_flavor(&mut non_ascii), None);
     }
 
     #[test]
