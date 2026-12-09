@@ -1193,12 +1193,24 @@ fn resolve_guard_rvas<E: Target>(ctx: &Context<E>, targets: &[GuardTarget]) -> V
         .filter_map(|t| match t.target {
             RelocTarget::Section { sec_idx, value } => {
                 let sec = &ctx.objs[t.obj_idx as usize].sections[sec_idx as usize];
+                if !sec.live && sec.folded_into.is_none() {
+                    return None;
+                }
                 let osec_rva = ctx.output_sections[sec.out_sec_idx as usize].rva;
                 Some(osec_rva + sec.out_offset as u32 + value as u32)
             }
             RelocTarget::Global(gid) => {
                 let resolved = ctx.symbols.resolve_alias(gid);
-                Some(ctx.symbols.syms[resolved as usize].rva as u32)
+                let sym = &ctx.symbols.syms[resolved as usize];
+                if sym.kind == SymbolKind::DefinedSection
+                    && let Some(FileId::Obj(oi)) = sym.file
+                {
+                    let sec = &ctx.objs[oi as usize].sections[sym.index as usize];
+                    if !sec.live && sec.folded_into.is_none() {
+                        return None;
+                    }
+                }
+                Some(sym.rva as u32)
             }
             _ => None,
         })

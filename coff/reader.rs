@@ -118,6 +118,8 @@ fn seed_linker_symbols<E: Target>(ctx: &mut Context<E>) {
     add_abs(b"__guard_eh_cont_table", 0);
     add_abs(b"__guard_eh_cont_count", 0);
     add_abs(b"__enclave_config", 0);
+    add_abs(b"__guard_memcpy_fptr", 0);
+    add_abs(b"__volatile_metadata", 0);
     add_abs(b"__safe_se_handler_table", 0);
     add_abs(b"__safe_se_handler_count", 0);
     if !E::IS_64 {
@@ -131,40 +133,14 @@ fn seed_linker_symbols<E: Target>(ctx: &mut Context<E>) {
         add_abs(b"___guard_eh_cont_table", 0);
         add_abs(b"___guard_eh_cont_count", 0);
         add_abs(b"___enclave_config", 0);
+        add_abs(b"___guard_memcpy_fptr", 0);
+        add_abs(b"___volatile_metadata", 0);
         add_abs(b"___safe_se_handler_table", 0);
         add_abs(b"___safe_se_handler_count", 0);
     }
 
     for (name, value) in std::mem::take(&mut ctx.args.abs_defs) {
         add_abs(Vec::leak(name.into_bytes()), value);
-    }
-
-    if ctx.args.guard_cf {
-        let names: &[&'static [u8]] = if E::IS_64 {
-            &[
-                b"__guard_fids_table",
-                b"__guard_longjmp_table",
-                b"__guard_iat_table",
-                b"__guard_eh_cont_table",
-            ]
-        } else {
-            &[
-                b"__guard_fids_table",
-                b"__guard_longjmp_table",
-                b"__guard_iat_table",
-                b"__guard_eh_cont_table",
-                b"___guard_fids_table",
-                b"___guard_longjmp_table",
-                b"___guard_iat_table",
-                b"___guard_eh_cont_table",
-            ]
-        };
-        for &name in names {
-            let id = ctx.symbols.get_or_intern(name);
-            let sym = &mut ctx.symbols.syms[id as usize];
-            sym.kind = SymbolKind::DefinedSynthetic;
-            sym.file = Some(FileId::Internal);
-        }
     }
 
     if ctx.args.mingw {
@@ -922,7 +898,8 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                         state: &mut ResolutionState,
                         queued_export_count: &mut usize,
                         entry_seeded: &mut bool,
-                        delay_helper_seeded: &mut bool| {
+                        delay_helper_seeded: &mut bool,
+                        load_config_seeded: &mut bool| {
         loop {
             queue_new_exports(ctx, state, queued_export_count);
             if !*delay_helper_seeded
@@ -962,6 +939,21 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                     if !ctx.symbols.syms[id as usize].is_defined() {
                         state.undef_queue.push_back(id);
                     }
+                }
+            }
+            if !*load_config_seeded && !ctx.args.mingw {
+                let lc_name: &'static [u8] =
+                    if E::IS_64 { b"_load_config_used" } else { b"__load_config_used" };
+                let is_def = ctx
+                    .symbols
+                    .lookup(lc_name)
+                    .is_some_and(|id| ctx.symbols.syms[id as usize].is_defined());
+                if is_def {
+                    *load_config_seeded = true;
+                } else if ctx.archives.iter().any(|ar| ar.lookup(lc_name).is_some()) {
+                    *load_config_seeded = true;
+                    let lc_id = ctx.symbols.get_or_intern(lc_name);
+                    state.undef_queue.push_back(lc_id);
                 }
             }
             if pull_archives(ctx, state) {
@@ -1020,12 +1012,14 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
 
     let mut entry_seeded = false;
     let mut delay_helper_seeded = false;
+    let mut load_config_seeded = false;
     resolve_loop(
         ctx,
         &mut state,
         &mut queued_export_count,
         &mut entry_seeded,
         &mut delay_helper_seeded,
+        &mut load_config_seeded,
     );
 
     if !ctx.lto_modules.is_empty() {
@@ -1036,6 +1030,7 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
             &mut queued_export_count,
             &mut entry_seeded,
             &mut delay_helper_seeded,
+            &mut load_config_seeded,
         );
     }
 
@@ -1047,6 +1042,7 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
             &mut queued_export_count,
             &mut entry_seeded,
             &mut delay_helper_seeded,
+            &mut load_config_seeded,
         );
         resolve_mingw_auto_imports(ctx);
     }
@@ -1240,12 +1236,105 @@ fn finalize_guard_cf<E: Target>(ctx: &mut Context<E>) {
             if ctx.args.guard_ehcont {
                 resolve_list(ctx, obj_idx, &ge, &mut ehcont);
             }
+
+            // Entry, exports, TLS callbacks, and address-taken code from non-CFG objects must be valid CFG targets.
+            let obj = &ctx.objs[obj_idx as usize];
+            let obj_has_cfg = (obj.feat_00.unwrap_or(0) & 0x800) != 0;
+            for sec in &obj.sections {
+                if !sec.live
+                    || (sec.characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0
+                    || matches!(sec.base_name, b".pdata" | b".xdata" | b".debug" | b".reloc")
+                    || sec.name.starts_with(b".debug")
+                {
+                    continue;
+                }
+                let is_tls_cb = sec.name.starts_with(b".CRT$XL");
+                if obj_has_cfg && !is_tls_cb {
+                    continue;
+                }
+                for rel in sec.relocs {
+                    let sym_idx = rel.symbol_table_index.get() as usize;
+                    let Some(&target) = obj.reloc_targets.get(sym_idx) else {
+                        continue;
+                    };
+                    match target {
+                        RelocTarget::Global(gid) => {
+                            let resolved = ctx.symbols.resolve_alias(gid);
+                            let sym = &ctx.symbols.syms[resolved as usize];
+                            if sym.kind == SymbolKind::DefinedSection
+                                && let Some(FileId::Obj(oi)) = sym.file
+                            {
+                                let tsec = &ctx.objs[oi as usize].sections[sym.index as usize];
+                                if (tsec.characteristics & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE)) != 0 {
+                                    fids.push(GuardTarget {
+                                        obj_idx,
+                                        target: RelocTarget::Global(resolved),
+                                    });
+                                }
+                            } else if sym.kind == SymbolKind::ImportThunk {
+                                fids.push(GuardTarget {
+                                    obj_idx,
+                                    target: RelocTarget::Global(resolved),
+                                });
+                            }
+                        }
+                        RelocTarget::Section { sec_idx, .. } if is_tls_cb => {
+                            let tsec = &obj.sections[sec_idx as usize];
+                            if (tsec.characteristics & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE)) != 0 {
+                                fids.push(GuardTarget { obj_idx, target });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if let Some(entry_id) = ctx.entry_sym {
+            let resolved = ctx.symbols.resolve_alias(entry_id);
+            let sym = &ctx.symbols.syms[resolved as usize];
+            if sym.kind == SymbolKind::DefinedSection {
+                fids.push(GuardTarget { obj_idx: 0, target: RelocTarget::Global(resolved) });
+            }
+        }
+        for exp in &ctx.exports {
+            if !exp.data
+                && let Some(sym_id) = exp.sym_id
+            {
+                let resolved = ctx.symbols.resolve_alias(sym_id);
+                let sym = &ctx.symbols.syms[resolved as usize];
+                if matches!(sym.kind, SymbolKind::DefinedSection | SymbolKind::ImportThunk) {
+                    fids.push(GuardTarget { obj_idx: 0, target: RelocTarget::Global(resolved) });
+                }
+            }
         }
 
         ctx.guard.fids = fids;
         ctx.guard.longjmp = longjmp;
         ctx.guard.iat = iat;
         ctx.guard.ehcont = ehcont;
+
+        let mut mark_synth = |cond: bool, names: &[&'static [u8]]| {
+            if cond {
+                for &name in names {
+                    let id = ctx.symbols.get_or_intern(name);
+                    let sym = &mut ctx.symbols.syms[id as usize];
+                    sym.kind = SymbolKind::DefinedSynthetic;
+                    sym.file = Some(FileId::Internal);
+                }
+            }
+        };
+        if E::IS_64 {
+            mark_synth(!ctx.guard.fids.is_empty(), &[b"__guard_fids_table"]);
+            mark_synth(!ctx.guard.longjmp.is_empty(), &[b"__guard_longjmp_table"]);
+            mark_synth(!ctx.guard.iat.is_empty(), &[b"__guard_iat_table"]);
+            mark_synth(!ctx.guard.ehcont.is_empty(), &[b"__guard_eh_cont_table"]);
+        } else {
+            mark_synth(!ctx.guard.fids.is_empty(), &[b"__guard_fids_table", b"___guard_fids_table"]);
+            mark_synth(!ctx.guard.longjmp.is_empty(), &[b"__guard_longjmp_table", b"___guard_longjmp_table"]);
+            mark_synth(!ctx.guard.iat.is_empty(), &[b"__guard_iat_table", b"___guard_iat_table"]);
+            mark_synth(!ctx.guard.ehcont.is_empty(), &[b"__guard_eh_cont_table", b"___guard_eh_cont_table"]);
+        }
     }
 
     if !E::IS_64 && ctx.args.safeseh != Some(false) {
