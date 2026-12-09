@@ -678,7 +678,7 @@ pub fn remap_type_record(buf: &mut [u8], map: &[MappedTi]) {
             remap_slot(buf, 4, map);
             remap_slot(buf, 8, map);
             remap_slot(buf, 12, map);
-            remap_slot(buf, 24, map);
+            remap_slot(buf, 20, map);
         }
         LF_ARGLIST | LF_SUBSTR_LIST => {
             if buf.len() >= 8 {
@@ -696,8 +696,8 @@ pub fn remap_type_record(buf: &mut [u8], map: &[MappedTi]) {
                 }
             }
         }
-        LF_BITFIELD | LF_STRING_ID | LF_ALIAS => remap_slot(buf, 4, map),
-        LF_ARRAY | LF_STRIDED_ARRAY | LF_VECTOR | LF_MATRIX => {
+        LF_BITFIELD | LF_STRING_ID | LF_ALIAS | LF_VECTOR | LF_MATRIX => remap_slot(buf, 4, map),
+        LF_ARRAY | LF_STRIDED_ARRAY => {
             remap_slot(buf, 4, map);
             remap_slot(buf, 8, map);
         }
@@ -1004,5 +1004,37 @@ mod tests {
         assert_eq!(map1[2].ti, 0x1000);
         assert_eq!(map2[1].ti, 0x1001);
         assert_eq!(func_id_to_type.get(&0x1000), Some(&0x1001));
+    }
+
+    #[test]
+    fn remaps_mfunction_and_vector_without_corrupting_scalars() {
+        let map = [
+            MappedTi { is_ipi: false, ti: 0x2000 },
+            MappedTi { is_ipi: false, ti: 0x2001 },
+        ];
+        // LF_MFUNCTION: len=26, kind=0x1009, rv=0x74, cls=0x1000, this=0x1001, call+attr+parms=0, arglist=0x1000, thisadjust=0x1234
+        let mut mf = [0u8; 28];
+        mf[0..2].copy_from_slice(&26u16.to_le_bytes());
+        mf[2..4].copy_from_slice(&LF_MFUNCTION.to_le_bytes());
+        mf[4..8].copy_from_slice(&0x74u32.to_le_bytes());
+        mf[8..12].copy_from_slice(&0x1000u32.to_le_bytes());
+        mf[12..16].copy_from_slice(&0x1001u32.to_le_bytes());
+        mf[20..24].copy_from_slice(&0x1000u32.to_le_bytes());
+        mf[24..28].copy_from_slice(&0x1234u32.to_le_bytes());
+        remap_type_record(&mut mf, &map);
+        assert_eq!(read_ul32(&mf[8..12]), 0x2000);
+        assert_eq!(read_ul32(&mf[12..16]), 0x2001);
+        assert_eq!(read_ul32(&mf[20..24]), 0x2000);
+        assert_eq!(read_ul32(&mf[24..28]), 0x1234);
+
+        // LF_VECTOR: len=14, kind=LF_VECTOR, elemtype=0x1000, count=0x1005
+        let mut vec_rec = [0u8; 16];
+        vec_rec[0..2].copy_from_slice(&14u16.to_le_bytes());
+        vec_rec[2..4].copy_from_slice(&LF_VECTOR.to_le_bytes());
+        vec_rec[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+        vec_rec[8..12].copy_from_slice(&0x1005u32.to_le_bytes());
+        remap_type_record(&mut vec_rec, &map);
+        assert_eq!(read_ul32(&vec_rec[4..8]), 0x2000);
+        assert_eq!(read_ul32(&vec_rec[8..12]), 0x1005);
     }
 }
