@@ -75,16 +75,21 @@ fn resolve_target<E: Target>(
 }
 
 fn is_direct_branch_reloc(machine: u16, rty: u16, sec_data: &[u8], off: usize) -> bool {
+    if off > sec_data.len() {
+        return false;
+    }
     match machine {
-        IMAGE_FILE_MACHINE_AMD64 => {
-            if rty != IMAGE_REL_AMD64_REL32 {
+        IMAGE_FILE_MACHINE_AMD64 | IMAGE_FILE_MACHINE_I386 => {
+            let expected = if machine == IMAGE_FILE_MACHINE_AMD64 {
+                IMAGE_REL_AMD64_REL32
+            } else {
+                IMAGE_REL_I386_REL32
+            };
+            if rty != expected {
                 return false;
             }
             (off >= 1 && matches!(sec_data[off - 1], 0xE8 | 0xE9))
                 || (off >= 2 && sec_data[off - 2] == 0x0F && (0x80..=0x8F).contains(&sec_data[off - 1]))
-        }
-        IMAGE_FILE_MACHINE_I386 => {
-            rty == IMAGE_REL_I386_REL32 && off >= 1 && matches!(sec_data[off - 1], 0xE8 | 0xE9)
         }
         IMAGE_FILE_MACHINE_ARM64 => matches!(
             rty,
@@ -127,10 +132,13 @@ fn compute_addrsig<E: Target>(ctx: &mut Context<E>) {
             }
             continue;
         }
-        // Fallback when compiled without `.llvm_addrsig`: any reference to code other
-        // than a direct call/jump marks the target address-significant.
+        // Fallback when compiled without `.llvm_addrsig`: skip unwind/discardable metadata,
+        // and mark any non-branch reference to a COMDAT (code or read-only data) as address-significant.
         for sec in &obj.sections {
-            if !sec.live {
+            if !sec.live
+                || matches!(sec.base_name, b".pdata" | b".xdata")
+                || (sec.characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0
+            {
                 continue;
             }
             for rel in sec.relocs {
@@ -138,18 +146,22 @@ fn compute_addrsig<E: Target>(ctx: &mut Context<E>) {
                 let Some(&target) = obj.reloc_targets.get(sym_idx) else {
                     continue;
                 };
-                if let Some((toi, tsi, _)) = resolve_target(ctx, oi as u32, target)
-                    && (ctx.objs[toi as usize].sections[tsi as usize].characteristics
-                        & IMAGE_SCN_CNT_CODE)
-                        != 0
-                    && !is_direct_branch_reloc(
-                        E::MACHINE,
-                        rel.reloc_type.get(),
-                        sec.data,
-                        rel.virtual_address.get() as usize,
-                    )
-                {
-                    marks.push((toi, tsi));
+                if let Some((toi, tsi, _)) = resolve_target(ctx, oi as u32, target) {
+                    let tsec = &ctx.objs[toi as usize].sections[tsi as usize];
+                    if (tsec.characteristics & IMAGE_SCN_LNK_COMDAT) == 0 {
+                        continue;
+                    }
+                    let is_code = (tsec.characteristics & IMAGE_SCN_CNT_CODE) != 0;
+                    if !is_code
+                        || !is_direct_branch_reloc(
+                            E::MACHINE,
+                            rel.reloc_type.get(),
+                            sec.data,
+                            rel.virtual_address.get() as usize,
+                        )
+                    {
+                        marks.push((toi, tsi));
+                    }
                 }
             }
         }
@@ -390,6 +402,7 @@ pub fn fold_sections<E: Target>(ctx: &mut Context<E>) {
                 }
             }
             if sec.base_name == b".pdata"
+                && (sec.characteristics & IMAGE_SCN_LNK_COMDAT) != 0
                 && let Some(rel) = sec.relocs.first()
                 && let Some(&t) = obj.reloc_targets.get(rel.symbol_table_index.get() as usize)
                 && let Some((toi, tsi, _)) = resolve_target(ctx, oi as u32, t)
@@ -608,5 +621,110 @@ pub fn fold_sections<E: Target>(ctx: &mut Context<E>) {
             let psec = &mut ctx.objs[poi as usize].sections[psi as usize];
             psec.live = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmdline::ParsedArgs;
+    use crate::input_files::{InputSection, ObjectFile};
+    use crate::pe::{CoffReloc, U16, U32};
+    use crate::x86_64::X86_64;
+    use std::path::PathBuf;
+
+    fn mk_sec(name: &'static [u8], base_name: &'static [u8], chars: u32, data: &'static [u8], relocs: &'static [CoffReloc]) -> InputSection {
+        InputSection {
+            name,
+            base_name,
+            suffix: b"",
+            characteristics: chars,
+            align: 16,
+            raw_size: data.len() as u32,
+            data,
+            relocs,
+            comdat_selection: if (chars & IMAGE_SCN_LNK_COMDAT) != 0 { IMAGE_COMDAT_SELECT_ANY } else { 0 },
+            comdat_assoc_sec: None,
+            comdat_checksum: 0,
+            comdat_leader_sym: None,
+            live: true,
+            addrsig: false,
+            folded_into: None,
+            out_sec_idx: 0,
+            out_offset: 0,
+        }
+    }
+
+    fn mk_rel(va: u32, sym: u32, ty: u16) -> CoffReloc {
+        CoffReloc {
+            virtual_address: U32::new(va),
+            symbol_table_index: U32::new(sym),
+            reloc_type: U16::new(ty),
+        }
+    }
+
+    #[test]
+    fn safe_icf_fallback_bounds_checks_ignores_pdata_and_preserves_non_comdat_pdata() {
+        assert!(!is_direct_branch_reloc(IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_REL32, &[0xE8], 99));
+        assert!(is_direct_branch_reloc(IMAGE_FILE_MACHINE_I386, IMAGE_REL_I386_REL32, &[0x0F, 0x84, 0, 0, 0, 0], 2));
+
+        let mut args = ParsedArgs::default();
+        args.opt_icf = IcfMode::Safe;
+        let mut ctx = Context::<X86_64>::new(args);
+
+        let code_chars = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_LNK_COMDAT;
+        let ro_chars = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_LNK_COMDAT;
+        let body: &'static [u8] = &[0xE8, 0, 0, 0, 0, 0xC3]; // call + ret
+        let ro_a: &'static [u8] = &[1, 2, 3, 4];
+        let ro_b: &'static [u8] = &[1, 2, 3, 4];
+        // Caller directly calls sec 1 (`E8` -> not addrsig) and takes address of sec 2 (`ADDR64` -> addrsig) and sec 3 (`.rdata$a` -> addrsig).
+        let caller_rels = Vec::leak(vec![
+            mk_rel(1, 0, IMAGE_REL_AMD64_REL32),
+            mk_rel(1, 1, IMAGE_REL_AMD64_ADDR64),
+            mk_rel(1, 2, IMAGE_REL_AMD64_ADDR64),
+        ]);
+        let pdata_rels = Vec::leak(vec![mk_rel(0, 0, IMAGE_REL_AMD64_ADDR32NB)]);
+
+        ctx.objs.push(ObjectFile {
+            name: PathBuf::from("test.obj"),
+            sections: vec![
+                mk_sec(b".text", b".text", IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE, body, caller_rels),
+                mk_sec(b".text$f1", b".text", code_chars, body, &[]),
+                mk_sec(b".text$f2", b".text", code_chars, body, &[]),
+                mk_sec(b".rdata$a", b".rdata", ro_chars, ro_a, &[]),
+                mk_sec(b".rdata$b", b".rdata", ro_chars, ro_b, &[]),
+                mk_sec(b".pdata", b".pdata", IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ, &[0; 12], pdata_rels),
+            ],
+            drectve: &[],
+            ext_symbols: Vec::new(),
+            reloc_targets: vec![
+                RelocTarget::Section { sec_idx: 1, value: 0 },
+                RelocTarget::Section { sec_idx: 2, value: 0 },
+                RelocTarget::Section { sec_idx: 3, value: 0 },
+            ],
+            num_raw_syms: 0,
+            guard_fids: Vec::new(),
+            guard_longjmp: Vec::new(),
+            guard_iat: Vec::new(),
+            guard_ehcont: Vec::new(),
+            sxdata: Vec::new(),
+            feat_00: None,
+            has_addrsig: false,
+            addrsig_syms: Vec::new(),
+            llvm_lto_bitcode: None,
+        });
+
+        compute_addrsig(&mut ctx);
+        assert!(!ctx.objs[0].sections[1].addrsig); // direct call + .pdata ref must NOT mark addrsig
+        assert!(ctx.objs[0].sections[2].addrsig);  // ADDR64 on code marks addrsig
+        assert!(ctx.objs[0].sections[3].addrsig);  // ADDR64 on .rdata COMDAT marks addrsig
+        assert!(!ctx.objs[0].sections[4].addrsig);
+
+        // Non-COMDAT `.pdata` (sec 5) must stay live when f1 folds with f1b, and f1/ro_a stay guarded by addrsig rules.
+        ctx.objs[0].sections.push(mk_sec(b".text$f1b", b".text", code_chars, body, &[]));
+        fold_sections(&mut ctx);
+        assert!(ctx.objs[0].sections[5].live);
+        assert!(ctx.objs[0].sections[3].live);
+        assert!(!ctx.objs[0].sections[6].live); // f1b folded into f1!
     }
 }
