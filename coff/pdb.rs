@@ -91,17 +91,7 @@ const S_HEAPALLOCSITE: u16 = 0x115E;
 /// before PE `.rdata` layout reserves space for the `RSDS` entry.
 pub fn init_debug_layout<E: Target>(ctx: &mut Context<E>) {
     let pdb_path = resolve_pdb_path(ctx);
-    let abs_pdb = std::fs::canonicalize(&pdb_path).unwrap_or_else(|_| {
-        if pdb_path.is_absolute() {
-            pdb_path.clone()
-        } else if let Ok(cwd) = std::env::current_dir() {
-            cwd.join(&pdb_path)
-        } else {
-            pdb_path.clone()
-        }
-    });
-    // Strip Windows verbatim prefix `\\?\` so debuggers / RSDS consumers see normal paths
-    let clean_pdb = strip_verbatim_prefix(&abs_pdb.to_string_lossy());
+    let clean_pdb = canonical_pdb_display(&pdb_path);
 
     let rsds = if let Some(alt) = &ctx.args.pdb_alt_path {
         let s = alt.to_string_lossy();
@@ -121,6 +111,11 @@ pub fn init_debug_layout<E: Target>(ctx: &mut Context<E>) {
     ctx.debug.rsds_path = rsds.into_bytes();
     ctx.debug.pdb_age = 1;
     ctx.debug.pdb_guid = compute_pdb_guid(ctx);
+}
+
+fn canonical_pdb_display(pdb_path: &std::path::Path) -> String {
+    let abs = std::path::absolute(pdb_path).unwrap_or_else(|_| pdb_path.to_path_buf());
+    strip_verbatim_prefix(&abs.to_string_lossy())
 }
 
 pub fn resolve_pdb_path<E: Target>(ctx: &Context<E>) -> PathBuf {
@@ -186,16 +181,7 @@ fn compute_pdb_guid<E: Target>(ctx: &Context<E>) -> [u8; 16] {
 pub fn write_pdb<E: Target>(ctx: &Context<E>) {
     let _t = ctx.timer("write_pdb");
     let pdb_path = resolve_pdb_path(ctx);
-    let abs_pdb = std::fs::canonicalize(&pdb_path).unwrap_or_else(|_| {
-        if pdb_path.is_absolute() {
-            pdb_path.clone()
-        } else if let Ok(cwd) = std::env::current_dir() {
-            cwd.join(&pdb_path)
-        } else {
-            pdb_path.clone()
-        }
-    });
-    let pdb_display = strip_verbatim_prefix(&abs_pdb.to_string_lossy());
+    let pdb_display = canonical_pdb_display(&pdb_path);
 
     // 1. Merge `.debug$T` / `.debug$H` / `.debug$P` / TypeServers into global TPI & IPI
     let merged = cv::merge_all_types(ctx);
@@ -574,7 +560,7 @@ fn resolve_reloc_target<E: Target>(
                     let off = (target_sec.out_offset as u64).wrapping_add(sym.value) as u32;
                     ResolvedTarget { live: true, seg, off }
                 }
-                _ if sym.out_sec_idx > 0 => ResolvedTarget {
+                _ if sym.out_sec_idx > 0 && sym.rva >= sym.out_sec_rva => ResolvedTarget {
                     live: true,
                     seg: sym.out_sec_idx,
                     off: (sym.rva - sym.out_sec_rva) as u32,
@@ -1172,7 +1158,7 @@ fn build_globals_and_publics<E: Target>(
             | SymbolKind::ImportSlot
             | SymbolKind::DefinedSynthetic
             | SymbolKind::DefinedCommon
-                if sym.out_sec_idx > 0 =>
+                if sym.out_sec_idx > 0 && sym.rva >= sym.out_sec_rva =>
             {
                 let idx = (sym.out_sec_idx - 1) as usize;
                 let is_code = ctx

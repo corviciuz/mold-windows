@@ -166,9 +166,16 @@
 
 ---
 
-### Фаза 6. Отладочная информация: Полная генерация PDB (CodeView + MSF)
+### Фаза 6. Отладочная информация: Полная генерация PDB (CodeView + MSF) *(ВЫПОЛНЕНО)*
 
 > **Внимание агенту:** это самый объёмный и критичный для производительности этап. На Windows генерация PDB часто занимает 50–70% времени линковки. Архитектура должна быть параллельной с первого дня.
+>
+> **Реализовано:**
+> - `coff/msf.rs`: MSF v7 читатель и параллельный писатель страниц (SuperBlock, FPM1/FPM2, Stream Directory, Stream Blocks).
+> - `coff/cv.rs`: дедупликация TPI & IPI, быстрый путь для `.debug$H` SHA1-8 (`/DEBUG:GHASH`), переиндексация `TypeIndex` (в т.ч. C++ `LF_FIELDLIST`/`LF_METHODLIST`/`LF_POINTER`/IPI leaves), чтение внешних Type Server `.pdb` (`LF_TYPESERVER2`) и `.debug$P` (`LF_PRECOMP`).
+> - `coff/pdb.rs`: параллельный rewriter `.debug$S` (понижение `S_GPROC32_ID`/`S_LPROC32_ID` -> `S_GPROC32`/`S_LPROC32`, фильтрация мёртвых секций/COMDAT после GC/ICF, `SECREL`/`SECTION`, `Lines`/`InlineeLines`/`FileChecksums`), потоки TPI/IPI + Hash, DBI (ModuleInfo, SectionContribs, SectionMap, FileInfo, EC Substream, `SectionHdr`), `/names`, `* Linker *`, GSI/PSI + `AddrMap`, детерминированный `/BREPRO`, `/PDBSTRIPPED:`, `/PDBALTPATH:`, PE Debug Directory `RSDS`.
+> - DWARF в PE/COFF (MinGW): длинные имена секций `/NNN` (COFF string table в `coff/chunks.rs` / `coff/passes.rs`), `-s`/`-S` strip debug.
+> - Верифицировано в [phase6-dwarf.sh](file:///o:/cockdes3/mold/tests/coff/phase6-dwarf.sh) и [phase6-pdb.sh](file:///o:/cockdes3/mold/tests/coff/phase6-pdb.sh) (C++ ghash + `/OPT:REF,ICF`, `llvm-pdbutil dump --all`, нативный Windows `dbghelp.dll` — символы/строки/локалы/структуры, `llvm-symbolizer`, `/PDBALTPATH:`, `/PDBSTRIPPED:`, `/BREPRO`, MinGW `--pdb=`, `rustc --edition 2024 -C debuginfo=2`). *Замечание:* `cdb.exe`/`lldb.exe` не установлены в окружении, поэтому отладочное разрешение проверено напрямую через нативный `dbghelp.dll`; внешние MSVC `/Zi` Type Server `.pdb` и `/DEBUG:FASTLINK` не гонялись на реальном `cl.exe`.
 
 **Задачи:**
 1. **Парсинг CodeView-секций из `.obj`:**
