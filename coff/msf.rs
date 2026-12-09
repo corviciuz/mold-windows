@@ -19,7 +19,7 @@ pub fn blocks_for(bytes: usize) -> usize {
 
 #[inline]
 fn is_fpm_block(block: usize) -> bool {
-    let rem = block % BITS_PER_FPM_BLOCK;
+    let rem = block % BLOCK_SIZE;
     rem == 1 || rem == 2
 }
 
@@ -97,14 +97,28 @@ pub fn write_msf(out_path: &Path, streams: &[Option<&[u8]>]) {
     write_ul32(&mut buf[48..52], 0);
     write_ul32(&mut buf[52..56], block_map_addr);
 
+    // Initialize unused reserved FPM blocks (every BLOCK_SIZE interval) to 0xFF (free).
+    for phys_start in (BLOCK_SIZE..num_blocks).step_by(BLOCK_SIZE) {
+        for slot in [1usize, 2usize] {
+            let off = (phys_start + slot) * BLOCK_SIZE;
+            if off + BLOCK_SIZE <= buf.len() {
+                buf[off..off + BLOCK_SIZE].fill(0xFF);
+            }
+        }
+    }
+
     // Populate FPM1/FPM2: bits 0..num_blocks are allocated (0), trailing bits free (1).
-    let mut fpm_start = 0usize;
-    while fpm_start < num_blocks {
-        let fpm1_off = (fpm_start + 1) * BLOCK_SIZE;
-        let fpm2_off = (fpm_start + 2) * BLOCK_SIZE;
+    // In MSF v7, FPM interval `k` covers `BITS_PER_FPM_BLOCK` blocks and resides at
+    // physical block `k * BLOCK_SIZE + 1` (FPM1) and `+ 2` (FPM2).
+    let num_intervals = num_blocks.div_ceil(BITS_PER_FPM_BLOCK);
+    for k in 0..num_intervals {
+        let bit_start = k * BITS_PER_FPM_BLOCK;
+        let phys_start = k * BLOCK_SIZE;
+        let fpm1_off = (phys_start + 1) * BLOCK_SIZE;
+        let fpm2_off = (phys_start + 2) * BLOCK_SIZE;
         if fpm1_off + BLOCK_SIZE <= buf.len() {
             buf[fpm1_off..fpm1_off + BLOCK_SIZE].fill(0xFF);
-            let limit = (num_blocks - fpm_start).min(BITS_PER_FPM_BLOCK);
+            let limit = (num_blocks - bit_start).min(BITS_PER_FPM_BLOCK);
             let full_bytes = limit / 8;
             buf[fpm1_off..fpm1_off + full_bytes].fill(0);
             if limit % 8 != 0 {
@@ -114,7 +128,6 @@ pub fn write_msf(out_path: &Path, streams: &[Option<&[u8]>]) {
         if fpm2_off + BLOCK_SIZE <= buf.len() {
             buf[fpm2_off..fpm2_off + BLOCK_SIZE].fill(0xFF);
         }
-        fpm_start += BITS_PER_FPM_BLOCK;
     }
 
     // Write Directory block map.
@@ -280,6 +293,35 @@ mod tests {
         assert_eq!(parsed.read_stream(1).unwrap(), s1);
         assert!(parsed.read_stream(2).is_none());
         assert_eq!(parsed.read_stream(3).unwrap(), s2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserves_fpm_blocks_every_4096_blocks() {
+        let mut alloc = BlockAlloc::new();
+        let blocks = alloc.alloc(5000);
+        assert!(!blocks.contains(&1));
+        assert!(!blocks.contains(&2));
+        assert!(!blocks.contains(&4097));
+        assert!(!blocks.contains(&4098));
+        assert!(blocks.contains(&4096));
+        assert!(blocks.contains(&4099));
+
+        let dir = std::env::temp_dir().join(format!("mold-msf-16m-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.pdb");
+        let big = vec![0xA5u8; 4150 * BLOCK_SIZE];
+        write_msf(&path, &[Some(&big)]);
+
+        let raw = std::fs::read(&path).unwrap();
+        let parsed = MsfFile::parse(&raw).unwrap();
+        assert!(!parsed.stream_blocks[0].contains(&4097));
+        assert!(!parsed.stream_blocks[0].contains(&4098));
+        assert_eq!(parsed.read_stream(0).unwrap().len(), big.len());
+        // Physical block 4097 must hold FPM free bits (0xFF), untouched by stream payload (0xA5).
+        assert_eq!(&raw[4097 * BLOCK_SIZE..4097 * BLOCK_SIZE + 8], &[0xFF; 8]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
