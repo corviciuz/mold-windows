@@ -190,7 +190,7 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
     let mut names = StringTableBuilder::new();
     let pdb_ni = names.intern(pdb_display.as_bytes());
     let mut mod_file_tables: Vec<Vec<FileChecksumEntry>> = Vec::with_capacity(ctx.objs.len());
-    let mut mod_file_maps: Vec<HashMap<u32, u32>> = Vec::with_capacity(ctx.objs.len());
+    let mut mod_file_maps: Vec<HashMap<(usize, u32), u32>> = Vec::with_capacity(ctx.objs.len());
 
     for obj in &ctx.objs {
         let (entries, off_map) = collect_obj_file_checksums(obj, ctx, &mut names);
@@ -417,41 +417,65 @@ fn normalize_source_path<E: Target>(ctx: &Context<E>, raw: &[u8]) -> Vec<u8> {
     raw.to_vec()
 }
 
+#[inline]
+fn resolve_file_id(
+    file_off_map: &HashMap<(usize, u32), u32>,
+    sec_idx: usize,
+    old_fid: u32,
+) -> Option<u32> {
+    file_off_map
+        .get(&(sec_idx, old_fid))
+        .copied()
+        .or_else(|| file_off_map.get(&(usize::MAX, old_fid)).copied())
+}
+
+fn find_section_strtab(sec_data: &[u8]) -> Option<&[u8]> {
+    let mut cur = sec_data.get(4..)?;
+    while cur.len() >= 8 {
+        let stype = read_ul32(&cur[0..4]);
+        let slen = read_ul32(&cur[4..8]) as usize;
+        let body = cur.get(8..8 + slen)?;
+        if stype == DEBUG_S_STRINGTABLE {
+            return Some(body);
+        }
+        let step = align4(8 + slen);
+        cur = cur.get(step..).unwrap_or(&[]);
+    }
+    None
+}
+
 fn collect_obj_file_checksums<E: Target>(
     obj: &ObjectFile,
     ctx: &Context<E>,
     names: &mut StringTableBuilder,
-) -> (Vec<FileChecksumEntry>, HashMap<u32, u32>) {
+) -> (Vec<FileChecksumEntry>, HashMap<(usize, u32), u32>) {
     let mut entries = Vec::new();
     let mut off_map = HashMap::new();
     let mut cur_c13_off = 0u32;
 
-    // First find the first DEBUG_S_STRINGTABLE across `.debug$S` sections in this object
-    let mut obj_strtab: &[u8] = &[];
-    for sec in &obj.sections {
-        if sec.name == b".debug$S" && sec.data.len() >= 4 && read_ul32(&sec.data[0..4]) == CV_SIGNATURE_C13 {
-            let mut cur = &sec.data[4..];
-            while cur.len() >= 8 {
-                let stype = read_ul32(&cur[0..4]);
-                let slen = read_ul32(&cur[4..8]) as usize;
-                let Some(body) = cur.get(8..8 + slen) else { break };
-                if stype == DEBUG_S_STRINGTABLE {
-                    obj_strtab = body;
-                    break;
-                }
-                let step = align4(8 + slen);
-                cur = cur.get(step..).unwrap_or(&[]);
+    let first_obj_strtab: &[u8] = obj
+        .sections
+        .iter()
+        .find_map(|sec| {
+            if sec.name == b".debug$S"
+                && sec.data.len() >= 4
+                && read_ul32(&sec.data[0..4]) == CV_SIGNATURE_C13
+            {
+                find_section_strtab(sec.data)
+            } else {
+                None
             }
-            if !obj_strtab.is_empty() {
-                break;
-            }
-        }
-    }
+        })
+        .unwrap_or(&[]);
 
-    for sec in &obj.sections {
-        if sec.name != b".debug$S" || sec.data.len() < 4 || read_ul32(&sec.data[0..4]) != CV_SIGNATURE_C13 {
+    for (sec_idx, sec) in obj.sections.iter().enumerate() {
+        if sec.name != b".debug$S"
+            || sec.data.len() < 4
+            || read_ul32(&sec.data[0..4]) != CV_SIGNATURE_C13
+        {
             continue;
         }
+        let sec_strtab = find_section_strtab(sec.data).unwrap_or(first_obj_strtab);
         let mut cur = &sec.data[4..];
         while cur.len() >= 8 {
             let stype = read_ul32(&cur[0..4]);
@@ -464,27 +488,30 @@ fn collect_obj_file_checksums<E: Target>(
                     let c_len = body[pos + 4];
                     let c_kind = body[pos + 5];
                     let mut csum = [0u8; 32];
-                    let copy_len = usize::from(c_len).min(32);
-                    if pos + 6 + copy_len > body.len() {
+                    let disk_len = usize::from(c_len);
+                    let copy_len = disk_len.min(32);
+                    if pos + 6 + disk_len > body.len() {
                         break;
                     }
                     csum[..copy_len].copy_from_slice(&body[pos + 6..pos + 6 + copy_len]);
-                    let raw_fname = cstr_at(obj_strtab, str_off);
+                    let raw_fname = cstr_at(sec_strtab, str_off);
                     let norm_fname = normalize_source_path(ctx, raw_fname);
                     let name_id = names.intern(&norm_fname);
 
-                    if !off_map.contains_key(&(pos as u32)) {
-                        off_map.insert(pos as u32, cur_c13_off);
-                        let rec_len = align4(6 + usize::from(c_len)) as u32;
+                    if !off_map.contains_key(&(sec_idx, pos as u32)) {
+                        off_map.insert((sec_idx, pos as u32), cur_c13_off);
+                        off_map.entry((usize::MAX, pos as u32)).or_insert(cur_c13_off);
+                        let stored_len = copy_len as u8;
+                        let rec_len = align4(6 + usize::from(stored_len)) as u32;
                         entries.push(FileChecksumEntry {
                             name_id,
-                            checksum_len: c_len,
+                            checksum_len: stored_len,
                             checksum_kind: c_kind,
                             checksum: csum,
                         });
                         cur_c13_off += rec_len;
                     }
-                    pos += align4(6 + usize::from(c_len));
+                    pos += align4(6 + disk_len);
                 }
             }
             let step = align4(8 + slen);
@@ -578,7 +605,7 @@ fn rewrite_module_debug_s<E: Target>(
     obj: &ObjectFile,
     merged: &MergedTypes,
     file_entries: &[FileChecksumEntry],
-    file_off_map: &HashMap<u32, u32>,
+    file_off_map: &HashMap<(usize, u32), u32>,
 ) -> RewrittenModule {
     let mut sym_out = Vec::new();
     sym_out.extend_from_slice(&CV_SIGNATURE_C13.to_le_bytes());
@@ -588,7 +615,7 @@ fn rewrite_module_debug_s<E: Target>(
     let mut global_syms = Vec::new();
     let imod = (obj_idx + 1) as u16;
 
-    for sec in &obj.sections {
+    for (sec_idx, sec) in obj.sections.iter().enumerate() {
         if sec.name != b".debug$S" || sec.data.len() < 4 || read_ul32(&sec.data[0..4]) != CV_SIGNATURE_C13 {
             continue;
         }
@@ -617,6 +644,7 @@ fn rewrite_module_debug_s<E: Target>(
                     rewrite_sym_subsection(
                         ctx,
                         obj_idx,
+                        sec_idx,
                         obj,
                         merged,
                         imod,
@@ -632,6 +660,7 @@ fn rewrite_module_debug_s<E: Target>(
                 DEBUG_S_LINES => {
                     rewrite_lines_subsection(
                         ctx,
+                        sec_idx,
                         obj,
                         body,
                         body_start as u32,
@@ -643,6 +672,7 @@ fn rewrite_module_debug_s<E: Target>(
                 DEBUG_S_INLINEELINES => {
                     rewrite_inlinee_lines_subsection(
                         obj_idx,
+                        sec_idx,
                         merged,
                         body,
                         file_off_map,
@@ -701,13 +731,14 @@ fn rewrite_module_debug_s<E: Target>(
 fn rewrite_sym_subsection<E: Target>(
     ctx: &Context<E>,
     obj_idx: usize,
+    sec_idx: usize,
     obj: &ObjectFile,
     merged: &MergedTypes,
     imod: u16,
     body: &[u8],
     sec_base: u32,
     relocs: &[CoffReloc],
-    file_off_map: &HashMap<u32, u32>,
+    file_off_map: &HashMap<(usize, u32), u32>,
     out: &mut Vec<u8>,
     proc_refs: &mut Vec<GlobalProcRef>,
     global_syms: &mut Vec<(Vec<u8>, Vec<u8>)>,
@@ -907,7 +938,7 @@ fn rewrite_sym_subsection<E: Target>(
                     let new_ti = merged.map_local_ti(obj_idx, old_ti).ti;
                     write_ul32(&mut rec_buf[4..8], new_ti);
                     let old_file = read_ul32(&rec_buf[8..12]);
-                    if let Some(&new_file) = file_off_map.get(&old_file) {
+                    if let Some(new_file) = resolve_file_id(file_off_map, sec_idx, old_file) {
                         write_ul32(&mut rec_buf[8..12], new_file);
                     }
                 }
@@ -929,11 +960,12 @@ fn rewrite_sym_subsection<E: Target>(
 
 fn rewrite_lines_subsection<E: Target>(
     ctx: &Context<E>,
+    sec_idx: usize,
     obj: &ObjectFile,
     body: &[u8],
     sec_base: u32,
     relocs: &[CoffReloc],
-    file_off_map: &HashMap<u32, u32>,
+    file_off_map: &HashMap<(usize, u32), u32>,
     out: &mut Vec<u8>,
 ) {
     if body.len() < 12 {
@@ -963,7 +995,7 @@ fn rewrite_lines_subsection<E: Target>(
         if blk_size < 12 || pos + blk_size > buf.len() {
             break;
         }
-        if let Some(&new_fid) = file_off_map.get(&old_fid) {
+        if let Some(new_fid) = resolve_file_id(file_off_map, sec_idx, old_fid) {
             write_ul32(&mut buf[pos..pos + 4], new_fid);
         }
         pos += blk_size;
@@ -979,9 +1011,10 @@ fn rewrite_lines_subsection<E: Target>(
 
 fn rewrite_inlinee_lines_subsection(
     obj_idx: usize,
+    sec_idx: usize,
     merged: &MergedTypes,
     body: &[u8],
-    file_off_map: &HashMap<u32, u32>,
+    file_off_map: &HashMap<(usize, u32), u32>,
     out: &mut Vec<u8>,
 ) {
     if body.len() < 4 {
@@ -995,7 +1028,7 @@ fn rewrite_inlinee_lines_subsection(
         let new_inlinee = merged.map_local_id(obj_idx, old_inlinee).ti;
         write_ul32(&mut buf[pos..pos + 4], new_inlinee);
         let old_fid = read_ul32(&buf[pos + 4..pos + 8]);
-        if let Some(&new_fid) = file_off_map.get(&old_fid) {
+        if let Some(new_fid) = resolve_file_id(file_off_map, sec_idx, old_fid) {
             write_ul32(&mut buf[pos + 4..pos + 8], new_fid);
         }
         pos += 12;
@@ -1007,7 +1040,7 @@ fn rewrite_inlinee_lines_subsection(
                     break;
                 }
                 let old_e = read_ul32(&buf[pos..pos + 4]);
-                if let Some(&new_e) = file_off_map.get(&old_e) {
+                if let Some(new_e) = resolve_file_id(file_off_map, sec_idx, old_e) {
                     write_ul32(&mut buf[pos..pos + 4], new_e);
                 }
                 pos += 4;
@@ -1711,4 +1744,88 @@ fn build_pdb_info_stream(guid: [u8; 16], age: u32, named_streams: &[(&[u8], u32)
 #[inline]
 const fn align4(v: usize) -> usize {
     (v + 3) & !3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmdline::ParsedArgs;
+    use crate::input_files::InputSection;
+    use crate::x86_64::X86_64;
+    use std::path::PathBuf;
+
+    fn make_debug_s(chunks: &[(u32, &[u8])]) -> &'static [u8] {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&CV_SIGNATURE_C13.to_le_bytes());
+        for &(stype, body) in chunks {
+            buf.extend_from_slice(&stype.to_le_bytes());
+            buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            buf.extend_from_slice(body);
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+        }
+        Vec::leak(buf)
+    }
+
+    #[test]
+    fn collects_multiple_debug_s_checksums_and_clamps_checksum_len() {
+        let strtab1 = b"\0a.cpp\0";
+        let mut chk1 = vec![1, 0, 0, 0, 64, 1]; // str_off=1, c_len=64 (>32!)
+        chk1.extend_from_slice(&[0x11u8; 64]);
+        let sec1_data = make_debug_s(&[(DEBUG_S_STRINGTABLE, strtab1), (DEBUG_S_FILECHKSMS, &chk1)]);
+
+        let strtab2 = b"\0b.cpp\0";
+        let mut chk2 = vec![1, 0, 0, 0, 4, 1, 0x22, 0x33, 0x44, 0x55];
+        chk2.extend_from_slice(&[0, 0]); // align4
+        let sec2_data = make_debug_s(&[(DEBUG_S_STRINGTABLE, strtab2), (DEBUG_S_FILECHKSMS, &chk2)]);
+
+        let mk_sec = |data| InputSection {
+            name: b".debug$S",
+            base_name: b".debug$S",
+            suffix: b"",
+            characteristics: 0,
+            align: 4,
+            raw_size: 0,
+            data,
+            relocs: &[],
+            comdat_selection: 0,
+            comdat_assoc_sec: None,
+            comdat_checksum: 0,
+            comdat_leader_sym: None,
+            live: true,
+            addrsig: false,
+            folded_into: None,
+            out_sec_idx: 0,
+            out_offset: 0,
+        };
+
+        let obj = ObjectFile {
+            name: PathBuf::from("multi.obj"),
+            sections: vec![mk_sec(sec1_data), mk_sec(sec2_data)],
+            drectve: &[],
+            ext_symbols: Vec::new(),
+            reloc_targets: Vec::new(),
+            num_raw_syms: 0,
+            guard_fids: Vec::new(),
+            guard_longjmp: Vec::new(),
+            guard_iat: Vec::new(),
+            guard_ehcont: Vec::new(),
+            sxdata: Vec::new(),
+            feat_00: None,
+            has_addrsig: false,
+            addrsig_syms: Vec::new(),
+            llvm_lto_bitcode: None,
+        };
+
+        let ctx = Context::<X86_64>::new(ParsedArgs::default());
+        let mut names = StringTableBuilder::new();
+        let (entries, off_map) = collect_obj_file_checksums(&obj, &ctx, &mut names);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].checksum_len, 32);
+        let id0 = resolve_file_id(&off_map, 0, 0).unwrap();
+        let id1 = resolve_file_id(&off_map, 1, 0).unwrap();
+        assert_ne!(id0, id1);
+        assert_eq!(entries[1].checksum[..4], [0x22, 0x33, 0x44, 0x55]);
+    }
 }
