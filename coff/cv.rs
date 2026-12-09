@@ -344,6 +344,8 @@ pub struct MergedTypes {
     pub ipi: TypeStreamBuilder,
     /// Per object index -> local type index table (`0x1000..` indexed by `ti - 0x1000`).
     pub obj_maps: Vec<Vec<MappedTi>>,
+    /// Per `/Zi` object index -> separate IPI (Stream 4) ID map (`0x1000..` indexed by `id - 0x1000`).
+    pub obj_ipi_maps: Vec<Vec<MappedTi>>,
     /// Maps IPI `LF_FUNC_ID` / `LF_MFUNC_ID` global TI -> TPI `LF_PROCEDURE` / `LF_MFUNCTION` global TI.
     pub func_id_to_type: HashMap<u32, u32>,
     /// Global UDT `(name, global_tpi_ti)` entries for GSI `S_UDT` emission.
@@ -362,6 +364,20 @@ impl MergedTypes {
             .copied()
             .unwrap_or(MappedTi { is_ipi: false, ti })
     }
+
+    #[inline]
+    pub fn map_local_id(&self, obj_idx: usize, id: u32) -> MappedTi {
+        if id < FIRST_NON_PRIM_TI {
+            return MappedTi { is_ipi: true, ti: id };
+        }
+        if let Some(ipi_map) = self.obj_ipi_maps.get(obj_idx).filter(|m| !m.is_empty()) {
+            return ipi_map
+                .get((id - FIRST_NON_PRIM_TI) as usize)
+                .copied()
+                .unwrap_or(MappedTi { is_ipi: true, ti: id });
+        }
+        self.map_local_ti(obj_idx, id)
+    }
 }
 
 /// Parses and deduplicates all `.debug$T` / `.debug$P` / `.debug$H` sections across `ctx.objs`.
@@ -374,15 +390,19 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
 
     // Cache for `.debug$H` global hashes (8-byte SHA1 prefix -> canonical MappedTi)
     let mut ghash_cache: HashMap<[u8; 8], MappedTi> = HashMap::new();
-    // Cache for loaded `/Zi` Type Server PDBs keyed by `(guid, age)`
-    let mut typeserver_cache: HashMap<([u8; 16], u32), Vec<MappedTi>> = HashMap::new();
+    // Cache for loaded `/Zi` Type Server PDBs keyed by `(guid, age)` -> `(tpi_map, ipi_map)`
+    let mut typeserver_cache: HashMap<([u8; 16], u32), (Vec<MappedTi>, Vec<MappedTi>)> =
+        HashMap::new();
     // Cache for `.debug$P` PCH streams keyed by `(signature, name)`
     let mut pch_cache: HashMap<u32, Vec<MappedTi>> = HashMap::new();
 
     // First pass: collect any `.debug$P` (PCH) sections if present so objects referencing LF_PRECOMP find them
     for obj in &ctx.objs {
         for sec in &obj.sections {
-            if sec.name == b".debug$P" && sec.data.len() >= 4 {
+            if sec.name == b".debug$P"
+                && sec.data.len() >= 4
+                && read_ul32(&sec.data[0..4]) == CV_SIGNATURE_C13
+            {
                 let (_, mut sig_opt) = (sec.data, None::<u32>);
                 if let Some(last) = scan_last_record(&sec.data[4..])
                     && read_ul16(&last[2..4]) == LF_ENDPRECOMP
@@ -412,6 +432,7 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
     }
 
     let mut obj_maps = vec![Vec::new(); ctx.objs.len()];
+    let mut obj_ipi_maps = vec![Vec::new(); ctx.objs.len()];
     for (obj_idx, obj) in ctx.objs.iter().enumerate() {
         let mut debug_t: &[u8] = &[];
         let mut debug_h: &[u8] = &[];
@@ -436,8 +457,9 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
                 let sig: [u8; 16] = first_rec[4..20].try_into().unwrap();
                 let age = read_ul32(&first_rec[20..24]);
                 let pdb_name = String::from_utf8_lossy(cstr_at(first_rec, 24)).into_owned();
-                if let Some(ts_map) = typeserver_cache.get(&(sig, age)) {
-                    *map = ts_map.clone();
+                if let Some((ts_tpi, ts_ipi)) = typeserver_cache.get(&(sig, age)) {
+                    *map = ts_tpi.clone();
+                    obj_ipi_maps[obj_idx] = ts_ipi.clone();
                 } else {
                     let loaded = load_typeserver_pdb(
                         &pdb_name,
@@ -451,12 +473,13 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
                         &mut seen_udts,
                     );
                     typeserver_cache.insert((sig, age), loaded.clone());
-                    *map = loaded;
+                    *map = loaded.0;
+                    obj_ipi_maps[obj_idx] = loaded.1;
                 }
                 if !rest.is_empty() {
                     merge_record_stream(
                         rest,
-                        ghashes,
+                        ghashes.map(|g| g.get(1..).unwrap_or(&[])),
                         map,
                         &mut tpi,
                         &mut ipi,
@@ -504,6 +527,7 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
         tpi,
         ipi,
         obj_maps,
+        obj_ipi_maps,
         func_id_to_type,
         udt_records,
     }
@@ -576,7 +600,6 @@ fn merge_record_stream(
 
         let kind = read_ul16(&rec[2..4]);
         if kind == LF_ENDPRECOMP {
-            local_map.push(MappedTi::default());
             continue;
         }
 
@@ -831,7 +854,7 @@ fn load_typeserver_pdb(
     func_id_to_type: &mut HashMap<u32, u32>,
     udt_records: &mut Vec<(Vec<u8>, u32)>,
     seen_udts: &mut HashMap<Vec<u8>, u32>,
-) -> Vec<MappedTi> {
+) -> (Vec<MappedTi>, Vec<MappedTi>) {
     let candidate = if Path::new(pdb_name).is_absolute() {
         Path::new(pdb_name).to_path_buf()
     } else if let Some(dir) = obj_path.parent() {
@@ -840,10 +863,10 @@ fn load_typeserver_pdb(
         Path::new(pdb_name).to_path_buf()
     };
     let Ok(bytes) = std::fs::read(&candidate).or_else(|_| std::fs::read(pdb_name)) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let Ok(msf) = MsfFile::parse(&bytes) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     // Verify PDB Info (Stream 1) GUID if present
     if let Some(info) = msf.read_stream(1)
@@ -851,7 +874,7 @@ fn load_typeserver_pdb(
     {
         let guid: [u8; 16] = info[12..28].try_into().unwrap();
         if guid != expected_sig {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
     }
 
@@ -876,10 +899,10 @@ fn load_typeserver_pdb(
             );
         }
     }
+    let mut ipi_map = Vec::new();
     if let Some(ipi_stream) = msf.read_stream(4)
         && ipi_stream.len() >= 56
     {
-        let mut ipi_map = Vec::new();
         let hdr_size = read_ul32(&ipi_stream[4..8]) as usize;
         let rec_bytes_len = read_ul32(&ipi_stream[16..20]) as usize;
         if let Some(recs) = ipi_stream.get(hdr_size..hdr_size.saturating_add(rec_bytes_len)) {
@@ -919,7 +942,7 @@ fn load_typeserver_pdb(
             }
         }
     }
-    tpi_map
+    (tpi_map, ipi_map)
 }
 
 #[cfg(test)]
@@ -1036,5 +1059,46 @@ mod tests {
         remap_type_record(&mut vec_rec, &map);
         assert_eq!(read_ul32(&vec_rec[4..8]), 0x2000);
         assert_eq!(read_ul32(&vec_rec[8..12]), 0x1005);
+    }
+
+    #[test]
+    fn pch_endprecomp_does_not_shift_and_zi_separates_ipi_map() {
+        let mut pch_stream = Vec::new();
+        // 0x1000: LF_ARGLIST (0 args)
+        pch_stream.extend_from_slice(&[0x06, 0x00, 0x01, 0x12, 0, 0, 0, 0]);
+        // LF_ENDPRECOMP (0x0014): sig=0x11223344
+        pch_stream.extend_from_slice(&[0x06, 0x00, 0x14, 0x00, 0x44, 0x33, 0x22, 0x11]);
+
+        let mut tpi = TypeStreamBuilder::new();
+        let mut ipi = TypeStreamBuilder::new();
+        let mut func_id_to_type = HashMap::new();
+        let mut udts = Vec::new();
+        let mut seen = HashMap::new();
+        let mut gcache = HashMap::new();
+        let mut pch_map = Vec::new();
+        merge_record_stream(
+            &pch_stream,
+            None,
+            &mut pch_map,
+            &mut tpi,
+            &mut ipi,
+            &mut func_id_to_type,
+            &mut udts,
+            &mut seen,
+            &mut gcache,
+        );
+        assert_eq!(pch_map.len(), 1);
+        assert_eq!(pch_map[0].ti, 0x1000);
+
+        let merged = MergedTypes {
+            tpi: TypeStreamBuilder::new(),
+            ipi: TypeStreamBuilder::new(),
+            obj_maps: vec![vec![MappedTi { is_ipi: false, ti: 0x1005 }]],
+            obj_ipi_maps: vec![vec![MappedTi { is_ipi: true, ti: 0x2009 }]],
+            func_id_to_type: HashMap::new(),
+            udt_records: Vec::new(),
+        };
+        assert_eq!(merged.map_local_ti(0, 0x1000).ti, 0x1005);
+        assert_eq!(merged.map_local_id(0, 0x1000).ti, 0x2009);
     }
 }

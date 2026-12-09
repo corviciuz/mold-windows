@@ -815,7 +815,7 @@ fn rewrite_sym_subsection<E: Target>(
                 write_ul16(&mut rec_buf[2..4], lowered);
                 if rec_buf.len() >= 32 {
                     let old_id = read_ul32(&rec_buf[28..32]);
-                    let m = merged.map_local_ti(obj_idx, old_id);
+                    let m = merged.map_local_id(obj_idx, old_id);
                     let proc_tpi = if m.is_ipi {
                         merged.func_id_to_type.get(&m.ti).copied().unwrap_or(0)
                     } else {
@@ -852,7 +852,11 @@ fn rewrite_sym_subsection<E: Target>(
             S_LOCAL | S_BUILDINFO | S_CONSTANT | S_UDT => {
                 if rec_buf.len() >= 8 {
                     let old_ti = read_ul32(&rec_buf[4..8]);
-                    let new_ti = merged.map_local_ti(obj_idx, old_ti).ti;
+                    let new_ti = if raw_kind == S_BUILDINFO {
+                        merged.map_local_id(obj_idx, old_ti).ti
+                    } else {
+                        merged.map_local_ti(obj_idx, old_ti).ti
+                    };
                     write_ul32(&mut rec_buf[4..8], new_ti);
                     if raw_kind == S_UDT {
                         let name = cstr_at(&rec_buf, 8).to_vec();
@@ -893,7 +897,7 @@ fn rewrite_sym_subsection<E: Target>(
             S_INLINESITE => {
                 if rec_buf.len() >= 16 {
                     let old_id = read_ul32(&rec_buf[12..16]);
-                    let new_id = merged.map_local_ti(obj_idx, old_id).ti;
+                    let new_id = merged.map_local_id(obj_idx, old_id).ti;
                     write_ul32(&mut rec_buf[12..16], new_id);
                 }
             }
@@ -988,7 +992,7 @@ fn rewrite_inlinee_lines_subsection(
     let mut pos = 4usize;
     while pos + 12 <= buf.len() {
         let old_inlinee = read_ul32(&buf[pos..pos + 4]);
-        let new_inlinee = merged.map_local_ti(obj_idx, old_inlinee).ti;
+        let new_inlinee = merged.map_local_id(obj_idx, old_inlinee).ti;
         write_ul32(&mut buf[pos..pos + 4], new_inlinee);
         let old_fid = read_ul32(&buf[pos + 4..pos + 8]);
         if let Some(&new_fid) = file_off_map.get(&old_fid) {
