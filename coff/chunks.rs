@@ -71,7 +71,7 @@ pub fn build_idata<E: Target>(ctx: &mut Context<E>, idata_rva: u32) {
     let n_dlls = by_dll.len();
     let idt_size = (n_dlls + 1) * size_of::<ImportDescriptor>();
     let total_entries: usize = by_dll.values().map(|v| v.len() + 1).sum();
-    let ilt_offset = idt_size;
+    let ilt_offset = align_to(idt_size as u64, slot_sz as u64) as usize;
     let ilt_size = total_entries * slot_sz;
     let iat_offset = ilt_offset + ilt_size;
     let iat_size = total_entries * slot_sz;
@@ -734,4 +734,49 @@ pub fn write_pe_checksum(buf: &mut [u8]) {
     sum = (sum & 0xFFFF) + (sum >> 16);
     let checksum = (sum as u32).wrapping_add(buf.len() as u32);
     write_ul32(&mut buf[CHECKSUM_FILE_OFFSET..CHECKSUM_FILE_OFFSET + 4], checksum);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arm64::Arm64;
+    use crate::cmdline::ParsedArgs;
+    use crate::input_files::ImportMember;
+    use crate::pe::{IMPORT_CODE, IMPORT_NAME};
+    use crate::symbol::{FileId, SymbolKind};
+    use std::path::PathBuf;
+
+    #[test]
+    fn aligns_64bit_idata_iat_for_even_dll_count() {
+        let mut ctx = Context::<Arm64>::new(ParsedArgs::default());
+        for (idx, (dll, name)) in [("a.dll", "fn_a"), ("b.dll", "fn_b")].into_iter().enumerate() {
+            let sym_name = Vec::leak(name.as_bytes().to_vec());
+            let imp_name = Vec::leak(format!("__imp_{name}").into_bytes());
+            let sym_id = ctx.symbols.get_or_intern(sym_name);
+            let imp_sym_id = ctx.symbols.get_or_intern(imp_name);
+            ctx.symbols.syms[imp_sym_id as usize].kind = SymbolKind::ImportSlot;
+            ctx.symbols.syms[imp_sym_id as usize].file = Some(FileId::Import(idx as u32));
+            ctx.imports.push(ImportMember {
+                name: PathBuf::from(dll),
+                symbol_name: sym_name,
+                imp_name,
+                dll_name: Vec::leak(dll.as_bytes().to_vec()),
+                import_name: sym_name,
+                import_type: IMPORT_CODE,
+                name_type: IMPORT_NAME,
+                ordinal_or_hint: 0,
+                sym_id: Some(sym_id),
+                imp_sym_id,
+                iat_rva: 0,
+                thunk_rva: 0,
+                needs_thunk: true,
+                is_delay: false,
+            });
+        }
+
+        build_idata(&mut ctx, 0x3000);
+        assert_eq!(ctx.idata.iat_rva % 8, 0);
+        assert_eq!(ctx.imports[0].iat_rva % 8, 0);
+        assert_eq!(ctx.imports[1].iat_rva % 8, 0);
+    }
 }
