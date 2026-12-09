@@ -257,7 +257,15 @@ pub fn parse_args(args: &[Cow<'_, OsStr>]) -> ParsedArgs {
             whole_archive = false;
         } else if k == "-e" || k == "-entry" {
             parsed.entry = Some(next_arg(args, &mut i, s).into_owned());
-        } else if let Some(v) = k.strip_prefix("-e").filter(|_| s.starts_with("-e") && !s.starts_with("-entry") && !s.starts_with("-enable") && !s.starts_with("-exclude") && !s.starts_with("-export") && !s.starts_with("-error")) {
+        } else if let Some(v) = k.strip_prefix("-e").filter(|_| {
+            s.starts_with("-e")
+                && !matches!(k, "-end-group" | "-eh-frame-hdr")
+                && !s.starts_with("-entry")
+                && !s.starts_with("-enable")
+                && !s.starts_with("-exclude")
+                && !s.starts_with("-export")
+                && !s.starts_with("-error")
+        }) {
             parsed.entry = Some(v.to_owned());
         } else if let Some(v) = k.strip_prefix("-entry=") {
             parsed.entry = Some(v.to_owned());
@@ -406,14 +414,12 @@ pub fn parse_args(args: &[Cow<'_, OsStr>]) -> ParsedArgs {
             "-rpath"
                 | "-rpath-link"
                 | "-soname"
-                | "-h"
                 | "-z"
                 | "-Map"
                 | "-sysroot"
                 | "-plugin"
                 | "-plugin-opt"
                 | "-threads"
-                | "-build-id"
                 | "-major-os-version"
                 | "-minor-os-version"
                 | "-major-image-version"
@@ -656,7 +662,12 @@ mod tests {
         let pe32 = parse_args(&to_args(&["ld", "--fat-lto-objects", "--no-fat-lto-objects", "-m", "i386pe", "a.o"]));
         assert_eq!(pe32.machine, "i386");
         assert!(!pe32.fat_lto_objects);
-        let pe_arm = parse_args(&to_args(&["ld", "-m", "arm64pe", "a.o"]));
+        let pe_arm = parse_args(&to_args(&[
+            "ld", "-m", "arm64pe", "--start-group", "a.o", "-end-group", "-build-id", "-eh-frame-hdr", "b.o",
+        ]));
+        assert_eq!(pe_arm.machine, "arm64");
+        assert!(pe_arm.entry.is_none());
+        assert_eq!(pe_arm.inputs, vec![PathBuf::from("a.o"), PathBuf::from("b.o")]);
         assert_eq!(pe_arm.machine, "arm64");
         let _ = std::fs::remove_dir_all(&dir);
     }
