@@ -289,17 +289,20 @@ pub fn replace_file(tmp: &Path, dest: &Path) -> io::Result<()> {
     let err = io::Error::last_os_error();
     let backup = dest.with_extension(format!("mold-old-{}", std::process::id()));
     let backup_w = to_wide_nul(&backup);
-    if unsafe { MoveFileExW(dest_w.as_ptr(), backup_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) } != 0
-        && unsafe {
+    if unsafe { MoveFileExW(dest_w.as_ptr(), backup_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) } != 0 {
+        if unsafe {
             MoveFileExW(
                 tmp_w.as_ptr(),
                 dest_w.as_ptr(),
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
             )
         } != 0
-    {
-        let _ = std::fs::remove_file(&backup);
-        return Ok(());
+        {
+            let _ = std::fs::remove_file(&backup);
+            return Ok(());
+        }
+        // Restore original `dest` if moving `tmp` into place failed after backup.
+        unsafe { MoveFileExW(backup_w.as_ptr(), dest_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
     }
     Err(err)
 }

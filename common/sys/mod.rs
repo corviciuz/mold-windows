@@ -49,6 +49,10 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), b"new-contents");
         assert!(!tmp.exists());
 
+        // Missing `tmp` must fail without deleting or renaming existing `dst`.
+        assert!(replace_file(&dir.join("missing.tmp"), &dst).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"new-contents");
+
         let _ = fs::remove_dir_all(&dir);
     }
 
