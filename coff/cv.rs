@@ -282,6 +282,9 @@ pub fn compute_tpi_hash(rec: &[u8]) -> u32 {
         return 0;
     }
     let kind = read_ul16(&rec[2..4]);
+    if (kind == LF_UDT_SRC_LINE || kind == LF_UDT_MOD_SRC_LINE) && rec.len() >= 8 {
+        return cv_hash_string_v1(&rec[4..8]);
+    }
     if let Some(name) = udt_hash_name(kind, &rec[4..]) {
         return cv_hash_string_v1(name);
     }
@@ -322,17 +325,7 @@ fn udt_hash_name(kind: u16, payload: &[u8]) -> Option<&[u8]> {
         name_off_hint + num_len
     };
     let name = cstr_at(payload, name_start);
-    if is_anon_udt_name(name) {
-        return None;
-    }
-    if (props & CV_PROP_HAS_UNIQUE_NAME) != 0 {
-        let uniq_off = name_start + name.len() + 1;
-        let uniq = cstr_at(payload, uniq_off);
-        if !uniq.is_empty() {
-            return Some(uniq);
-        }
-    }
-    if (props & CV_PROP_SCOPED) != 0 {
+    if (props & CV_PROP_SCOPED) != 0 || is_anon_udt_name(name) {
         return None;
     }
     Some(name)

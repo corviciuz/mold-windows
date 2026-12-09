@@ -18,6 +18,7 @@ pub mod lto;
 pub mod mingw;
 pub mod msf;
 pub mod passes;
+pub mod pdb;
 pub mod pe;
 pub mod reader;
 pub mod rsrc;

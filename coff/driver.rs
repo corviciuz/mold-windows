@@ -140,6 +140,11 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     passes::write_output(&ctx);
     mold_common::error::checkpoint();
 
+    if ctx.wants_pdb() {
+        crate::pdb::write_pdb(&ctx);
+        mold_common::error::checkpoint();
+    }
+
     if ctx.args.dll
         && !ctx.args.no_implib
         && (ctx.args.implib.is_some()

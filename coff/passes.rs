@@ -221,7 +221,10 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
                 || !ctx.guard.longjmp.is_empty()
                 || !ctx.guard.iat.is_empty()
                 || !ctx.guard.ehcont.is_empty()));
-    let has_debug_dir = ctx.args.cet_compat || ctx.args.brepro;
+    let has_debug_dir = ctx.args.cet_compat || ctx.args.brepro || ctx.wants_pdb();
+    if ctx.wants_pdb() {
+        crate::pdb::init_debug_layout(ctx);
+    }
     let need_rdata = need_mingw_rdata || has_delay || has_guard_tables || has_debug_dir;
     if need_rdata {
         ensure_osec(
@@ -462,10 +465,17 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
             has_init = true;
             init_off = align_to(init_off, 4);
             ctx.debug.dir_off = init_off as u32;
-            let n_entries = usize::from(ctx.args.cet_compat) + usize::from(ctx.args.brepro);
+            let n_entries = usize::from(ctx.wants_pdb())
+                + usize::from(ctx.args.cet_compat)
+                + usize::from(ctx.args.brepro);
+            let rsds_payload = if ctx.wants_pdb() {
+                align_to(24 + ctx.debug.rsds_path.len() as u64 + 1, 4) as usize
+            } else {
+                0
+            };
             let ex_payload = if ctx.args.cet_compat { 4 } else { 0 };
             ctx.debug.dir_size = (n_entries * size_of::<DebugDirectoryEntry>()) as u32;
-            init_off += (n_entries * size_of::<DebugDirectoryEntry>() + ex_payload) as u64;
+            init_off += (n_entries * size_of::<DebugDirectoryEntry>() + rsds_payload + ex_payload) as u64;
         }
 
         if osec.name == b".data" && has_delay {
@@ -1325,13 +1335,42 @@ fn build_debug_directory<E: Target>(ctx: &mut Context<E>) {
     let Some(rdata) = ctx.output_sections.iter().find(|o| o.name == b".rdata") else {
         return;
     };
-    let n_entries = usize::from(ctx.args.cet_compat) + usize::from(ctx.args.brepro);
+    let n_entries = usize::from(ctx.wants_pdb())
+        + usize::from(ctx.args.cet_compat)
+        + usize::from(ctx.args.brepro);
     if n_entries == 0 {
         return;
     }
     let dir_sz = n_entries * size_of::<DebugDirectoryEntry>();
     let mut bytes = vec![0u8; dir_sz];
     let mut idx = 0usize;
+
+    if ctx.wants_pdb() {
+        let payload_off = ctx.debug.dir_off + bytes.len() as u32;
+        let payload_start = bytes.len();
+        bytes.extend_from_slice(b"RSDS");
+        bytes.extend_from_slice(&ctx.debug.pdb_guid);
+        bytes.extend_from_slice(&ctx.debug.pdb_age.to_le_bytes());
+        bytes.extend_from_slice(&ctx.debug.rsds_path);
+        bytes.push(0);
+        while (bytes.len() - payload_start) % 4 != 0 {
+            bytes.push(0);
+        }
+        let payload_len = (bytes.len() - payload_start) as u32;
+        let entry = DebugDirectoryEntry {
+            characteristics: U32::new(0),
+            time_date_stamp: U32::new(ctx.args.timestamp),
+            major_version: U16::new(0),
+            minor_version: U16::new(0),
+            debug_type: U32::new(IMAGE_DEBUG_TYPE_CODEVIEW),
+            size_of_data: U32::new(payload_len),
+            address_of_raw_data: U32::new(rdata.rva + payload_off),
+            pointer_to_raw_data: U32::new(rdata.file_off + payload_off),
+        };
+        let off = idx * size_of::<DebugDirectoryEntry>();
+        entry.write(&mut bytes[off..off + size_of::<DebugDirectoryEntry>()]);
+        idx += 1;
+    }
 
     if ctx.args.cet_compat {
         let payload_off = ctx.debug.dir_off + bytes.len() as u32;

@@ -1,0 +1,1724 @@
+//! Full Windows PDB v7 generator (DBI, TPI/IPI hashes, GSI/PSI publics & globals,
+//! `/names`, parallel `.debug$S` rewriter, `* Linker *` module, `/PDBSTRIPPED:`).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use mold_common::bytes::cstr_at;
+use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
+use mold_common::parallel::rayon::prelude::*;
+
+use crate::arch::Target;
+use crate::context::Context;
+use crate::cv::{
+    self, CV_SIGNATURE_C13, MergedTypes, TPI_NUM_HASH_BUCKETS, TypeStreamBuilder,
+    cv_hash_string_v1, cv_numeric_len, raw_crc32,
+};
+use crate::input_files::{ObjectFile, RelocTarget};
+use crate::msf::write_msf;
+use crate::pe::*;
+use crate::symbol::{FileId, SymbolKind};
+
+// Stream indices (matching canonical Microsoft / LLD layout)
+const STREAM_LINK_INFO: usize = 5;
+const STREAM_GSI: usize = 6;
+const STREAM_PSI: usize = 7;
+const STREAM_SYM_RECS: usize = 8;
+const STREAM_TPI_HASH: usize = 9;
+const STREAM_SEC_HDR: usize = 10;
+const STREAM_NAMES: usize = 11;
+const STREAM_IPI_HASH: usize = 12;
+const FIRST_MOD_STREAM: usize = 13;
+
+// PDB stream / header signatures
+const PDB_STREAM_VERSION_VC70: u32 = 2000_0404;
+const PDB_FEATURE_VC140: u32 = 2014_0508;
+const DBI_STREAM_VER_SIG: u32 = 0xFFFF_FFFF;
+const DBI_STREAM_VERSION_V70: u32 = 1999_0903;
+const DBI_SC_VER60: u32 = 0xF12E_BA2D;
+const TPI_STREAM_VERSION_V80: u32 = 2004_0203;
+const GSI_HASH_HDR_SIG: u32 = 0xFFFF_FFFF;
+const GSI_HASH_HDR_VER: u32 = 0xF12F_091A;
+const IPHR_HASH: usize = 4096;
+const NAMES_SIG: u32 = 0xEFFE_EFFE;
+
+// C13 Subsection IDs
+const DEBUG_S_SYMBOLS: u32 = 0xF1;
+const DEBUG_S_LINES: u32 = 0xF2;
+const DEBUG_S_STRINGTABLE: u32 = 0xF3;
+const DEBUG_S_FILECHKSMS: u32 = 0xF4;
+const DEBUG_S_INLINEELINES: u32 = 0xF5;
+
+// CodeView Symbol Record Kinds (`S_*`)
+const S_END: u16 = 0x0006;
+const S_OBJNAME: u16 = 0x1101;
+const S_THUNK32: u16 = 0x1102;
+const S_BLOCK32: u16 = 0x1103;
+const S_WITH32: u16 = 0x1104;
+const S_LABEL32: u16 = 0x1105;
+const S_CONSTANT: u16 = 0x1107;
+const S_UDT: u16 = 0x1108;
+const S_BPREL32: u16 = 0x110B;
+const S_LDATA32: u16 = 0x110C;
+const S_GDATA32: u16 = 0x110D;
+const S_PUB32: u16 = 0x110E;
+const S_LPROC32: u16 = 0x110F;
+const S_GPROC32: u16 = 0x1110;
+const S_REGREL32: u16 = 0x1111;
+const S_LTHREAD32: u16 = 0x1112;
+const S_GTHREAD32: u16 = 0x1113;
+const S_PROCREF: u16 = 0x1125;
+const S_LPROCREF: u16 = 0x1127;
+const S_SEPCODE: u16 = 0x1132;
+const S_SECTION: u16 = 0x1136;
+const S_COFFGROUP: u16 = 0x1137;
+const S_CALLSITEINFO: u16 = 0x1139;
+const S_COMPILE3: u16 = 0x113C;
+const S_ENVBLOCK: u16 = 0x113D;
+const S_LOCAL: u16 = 0x113E;
+const S_LPROC32_ID: u16 = 0x1146;
+const S_GPROC32_ID: u16 = 0x1147;
+const S_BUILDINFO: u16 = 0x114C;
+const S_INLINESITE: u16 = 0x114D;
+const S_INLINESITE_END: u16 = 0x114E;
+const S_PROC_ID_END: u16 = 0x114F;
+const S_FILESTATIC: u16 = 0x1153;
+const S_LPROC32_DPC: u16 = 0x1155;
+const S_LPROC32_DPC_ID: u16 = 0x1156;
+const S_HEAPALLOCSITE: u16 = 0x115E;
+
+/// Resolves PDB output path and initializes `ctx.debug.pdb_guid`, `pdb_age`, and `rsds_path`
+/// before PE `.rdata` layout reserves space for the `RSDS` entry.
+pub fn init_debug_layout<E: Target>(ctx: &mut Context<E>) {
+    let pdb_path = resolve_pdb_path(ctx);
+    let abs_pdb = std::fs::canonicalize(&pdb_path).unwrap_or_else(|_| {
+        if pdb_path.is_absolute() {
+            pdb_path.clone()
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(&pdb_path)
+        } else {
+            pdb_path.clone()
+        }
+    });
+    // Strip Windows verbatim prefix `\\?\` so debuggers / RSDS consumers see normal paths
+    let clean_pdb = strip_verbatim_prefix(&abs_pdb.to_string_lossy());
+
+    let rsds = if let Some(alt) = &ctx.args.pdb_alt_path {
+        let s = alt.to_string_lossy();
+        if s.contains("%_PDB%") {
+            let fname = pdb_path
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_else(|| clean_pdb.clone());
+            s.replace("%_PDB%", &fname)
+        } else {
+            s.into_owned()
+        }
+    } else {
+        clean_pdb
+    };
+
+    ctx.debug.rsds_path = rsds.into_bytes();
+    ctx.debug.pdb_age = 1;
+    ctx.debug.pdb_guid = compute_pdb_guid(ctx);
+}
+
+pub fn resolve_pdb_path<E: Target>(ctx: &Context<E>) -> PathBuf {
+    if let Some(p) = &ctx.args.pdb_path {
+        return p.clone();
+    }
+    ctx.resolved_output_path().with_extension("pdb")
+}
+
+fn strip_verbatim_prefix(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        s.to_owned()
+    }
+}
+
+fn compute_pdb_guid<E: Target>(ctx: &Context<E>) -> [u8; 16] {
+    let mut h1: u64 = 0x6c62_272e_07bb_0142 ^ u64::from(ctx.args.timestamp);
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15 ^ (ctx.objs.len() as u64);
+
+    let mix = |acc: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *acc = acc.wrapping_mul(0x1000_0000_01b3).wrapping_add(u64::from(b));
+            *acc ^= *acc >> 31;
+        }
+    };
+
+    if ctx.args.brepro {
+        // Deterministic hash over input section lengths & checksums + machine/image_base
+        mix(&mut h1, ctx.args.machine.as_bytes());
+        mix(&mut h2, &ctx.image_base.to_le_bytes());
+        for obj in &ctx.objs {
+            mix(&mut h1, &obj.sections.len().to_le_bytes());
+            for sec in &obj.sections {
+                if sec.live {
+                    mix(&mut h1, &sec.raw_size.to_le_bytes());
+                    mix(&mut h2, &raw_crc32(sec.data).to_le_bytes());
+                }
+            }
+        }
+    } else {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        mix(&mut h1, &now.to_le_bytes());
+        mix(&mut h2, &std::process::id().to_le_bytes());
+        mix(&mut h1, &ctx.debug.rsds_path);
+    }
+
+    let mut guid = [0u8; 16];
+    guid[0..8].copy_from_slice(&h1.to_le_bytes());
+    guid[8..16].copy_from_slice(&h2.to_le_bytes());
+    guid[6] = (guid[6] & 0x0F) | 0x40;
+    guid[8] = (guid[8] & 0x3F) | 0x80;
+    guid
+}
+
+/// Generates the full `.pdb` (and optional `/PDBSTRIPPED:` `.pdb`) after linking.
+pub fn write_pdb<E: Target>(ctx: &Context<E>) {
+    let _t = ctx.timer("write_pdb");
+    let pdb_path = resolve_pdb_path(ctx);
+    let abs_pdb = std::fs::canonicalize(&pdb_path).unwrap_or_else(|_| {
+        if pdb_path.is_absolute() {
+            pdb_path.clone()
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(&pdb_path)
+        } else {
+            pdb_path.clone()
+        }
+    });
+    let pdb_display = strip_verbatim_prefix(&abs_pdb.to_string_lossy());
+
+    // 1. Merge `.debug$T` / `.debug$H` / `.debug$P` / TypeServers into global TPI & IPI
+    let merged = cv::merge_all_types(ctx);
+
+    // 2. Build `/names` string table (interning PDB path first at offset 1 just like LLD)
+    let mut names = StringTableBuilder::new();
+    let pdb_ni = names.intern(pdb_display.as_bytes());
+    let mut mod_file_tables: Vec<Vec<FileChecksumEntry>> = Vec::with_capacity(ctx.objs.len());
+    let mut mod_file_maps: Vec<HashMap<u32, u32>> = Vec::with_capacity(ctx.objs.len());
+
+    for obj in &ctx.objs {
+        let (entries, off_map) = collect_obj_file_checksums(obj, ctx, &mut names);
+        mod_file_tables.push(entries);
+        mod_file_maps.push(off_map);
+    }
+
+    // 3. Rewrite all module `.debug$S` streams in parallel
+    let rewritten_mods: Vec<RewrittenModule> = ctx
+        .objs
+        .par_iter()
+        .enumerate()
+        .map(|(obj_idx, obj)| {
+            rewrite_module_debug_s(
+                ctx,
+                obj_idx,
+                obj,
+                &merged,
+                &mod_file_tables[obj_idx],
+                &mod_file_maps[obj_idx],
+            )
+        })
+        .collect();
+
+    // 4. Collect `* Linker *` module stream + section headers + section contributions + section map
+    let linker_mod_stream = build_linker_module_stream(ctx, &pdb_display);
+    let sec_hdr_stream = build_section_headers_stream(ctx);
+    let sec_map_bytes = build_section_map(ctx);
+    let sec_contribs_bytes = build_section_contribs(ctx);
+
+    // 5. Assemble Symbol Records (Stream 8), GSI Globals (Stream 6), PSI Publics + AddrMap (Stream 7)
+    let (sym_recs_stream, gsi_stream, psi_stream, stripped_sym_recs, stripped_psi) =
+        build_globals_and_publics(ctx, &merged, &rewritten_mods);
+
+    // 6. Build TPI & IPI streams + their hash streams
+    let tpi_stream = serialize_type_stream(&merged.tpi, STREAM_TPI_HASH as u16);
+    let ipi_stream = serialize_type_stream(&merged.ipi, STREAM_IPI_HASH as u16);
+    let tpi_hash_stream = serialize_tpi_hash_stream(&merged.tpi);
+    let ipi_hash_stream = serialize_tpi_hash_stream(&merged.ipi);
+
+    // 7. Build DBI stream + `/names` + PDB Info stream
+    let ec_substream = {
+        let mut ec = StringTableBuilder::new();
+        ec.intern(pdb_display.as_bytes());
+        ec.finish()
+    };
+    let mut mod_streams: Vec<Vec<u8>> = Vec::with_capacity(rewritten_mods.len() + 1);
+    for m in &rewritten_mods {
+        mod_streams.push(m.bytes.clone());
+    }
+    let linker_sym_len = linker_mod_stream.len() as u32 - 4;
+    let _ = linker_sym_len;
+    let linker_bytes = {
+        let mut v = linker_mod_stream;
+        v.extend_from_slice(&0u32.to_le_bytes()); // GlobalRefs size = 0
+        v
+    };
+    mod_streams.push(linker_bytes);
+
+    let dbi_stream = build_dbi_stream(
+        ctx,
+        &rewritten_mods,
+        mod_streams.len(),
+        pdb_ni,
+        mod_streams.last().unwrap().len() as u32 - 4,
+        &sec_contribs_bytes,
+        &sec_map_bytes,
+        &mod_file_tables,
+        &names,
+        &ec_substream,
+        false,
+    );
+
+    let names_stream = names.finish();
+    let pdb_info_stream = build_pdb_info_stream(
+        ctx.debug.pdb_guid,
+        ctx.debug.pdb_age,
+        &[(b"/LinkInfo", STREAM_LINK_INFO as u32), (b"/names", STREAM_NAMES as u32)],
+    );
+
+    let mut streams: Vec<Vec<u8>> = vec![
+        Vec::new(),      // 0: Old MSF Dir
+        pdb_info_stream, // 1: PDB Info
+        tpi_stream,      // 2: TPI
+        dbi_stream,      // 3: DBI
+        ipi_stream,      // 4: IPI
+        Vec::new(),      // 5: /LinkInfo
+        gsi_stream,      // 6: GSI Globals
+        psi_stream,      // 7: PSI Publics
+        sym_recs_stream, // 8: Symbol Records
+        tpi_hash_stream, // 9: TPI Hash
+        sec_hdr_stream.clone(), // 10: Section Headers
+        names_stream,    // 11: /names
+        ipi_hash_stream, // 12: IPI Hash
+    ];
+    streams.extend(mod_streams);
+
+    let stream_slices: Vec<Option<&[u8]>> = streams.iter().map(|v| Some(v.as_slice())).collect();
+    write_msf(&pdb_path, &stream_slices);
+
+    // 8. Optional `/PDBSTRIPPED:<path>` public-only PDB
+    if let Some(stripped_path) = &ctx.args.pdb_stripped_path {
+        let empty_tpi = TypeStreamBuilder::new();
+        let empty_ipi = TypeStreamBuilder::new();
+        let empty_names = StringTableBuilder::new();
+        let empty_ec = StringTableBuilder::new().finish();
+        let stripped_dbi = build_dbi_stream(
+            ctx,
+            &[],
+            0,
+            0,
+            0,
+            &[],
+            &sec_map_bytes,
+            &[],
+            &empty_names,
+            &empty_ec,
+            true,
+        );
+        let stripped_info = build_pdb_info_stream(
+            ctx.debug.pdb_guid,
+            ctx.debug.pdb_age,
+            &[(b"/LinkInfo", STREAM_LINK_INFO as u32)],
+        );
+        let stripped_gsi = build_empty_gsi_stream();
+        let s_streams = [
+            Vec::new(),
+            stripped_info,
+            serialize_type_stream(&empty_tpi, STREAM_TPI_HASH as u16),
+            stripped_dbi,
+            serialize_type_stream(&empty_ipi, STREAM_IPI_HASH as u16),
+            Vec::new(),
+            stripped_gsi,
+            stripped_psi,
+            stripped_sym_recs,
+            serialize_tpi_hash_stream(&empty_tpi),
+            sec_hdr_stream,
+            Vec::new(),
+            serialize_tpi_hash_stream(&empty_ipi),
+        ];
+        let slices: Vec<Option<&[u8]>> = s_streams.iter().map(|v| Some(v.as_slice())).collect();
+        write_msf(stripped_path, &slices);
+    }
+}
+
+struct FileChecksumEntry {
+    name_id: u32,
+    checksum_len: u8,
+    checksum_kind: u8,
+    checksum: [u8; 32],
+}
+
+struct StringTableBuilder {
+    buf: Vec<u8>,
+    map: HashMap<Vec<u8>, u32>,
+    strings: Vec<(u32, Vec<u8>)>,
+}
+
+impl StringTableBuilder {
+    fn new() -> Self {
+        Self {
+            buf: vec![0u8],
+            map: HashMap::new(),
+            strings: Vec::new(),
+        }
+    }
+
+    fn intern(&mut self, s: &[u8]) -> u32 {
+        if let Some(&id) = self.map.get(s) {
+            return id;
+        }
+        let id = self.buf.len() as u32;
+        self.buf.extend_from_slice(s);
+        self.buf.push(0);
+        let owned = s.to_vec();
+        self.map.insert(owned.clone(), id);
+        self.strings.push((id, owned));
+        id
+    }
+
+    fn string_at(&self, id: u32) -> &[u8] {
+        cstr_at(&self.buf, id as usize)
+    }
+
+    fn finish(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&NAMES_SIG.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // HashVersion = 1
+        out.extend_from_slice(&(self.buf.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.buf);
+
+        let bucket_count = (self.strings.len() * 2 + 1).next_power_of_two().max(4);
+        let mut buckets = vec![0u32; bucket_count];
+        for (id, s) in &self.strings {
+            let mut slot = (cv_hash_string_v1(s) as usize) % bucket_count;
+            while buckets[slot] != 0 {
+                slot = (slot + 1) % bucket_count;
+            }
+            buckets[slot] = *id;
+        }
+        out.extend_from_slice(&(bucket_count as u32).to_le_bytes());
+        for b in buckets {
+            out.extend_from_slice(&b.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.strings.len() as u32).to_le_bytes());
+        out
+    }
+}
+
+fn normalize_source_path<E: Target>(ctx: &Context<E>, raw: &[u8]) -> Vec<u8> {
+    if ctx.args.pdb_source_paths.is_empty() {
+        return raw.to_vec();
+    }
+    let s = String::from_utf8_lossy(raw);
+    let p = std::path::Path::new(s.as_ref());
+    if p.is_relative() {
+        for base in &ctx.args.pdb_source_paths {
+            let joined = base.join(p);
+            if joined.exists() {
+                return joined.to_string_lossy().into_owned().into_bytes();
+            }
+        }
+    }
+    raw.to_vec()
+}
+
+fn collect_obj_file_checksums<E: Target>(
+    obj: &ObjectFile,
+    ctx: &Context<E>,
+    names: &mut StringTableBuilder,
+) -> (Vec<FileChecksumEntry>, HashMap<u32, u32>) {
+    let mut entries = Vec::new();
+    let mut off_map = HashMap::new();
+    let mut cur_c13_off = 0u32;
+
+    // First find the first DEBUG_S_STRINGTABLE across `.debug$S` sections in this object
+    let mut obj_strtab: &[u8] = &[];
+    for sec in &obj.sections {
+        if sec.name == b".debug$S" && sec.data.len() >= 4 && read_ul32(&sec.data[0..4]) == CV_SIGNATURE_C13 {
+            let mut cur = &sec.data[4..];
+            while cur.len() >= 8 {
+                let stype = read_ul32(&cur[0..4]);
+                let slen = read_ul32(&cur[4..8]) as usize;
+                let Some(body) = cur.get(8..8 + slen) else { break };
+                if stype == DEBUG_S_STRINGTABLE {
+                    obj_strtab = body;
+                    break;
+                }
+                let step = align4(8 + slen);
+                cur = cur.get(step..).unwrap_or(&[]);
+            }
+            if !obj_strtab.is_empty() {
+                break;
+            }
+        }
+    }
+
+    for sec in &obj.sections {
+        if sec.name != b".debug$S" || sec.data.len() < 4 || read_ul32(&sec.data[0..4]) != CV_SIGNATURE_C13 {
+            continue;
+        }
+        let mut cur = &sec.data[4..];
+        while cur.len() >= 8 {
+            let stype = read_ul32(&cur[0..4]);
+            let slen = read_ul32(&cur[4..8]) as usize;
+            let Some(body) = cur.get(8..8 + slen) else { break };
+            if stype == DEBUG_S_FILECHKSMS {
+                let mut pos = 0usize;
+                while pos + 6 <= body.len() {
+                    let str_off = read_ul32(&body[pos..pos + 4]) as usize;
+                    let c_len = body[pos + 4];
+                    let c_kind = body[pos + 5];
+                    let mut csum = [0u8; 32];
+                    let copy_len = usize::from(c_len).min(32);
+                    if pos + 6 + copy_len > body.len() {
+                        break;
+                    }
+                    csum[..copy_len].copy_from_slice(&body[pos + 6..pos + 6 + copy_len]);
+                    let raw_fname = cstr_at(obj_strtab, str_off);
+                    let norm_fname = normalize_source_path(ctx, raw_fname);
+                    let name_id = names.intern(&norm_fname);
+
+                    if !off_map.contains_key(&(pos as u32)) {
+                        off_map.insert(pos as u32, cur_c13_off);
+                        let rec_len = align4(6 + usize::from(c_len)) as u32;
+                        entries.push(FileChecksumEntry {
+                            name_id,
+                            checksum_len: c_len,
+                            checksum_kind: c_kind,
+                            checksum: csum,
+                        });
+                        cur_c13_off += rec_len;
+                    }
+                    pos += align4(6 + usize::from(c_len));
+                }
+            }
+            let step = align4(8 + slen);
+            cur = cur.get(step..).unwrap_or(&[]);
+        }
+    }
+    (entries, off_map)
+}
+
+#[derive(Clone)]
+struct GlobalProcRef {
+    is_global: bool,
+    ib_sym: u32,
+    imod: u16,
+    name: Vec<u8>,
+}
+
+struct RewrittenModule {
+    bytes: Vec<u8>,
+    sym_bytes_len: u32,
+    c13_bytes_len: u32,
+    proc_refs: Vec<GlobalProcRef>,
+    /// Live `S_GDATA32` / `S_GTHREAD32` / `S_CONSTANT` / `S_UDT` raw symbol records to publish in GSI
+    global_syms: Vec<(Vec<u8>, Vec<u8>)>, // (name, record_bytes)
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedTarget {
+    live: bool,
+    seg: u16,
+    off: u32,
+}
+
+fn resolve_reloc_target<E: Target>(
+    ctx: &Context<E>,
+    obj: &ObjectFile,
+    sym_idx: u32,
+) -> ResolvedTarget {
+    let Some(&rt) = obj.reloc_targets.get(sym_idx as usize) else {
+        return ResolvedTarget { live: false, seg: 0, off: 0 };
+    };
+    match rt {
+        RelocTarget::Section { sec_idx, value } => {
+            let mut target_obj = obj;
+            let mut target_sec = &obj.sections[sec_idx as usize];
+            if let Some((fold_o, fold_s)) = target_sec.folded_into {
+                target_obj = &ctx.objs[fold_o as usize];
+                target_sec = &target_obj.sections[fold_s as usize];
+            }
+            if !target_sec.live {
+                return ResolvedTarget { live: false, seg: 0, off: 0 };
+            }
+            let _ = target_obj;
+            let seg = (target_sec.out_sec_idx + 1) as u16;
+            let off = (target_sec.out_offset as u64).wrapping_add(value) as u32;
+            ResolvedTarget { live: true, seg, off }
+        }
+        RelocTarget::Global(gid) => {
+            let sym = &ctx.symbols.syms[gid as usize];
+            match sym.kind {
+                SymbolKind::DefinedSection => {
+                    let Some(FileId::Obj(obj_idx)) = sym.file else {
+                        return ResolvedTarget { live: false, seg: 0, off: 0 };
+                    };
+                    let mut target_sec = &ctx.objs[obj_idx as usize].sections[sym.index as usize];
+                    if let Some((fold_o, fold_s)) = target_sec.folded_into {
+                        target_sec = &ctx.objs[fold_o as usize].sections[fold_s as usize];
+                    }
+                    if !target_sec.live {
+                        return ResolvedTarget { live: false, seg: 0, off: 0 };
+                    }
+                    let seg = (target_sec.out_sec_idx + 1) as u16;
+                    let off = (target_sec.out_offset as u64).wrapping_add(sym.value) as u32;
+                    ResolvedTarget { live: true, seg, off }
+                }
+                _ if sym.out_sec_idx > 0 => ResolvedTarget {
+                    live: true,
+                    seg: sym.out_sec_idx,
+                    off: (sym.rva - sym.out_sec_rva) as u32,
+                },
+                _ => ResolvedTarget { live: false, seg: 0, off: 0 },
+            }
+        }
+        RelocTarget::Absolute(_) | RelocTarget::None => ResolvedTarget { live: true, seg: 0, off: 0 },
+    }
+}
+
+fn rewrite_module_debug_s<E: Target>(
+    ctx: &Context<E>,
+    obj_idx: usize,
+    obj: &ObjectFile,
+    merged: &MergedTypes,
+    file_entries: &[FileChecksumEntry],
+    file_off_map: &HashMap<u32, u32>,
+) -> RewrittenModule {
+    let mut sym_out = Vec::new();
+    sym_out.extend_from_slice(&CV_SIGNATURE_C13.to_le_bytes());
+
+    let mut c13_out = Vec::new();
+    let mut proc_refs = Vec::new();
+    let mut global_syms = Vec::new();
+    let imod = (obj_idx + 1) as u16;
+
+    for sec in &obj.sections {
+        if sec.name != b".debug$S" || sec.data.len() < 4 || read_ul32(&sec.data[0..4]) != CV_SIGNATURE_C13 {
+            continue;
+        }
+        // Skip associative `.debug$S` belonging to discarded COMDAT or GC'd section
+        if let Some(assoc_idx) = sec.comdat_assoc_sec
+            && obj.sections.get(assoc_idx as usize).is_some_and(|s| !s.live)
+        {
+            continue;
+        }
+
+        let data = sec.data;
+        let relocs = sec.relocs;
+        let mut cursor = 4usize;
+
+        while cursor + 8 <= data.len() {
+            let stype = read_ul32(&data[cursor..cursor + 4]);
+            let slen = read_ul32(&data[cursor + 4..cursor + 8]) as usize;
+            let body_start = cursor + 8;
+            let Some(body_end) = body_start.checked_add(slen).filter(|&e| e <= data.len()) else {
+                break;
+            };
+            let body = &data[body_start..body_end];
+
+            match stype {
+                DEBUG_S_SYMBOLS => {
+                    rewrite_sym_subsection(
+                        ctx,
+                        obj_idx,
+                        obj,
+                        merged,
+                        imod,
+                        body,
+                        body_start as u32,
+                        relocs,
+                        file_off_map,
+                        &mut sym_out,
+                        &mut proc_refs,
+                        &mut global_syms,
+                    );
+                }
+                DEBUG_S_LINES => {
+                    rewrite_lines_subsection(
+                        ctx,
+                        obj,
+                        body,
+                        body_start as u32,
+                        relocs,
+                        file_off_map,
+                        &mut c13_out,
+                    );
+                }
+                DEBUG_S_INLINEELINES => {
+                    rewrite_inlinee_lines_subsection(
+                        obj_idx,
+                        merged,
+                        body,
+                        file_off_map,
+                        &mut c13_out,
+                    );
+                }
+                DEBUG_S_STRINGTABLE | DEBUG_S_FILECHKSMS => {}
+                _ => {
+                    // Preserve any unknown subsection (e.g. FrameData / CrossScope) cleanly
+                    c13_out.extend_from_slice(&stype.to_le_bytes());
+                    c13_out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                    c13_out.extend_from_slice(body);
+                    while c13_out.len() % 4 != 0 {
+                        c13_out.push(0);
+                    }
+                }
+            }
+
+            cursor = align4(body_end);
+        }
+    }
+
+    // Emit merged FileChecksums subsection (0xF4) for this module
+    if !file_entries.is_empty() {
+        let mut chksum_body = Vec::new();
+        for fe in file_entries {
+            chksum_body.extend_from_slice(&fe.name_id.to_le_bytes());
+            chksum_body.push(fe.checksum_len);
+            chksum_body.push(fe.checksum_kind);
+            chksum_body.extend_from_slice(&fe.checksum[..usize::from(fe.checksum_len)]);
+            while chksum_body.len() % 4 != 0 {
+                chksum_body.push(0);
+            }
+        }
+        c13_out.extend_from_slice(&DEBUG_S_FILECHKSMS.to_le_bytes());
+        c13_out.extend_from_slice(&(chksum_body.len() as u32).to_le_bytes());
+        c13_out.extend_from_slice(&chksum_body);
+    }
+
+    let sym_bytes_len = sym_out.len() as u32;
+    let c13_bytes_len = c13_out.len() as u32;
+    let mut bytes = sym_out;
+    bytes.extend_from_slice(&c13_out);
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // GlobalRefs size = 0
+
+    RewrittenModule {
+        bytes,
+        sym_bytes_len,
+        c13_bytes_len,
+        proc_refs,
+        global_syms,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_sym_subsection<E: Target>(
+    ctx: &Context<E>,
+    obj_idx: usize,
+    obj: &ObjectFile,
+    merged: &MergedTypes,
+    imod: u16,
+    body: &[u8],
+    sec_base: u32,
+    relocs: &[CoffReloc],
+    file_off_map: &HashMap<u32, u32>,
+    out: &mut Vec<u8>,
+    proc_refs: &mut Vec<GlobalProcRef>,
+    global_syms: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) {
+    let mut scope_stack: Vec<usize> = Vec::new();
+    let mut dead_depth = 0usize;
+    let mut pos = 0usize;
+    let mut rec_buf = Vec::with_capacity(128);
+
+    while pos + 4 <= body.len() {
+        let raw_len = read_ul16(&body[pos..pos + 2]) as usize;
+        let total = 2usize + raw_len;
+        if total < 4 || pos + total > body.len() {
+            break;
+        }
+        let rec = &body[pos..pos + total];
+        let rec_sec_off = sec_base + pos as u32;
+        let raw_kind = read_ul16(&rec[2..4]);
+        pos += total;
+
+        let opens_scope = matches!(
+            raw_kind,
+            S_GPROC32 | S_LPROC32 | S_GPROC32_ID | S_LPROC32_ID | S_LPROC32_DPC | S_LPROC32_DPC_ID
+                | S_BLOCK32 | S_WITH32 | S_THUNK32 | S_SEPCODE | S_INLINESITE
+        );
+        let closes_scope = matches!(raw_kind, S_END | S_PROC_ID_END | S_INLINESITE_END);
+
+        if dead_depth > 0 {
+            if opens_scope {
+                dead_depth += 1;
+            } else if closes_scope {
+                dead_depth -= 1;
+            }
+            continue;
+        }
+
+        if closes_scope {
+            let end_off = out.len() as u32;
+            if let Some(parent_off) = scope_stack.pop() {
+                write_ul32(&mut out[parent_off + 8..parent_off + 12], end_off);
+            }
+            let out_kind = if raw_kind == S_PROC_ID_END { S_END } else { raw_kind };
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&out_kind.to_le_bytes());
+            continue;
+        }
+
+        // Check if this record has a primary code/data section relocation pointing to a dead section
+        let mut target_dead = false;
+        let rec_end_off = rec_sec_off + total as u32;
+        for r in relocs_in_range(relocs, rec_sec_off, rec_end_off) {
+            let rt = resolve_reloc_target(ctx, obj, r.symbol_table_index.get());
+            if !rt.live {
+                target_dead = true;
+                break;
+            }
+        }
+        if target_dead
+            && matches!(
+                raw_kind,
+                S_GPROC32 | S_LPROC32 | S_GPROC32_ID | S_LPROC32_ID | S_LPROC32_DPC | S_LPROC32_DPC_ID
+                    | S_GDATA32 | S_LDATA32 | S_GTHREAD32 | S_LTHREAD32 | S_THUNK32 | S_BLOCK32
+                    | S_WITH32 | S_SEPCODE | S_LABEL32
+            )
+        {
+            if opens_scope {
+                dead_depth = 1;
+            }
+            continue;
+        }
+
+        rec_buf.clear();
+        rec_buf.extend_from_slice(rec);
+        while rec_buf.len() % 4 != 0 {
+            rec_buf.push(0);
+        }
+        let rec_len_val = (rec_buf.len() - 2) as u16;
+        write_ul16(&mut rec_buf[0..2], rec_len_val);
+
+        // Apply SECREL & SECTION relocations inside `rec_buf`
+        for r in relocs_in_range(relocs, rec_sec_off, rec_end_off) {
+            let in_rec = (r.virtual_address.get() - rec_sec_off) as usize;
+            let rt = resolve_reloc_target(ctx, obj, r.symbol_table_index.get());
+            if !rt.live {
+                continue;
+            }
+            let rtype = r.reloc_type.get();
+            if is_secrel_reloc::<E>(rtype) && in_rec + 4 <= rec_buf.len() {
+                let addend = read_ul32(&rec_buf[in_rec..in_rec + 4]);
+                write_ul32(&mut rec_buf[in_rec..in_rec + 4], rt.off.wrapping_add(addend));
+            } else if is_section_reloc::<E>(rtype) && in_rec + 2 <= rec_buf.len() {
+                write_ul16(&mut rec_buf[in_rec..in_rec + 2], rt.seg);
+            }
+        }
+
+        // Remap TypeIndex / IPI Index fields + lower *_ID proc records
+        let out_rec_off = out.len() as u32;
+        match raw_kind {
+            S_GPROC32_ID | S_LPROC32_ID | S_LPROC32_DPC_ID => {
+                let lowered = match raw_kind {
+                    S_GPROC32_ID => S_GPROC32,
+                    S_LPROC32_ID => S_LPROC32,
+                    _ => S_LPROC32_DPC,
+                };
+                write_ul16(&mut rec_buf[2..4], lowered);
+                if rec_buf.len() >= 32 {
+                    let old_id = read_ul32(&rec_buf[28..32]);
+                    let m = merged.map_local_ti(obj_idx, old_id);
+                    let proc_tpi = if m.is_ipi {
+                        merged.func_id_to_type.get(&m.ti).copied().unwrap_or(0)
+                    } else {
+                        m.ti
+                    };
+                    write_ul32(&mut rec_buf[28..32], proc_tpi);
+                }
+                if rec_buf.len() >= 40 {
+                    let pname = cstr_at(&rec_buf, 39).to_vec();
+                    proc_refs.push(GlobalProcRef {
+                        is_global: raw_kind == S_GPROC32_ID,
+                        ib_sym: out_rec_off,
+                        imod,
+                        name: pname,
+                    });
+                }
+            }
+            S_GPROC32 | S_LPROC32 | S_LPROC32_DPC => {
+                if rec_buf.len() >= 32 {
+                    let old_ti = read_ul32(&rec_buf[28..32]);
+                    let new_ti = merged.map_local_ti(obj_idx, old_ti).ti;
+                    write_ul32(&mut rec_buf[28..32], new_ti);
+                }
+                if rec_buf.len() >= 40 {
+                    let pname = cstr_at(&rec_buf, 39).to_vec();
+                    proc_refs.push(GlobalProcRef {
+                        is_global: raw_kind == S_GPROC32,
+                        ib_sym: out_rec_off,
+                        imod,
+                        name: pname,
+                    });
+                }
+            }
+            S_LOCAL | S_BUILDINFO | S_CONSTANT | S_UDT => {
+                if rec_buf.len() >= 8 {
+                    let old_ti = read_ul32(&rec_buf[4..8]);
+                    let new_ti = merged.map_local_ti(obj_idx, old_ti).ti;
+                    write_ul32(&mut rec_buf[4..8], new_ti);
+                    if raw_kind == S_UDT {
+                        let name = cstr_at(&rec_buf, 8).to_vec();
+                        global_syms.push((name, rec_buf.clone()));
+                    } else if raw_kind == S_CONSTANT
+                        && let Some(nlen) = cv_numeric_len(&rec_buf[8..])
+                    {
+                        let name = cstr_at(&rec_buf, 8 + nlen).to_vec();
+                        global_syms.push((name, rec_buf.clone()));
+                    }
+                }
+            }
+            S_GDATA32 | S_LDATA32 | S_GTHREAD32 | S_LTHREAD32 => {
+                if rec_buf.len() >= 15 {
+                    let old_ti = read_ul32(&rec_buf[4..8]);
+                    let new_ti = merged.map_local_ti(obj_idx, old_ti).ti;
+                    write_ul32(&mut rec_buf[4..8], new_ti);
+                    if raw_kind == S_GDATA32 || raw_kind == S_GTHREAD32 {
+                        let name = cstr_at(&rec_buf, 14).to_vec();
+                        global_syms.push((name, rec_buf.clone()));
+                    }
+                }
+            }
+            S_BPREL32 | S_REGREL32 => {
+                if rec_buf.len() >= 12 {
+                    let old_ti = read_ul32(&rec_buf[8..12]);
+                    let new_ti = merged.map_local_ti(obj_idx, old_ti).ti;
+                    write_ul32(&mut rec_buf[8..12], new_ti);
+                }
+            }
+            S_CALLSITEINFO | S_HEAPALLOCSITE => {
+                if rec_buf.len() >= 16 {
+                    let old_ti = read_ul32(&rec_buf[12..16]);
+                    let new_ti = merged.map_local_ti(obj_idx, old_ti).ti;
+                    write_ul32(&mut rec_buf[12..16], new_ti);
+                }
+            }
+            S_INLINESITE => {
+                if rec_buf.len() >= 16 {
+                    let old_id = read_ul32(&rec_buf[12..16]);
+                    let new_id = merged.map_local_ti(obj_idx, old_id).ti;
+                    write_ul32(&mut rec_buf[12..16], new_id);
+                }
+            }
+            S_FILESTATIC => {
+                if rec_buf.len() >= 12 {
+                    let old_ti = read_ul32(&rec_buf[4..8]);
+                    let new_ti = merged.map_local_ti(obj_idx, old_ti).ti;
+                    write_ul32(&mut rec_buf[4..8], new_ti);
+                    let old_file = read_ul32(&rec_buf[8..12]);
+                    if let Some(&new_file) = file_off_map.get(&old_file) {
+                        write_ul32(&mut rec_buf[8..12], new_file);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if opens_scope {
+            if let Some(&parent_off) = scope_stack.last()
+                && rec_buf.len() >= 8
+            {
+                write_ul32(&mut rec_buf[4..8], parent_off as u32);
+            }
+            scope_stack.push(out.len());
+        }
+        out.extend_from_slice(&rec_buf);
+    }
+}
+
+fn rewrite_lines_subsection<E: Target>(
+    ctx: &Context<E>,
+    obj: &ObjectFile,
+    body: &[u8],
+    sec_base: u32,
+    relocs: &[CoffReloc],
+    file_off_map: &HashMap<u32, u32>,
+    out: &mut Vec<u8>,
+) {
+    if body.len() < 12 {
+        return;
+    }
+    let mut buf = body.to_vec();
+    for r in relocs_in_range(relocs, sec_base, sec_base + 8) {
+        let in_rec = (r.virtual_address.get() - sec_base) as usize;
+        let rt = resolve_reloc_target(ctx, obj, r.symbol_table_index.get());
+        if !rt.live {
+            return;
+        }
+        let rtype = r.reloc_type.get();
+        if is_secrel_reloc::<E>(rtype) && in_rec == 0 {
+            let add = read_ul32(&buf[0..4]);
+            write_ul32(&mut buf[0..4], rt.off.wrapping_add(add));
+        } else if is_section_reloc::<E>(rtype) && in_rec == 4 {
+            write_ul16(&mut buf[4..6], rt.seg);
+        }
+    }
+
+    // Rewrite FileChecksums offset in each FileBlock
+    let mut pos = 12usize;
+    while pos + 12 <= buf.len() {
+        let old_fid = read_ul32(&buf[pos..pos + 4]);
+        let blk_size = read_ul32(&buf[pos + 8..pos + 12]) as usize;
+        if blk_size < 12 || pos + blk_size > buf.len() {
+            break;
+        }
+        if let Some(&new_fid) = file_off_map.get(&old_fid) {
+            write_ul32(&mut buf[pos..pos + 4], new_fid);
+        }
+        pos += blk_size;
+    }
+
+    out.extend_from_slice(&DEBUG_S_LINES.to_le_bytes());
+    out.extend_from_slice(&(buf.len() as u32).to_le_bytes());
+    out.extend_from_slice(&buf);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+fn rewrite_inlinee_lines_subsection(
+    obj_idx: usize,
+    merged: &MergedTypes,
+    body: &[u8],
+    file_off_map: &HashMap<u32, u32>,
+    out: &mut Vec<u8>,
+) {
+    if body.len() < 4 {
+        return;
+    }
+    let mut buf = body.to_vec();
+    let sig = read_ul32(&buf[0..4]);
+    let mut pos = 4usize;
+    while pos + 12 <= buf.len() {
+        let old_inlinee = read_ul32(&buf[pos..pos + 4]);
+        let new_inlinee = merged.map_local_ti(obj_idx, old_inlinee).ti;
+        write_ul32(&mut buf[pos..pos + 4], new_inlinee);
+        let old_fid = read_ul32(&buf[pos + 4..pos + 8]);
+        if let Some(&new_fid) = file_off_map.get(&old_fid) {
+            write_ul32(&mut buf[pos + 4..pos + 8], new_fid);
+        }
+        pos += 12;
+        if sig == 1 && pos + 4 <= buf.len() {
+            let n_extra = read_ul32(&buf[pos..pos + 4]) as usize;
+            pos += 4;
+            for _ in 0..n_extra {
+                if pos + 4 > buf.len() {
+                    break;
+                }
+                let old_e = read_ul32(&buf[pos..pos + 4]);
+                if let Some(&new_e) = file_off_map.get(&old_e) {
+                    write_ul32(&mut buf[pos..pos + 4], new_e);
+                }
+                pos += 4;
+            }
+        }
+    }
+
+    out.extend_from_slice(&DEBUG_S_INLINEELINES.to_le_bytes());
+    out.extend_from_slice(&(buf.len() as u32).to_le_bytes());
+    out.extend_from_slice(&buf);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+#[inline]
+fn relocs_in_range(relocs: &[CoffReloc], start: u32, end: u32) -> impl Iterator<Item = &CoffReloc> {
+    let lo = relocs.partition_point(|r| r.virtual_address.get() < start);
+    let hi = lo + relocs[lo..].partition_point(|r| r.virtual_address.get() < end);
+    relocs[lo..hi].iter()
+}
+
+#[inline]
+fn is_secrel_reloc<E: Target>(rtype: u16) -> bool {
+    match E::MACHINE {
+        IMAGE_FILE_MACHINE_AMD64 => rtype == IMAGE_REL_AMD64_SECREL,
+        IMAGE_FILE_MACHINE_I386 => rtype == IMAGE_REL_I386_SECREL,
+        IMAGE_FILE_MACHINE_ARM64 => rtype == IMAGE_REL_ARM64_SECREL,
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_section_reloc<E: Target>(rtype: u16) -> bool {
+    match E::MACHINE {
+        IMAGE_FILE_MACHINE_AMD64 => rtype == IMAGE_REL_AMD64_SECTION,
+        IMAGE_FILE_MACHINE_I386 => rtype == IMAGE_REL_I386_SECTION,
+        IMAGE_FILE_MACHINE_ARM64 => rtype == IMAGE_REL_ARM64_SECTION,
+        _ => false,
+    }
+}
+
+fn build_linker_module_stream<E: Target>(ctx: &Context<E>, pdb_display: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&CV_SIGNATURE_C13.to_le_bytes());
+
+    // S_OBJNAME "* Linker *"
+    push_sym_rec(&mut out, S_OBJNAME, |b| {
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(b"* Linker *\0");
+    });
+
+    // S_COMPILE3
+    let cv_machine: u16 = match E::MACHINE {
+        IMAGE_FILE_MACHINE_AMD64 => 0x00D0, // X64
+        IMAGE_FILE_MACHINE_ARM64 => 0x00F6, // ARM64
+        _ => 0x0007,                        // 80686
+    };
+    push_sym_rec(&mut out, S_COMPILE3, |b| {
+        b.extend_from_slice(&7u32.to_le_bytes()); // Language = LINK (0x07)
+        b.extend_from_slice(&cv_machine.to_le_bytes());
+        b.extend_from_slice(&[0u8; 16]); // frontend + backend versions (u16 x 8)
+        b.extend_from_slice(b"mold Linker\0");
+    });
+
+    // S_ENVBLOCK
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "mold".to_owned());
+    let cmd = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    push_sym_rec(&mut out, S_ENVBLOCK, |b| {
+        b.push(0); // flags
+        for (k, v) in [("cwd", cwd.as_str()), ("exe", exe.as_str()), ("pdb", pdb_display), ("cmd", cmd.as_str())] {
+            b.extend_from_slice(k.as_bytes());
+            b.push(0);
+            b.extend_from_slice(v.as_bytes());
+            b.push(0);
+        }
+        b.push(0);
+    });
+
+    // S_SECTION + S_COFFGROUP for each PE output section
+    for (idx, osec) in ctx.output_sections.iter().enumerate() {
+        let isect = (idx + 1) as u16;
+        push_sym_rec(&mut out, S_SECTION, |b| {
+            b.extend_from_slice(&isect.to_le_bytes());
+            b.push(12); // log2(4096) alignment
+            b.push(0);
+            b.extend_from_slice(&osec.rva.to_le_bytes());
+            b.extend_from_slice(&osec.vsize.to_le_bytes());
+            b.extend_from_slice(&osec.characteristics.to_le_bytes());
+            b.extend_from_slice(&osec.name);
+            b.push(0);
+        });
+        push_sym_rec(&mut out, S_COFFGROUP, |b| {
+            b.extend_from_slice(&osec.vsize.to_le_bytes());
+            b.extend_from_slice(&osec.characteristics.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&isect.to_le_bytes());
+            b.extend_from_slice(&osec.name);
+            b.push(0);
+        });
+    }
+
+    out
+}
+
+#[inline]
+fn push_sym_rec(out: &mut Vec<u8>, kind: u16, fill: impl FnOnce(&mut Vec<u8>)) {
+    let start = out.len();
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&kind.to_le_bytes());
+    fill(out);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    let rec_len = (out.len() - start - 2) as u16;
+    write_ul16(&mut out[start..start + 2], rec_len);
+}
+
+#[allow(clippy::type_complexity)]
+fn build_globals_and_publics<E: Target>(
+    ctx: &Context<E>,
+    merged: &MergedTypes,
+    mods: &[RewrittenModule],
+) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut sym_recs = Vec::new();
+    let mut global_entries: Vec<(Vec<u8>, u32)> = Vec::new();
+    let mut public_entries: Vec<(Vec<u8>, u32, u16, u32)> = Vec::new(); // (name, rec_off, seg, off)
+
+    // 1. Publics (`S_PUB32`) for all defined live symbols
+    for sym in &ctx.symbols.syms {
+        let (seg, off, is_code) = match sym.kind {
+            SymbolKind::DefinedSection => {
+                let Some(FileId::Obj(obj_idx)) = sym.file else {
+                    continue;
+                };
+                let mut sec = &ctx.objs[obj_idx as usize].sections[sym.index as usize];
+                if let Some((fo, fs)) = sec.folded_into {
+                    sec = &ctx.objs[fo as usize].sections[fs as usize];
+                }
+                if !sec.live {
+                    continue;
+                }
+                let is_code = (sec.characteristics & IMAGE_SCN_CNT_CODE) != 0;
+                ((sec.out_sec_idx + 1) as u16, (sec.out_offset as u64 + sym.value) as u32, is_code)
+            }
+            SymbolKind::ImportThunk
+            | SymbolKind::ImportSlot
+            | SymbolKind::DefinedSynthetic
+            | SymbolKind::DefinedCommon
+                if sym.out_sec_idx > 0 =>
+            {
+                let idx = (sym.out_sec_idx - 1) as usize;
+                let is_code = ctx
+                    .output_sections
+                    .get(idx)
+                    .is_some_and(|o| (o.characteristics & IMAGE_SCN_CNT_CODE) != 0);
+                (sym.out_sec_idx, (sym.rva - sym.out_sec_rva) as u32, is_code)
+            }
+            _ => continue,
+        };
+        if sym.name.is_empty() || sym.name == b"@feat.00" || sym.name == b"@comp.id" {
+            continue;
+        }
+        let rec_off = sym_recs.len() as u32;
+        let pub_flags: u32 = if is_code { 0x0000_0002 } else { 0 }; // CV_PFLAG_FUNCTION
+        push_sym_rec(&mut sym_recs, S_PUB32, |b| {
+            b.extend_from_slice(&pub_flags.to_le_bytes());
+            b.extend_from_slice(&off.to_le_bytes());
+            b.extend_from_slice(&seg.to_le_bytes());
+            b.extend_from_slice(sym.name);
+            b.push(0);
+        });
+        public_entries.push((sym.name.to_vec(), rec_off, seg, off));
+    }
+
+    // Stripped PDB only retains S_PUB32 records in its SymbolRecords stream!
+    let stripped_sym_recs = sym_recs.clone();
+    let stripped_psi = build_psi_stream(&public_entries);
+
+    // 2. Globals (`S_PROCREF` / `S_LPROCREF` + `S_GDATA32` / `S_UDT` / `S_CONSTANT`)
+    for m in mods {
+        for pref in &m.proc_refs {
+            let rec_off = sym_recs.len() as u32;
+            let kind = if pref.is_global { S_PROCREF } else { S_LPROCREF };
+            push_sym_rec(&mut sym_recs, kind, |b| {
+                b.extend_from_slice(&0u32.to_le_bytes()); // sumName
+                b.extend_from_slice(&pref.ib_sym.to_le_bytes());
+                b.extend_from_slice(&pref.imod.to_le_bytes());
+                b.extend_from_slice(&pref.name);
+                b.push(0);
+            });
+            global_entries.push((pref.name.clone(), rec_off));
+        }
+        for (name, rec_bytes) in &m.global_syms {
+            let rec_off = sym_recs.len() as u32;
+            sym_recs.extend_from_slice(rec_bytes);
+            global_entries.push((name.clone(), rec_off));
+        }
+    }
+
+    // Also emit merged `S_UDT` entries from TPI (avoiding duplicates with module `S_UDT`)
+    let mut seen_udt_names: HashMap<Vec<u8>, ()> = HashMap::new();
+    for m in mods {
+        for (name, rec_bytes) in &m.global_syms {
+            if rec_bytes.len() >= 4 && read_ul16(&rec_bytes[2..4]) == S_UDT {
+                seen_udt_names.insert(name.clone(), ());
+            }
+        }
+    }
+    for (name, ti) in &merged.udt_records {
+        if seen_udt_names.contains_key(name) {
+            continue;
+        }
+        seen_udt_names.insert(name.clone(), ());
+        let rec_off = sym_recs.len() as u32;
+        push_sym_rec(&mut sym_recs, S_UDT, |b| {
+            b.extend_from_slice(&ti.to_le_bytes());
+            b.extend_from_slice(name);
+            b.push(0);
+        });
+        global_entries.push((name.clone(), rec_off));
+    }
+
+    let gsi_stream = build_gsi_hash(&global_entries);
+    let psi_stream = build_psi_stream(&public_entries);
+
+    (sym_recs, gsi_stream, psi_stream, stripped_sym_recs, stripped_psi)
+}
+
+fn build_gsi_hash(entries: &[(Vec<u8>, u32)]) -> Vec<u8> {
+    let mut bucketed: Vec<(usize, u32, usize)> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, rec_off))| {
+            let b = (cv_hash_string_v1(name) as usize) % IPHR_HASH;
+            (b, *rec_off, idx)
+        })
+        .collect();
+    bucketed.sort_by_key(|&(b, _, idx)| (b, idx));
+
+    let hr_bytes_len = (bucketed.len() * 8) as u32;
+    let mut hr_bytes = Vec::with_capacity(hr_bytes_len as usize);
+    let mut bitmap = vec![0u32; IPHR_HASH / 32 + 1];
+    let mut bucket_offsets = Vec::new();
+    let mut last_bucket = usize::MAX;
+
+    for (pos, &(bucket, rec_off, _)) in bucketed.iter().enumerate() {
+        hr_bytes.extend_from_slice(&(rec_off + 1).to_le_bytes());
+        hr_bytes.extend_from_slice(&1u32.to_le_bytes()); // refcnt = 1
+        if bucket != last_bucket {
+            bitmap[bucket / 32] |= 1u32 << (bucket % 32);
+            bucket_offsets.push((pos as u32) * 12);
+            last_bucket = bucket;
+        }
+    }
+
+    let num_buckets_bytes = ((bitmap.len() + bucket_offsets.len()) * 4) as u32;
+    let mut out = Vec::with_capacity(16 + hr_bytes.len() + num_buckets_bytes as usize);
+    out.extend_from_slice(&GSI_HASH_HDR_SIG.to_le_bytes());
+    out.extend_from_slice(&GSI_HASH_HDR_VER.to_le_bytes());
+    out.extend_from_slice(&hr_bytes_len.to_le_bytes());
+    out.extend_from_slice(&num_buckets_bytes.to_le_bytes());
+    out.extend_from_slice(&hr_bytes);
+    for w in bitmap {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    for off in bucket_offsets {
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    out
+}
+
+fn build_empty_gsi_stream() -> Vec<u8> {
+    build_gsi_hash(&[])
+}
+
+fn build_psi_stream(publics: &[(Vec<u8>, u32, u16, u32)]) -> Vec<u8> {
+    let gsi_pairs: Vec<(Vec<u8>, u32)> = publics
+        .iter()
+        .map(|(n, off, _, _)| (n.clone(), *off))
+        .collect();
+    let gsi_bytes = build_gsi_hash(&gsi_pairs);
+
+    let mut sorted_addr: Vec<(u16, u32, u32)> = publics
+        .iter()
+        .map(|(_, rec_off, seg, off)| (*seg, *off, *rec_off))
+        .collect();
+    sorted_addr.sort_unstable();
+
+    let sym_hash = gsi_bytes.len() as u32;
+    let addr_map_bytes = (sorted_addr.len() * 4) as u32;
+
+    let mut out = Vec::with_capacity(28 + gsi_bytes.len() + addr_map_bytes as usize);
+    out.extend_from_slice(&sym_hash.to_le_bytes());
+    out.extend_from_slice(&addr_map_bytes.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // numThunks
+    out.extend_from_slice(&0u32.to_le_bytes()); // sizeOfThunk
+    out.extend_from_slice(&0u16.to_le_bytes()); // isectThunkTable
+    out.extend_from_slice(&0u16.to_le_bytes()); // padding
+    out.extend_from_slice(&0u32.to_le_bytes()); // offThunkTable
+    out.extend_from_slice(&0u32.to_le_bytes()); // numSections (thunk table)
+    out.extend_from_slice(&gsi_bytes);
+    for (_, _, rec_off) in sorted_addr {
+        out.extend_from_slice(&rec_off.to_le_bytes());
+    }
+    out
+}
+
+fn serialize_type_stream(sb: &TypeStreamBuilder, hash_stream_idx: u16) -> Vec<u8> {
+    let hdr_size = 56u32;
+    let type_rec_bytes = sb.data.len() as u32;
+    let hash_val_bytes = (sb.hashes.len() * 4) as u32;
+    let ti_off_bytes = (sb.ti_offset_chunks.len() * 8) as u32;
+    let hash_adj_bytes = 0u32;
+
+    let mut out = Vec::with_capacity(56 + sb.data.len());
+    out.extend_from_slice(&TPI_STREAM_VERSION_V80.to_le_bytes());
+    out.extend_from_slice(&hdr_size.to_le_bytes());
+    out.extend_from_slice(&sb.ti_begin().to_le_bytes());
+    out.extend_from_slice(&sb.ti_end().to_le_bytes());
+    out.extend_from_slice(&type_rec_bytes.to_le_bytes());
+    out.extend_from_slice(&hash_stream_idx.to_le_bytes());
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes()); // HashAuxStreamIndex = nil
+    out.extend_from_slice(&4u32.to_le_bytes()); // HashKeySize
+    out.extend_from_slice(&TPI_NUM_HASH_BUCKETS.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes()); // HashValueBuffer.Offset
+    out.extend_from_slice(&hash_val_bytes.to_le_bytes());
+    out.extend_from_slice(&(hash_val_bytes as i32).to_le_bytes()); // IndexOffsetBuffer.Offset
+    out.extend_from_slice(&ti_off_bytes.to_le_bytes());
+    out.extend_from_slice(&((hash_val_bytes + ti_off_bytes) as i32).to_le_bytes());
+    out.extend_from_slice(&hash_adj_bytes.to_le_bytes());
+    out.extend_from_slice(&sb.data);
+    let _ = hash_adj_bytes;
+    out
+}
+
+fn serialize_tpi_hash_stream(sb: &TypeStreamBuilder) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sb.hashes.len() * 4 + sb.ti_offset_chunks.len() * 8 + 8);
+    for &h in &sb.hashes {
+        out.extend_from_slice(&(h % TPI_NUM_HASH_BUCKETS).to_le_bytes());
+    }
+    for &(ti, off) in &sb.ti_offset_chunks {
+        out.extend_from_slice(&ti.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    // Empty HashAdjusters: size = 0, capacity = 1 (Wait: `HashTable::load` reads size=0, cap=4, present_words=0, deleted_words=0 -> 16 bytes OR 0 bytes!)
+    // Actually when `HashAdjBuffer.Length == 0`, set HashAdjBuffer.Length = 0!
+    // Wait: let's fix HashAdjBuffer.Length = 0 above (`serialize_type_stream`)?
+    out
+}
+
+fn build_section_headers_stream<E: Target>(ctx: &Context<E>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ctx.output_sections.len() * size_of::<CoffSectionHeader>());
+    for osec in &ctx.output_sections {
+        let mut hdr = CoffSectionHeader::default();
+        if osec.name.len() <= 8 {
+            hdr.name[..osec.name.len()].copy_from_slice(&osec.name);
+        } else {
+            hdr.name[..8].copy_from_slice(&osec.name[..8]);
+        }
+        hdr.virtual_size.set(osec.vsize);
+        hdr.virtual_address.set(osec.rva);
+        hdr.size_of_raw_data.set(osec.raw_size);
+        hdr.pointer_to_raw_data.set(osec.file_off);
+        hdr.characteristics.set(osec.characteristics);
+        let mut buf = [0u8; size_of::<CoffSectionHeader>()];
+        hdr.write(&mut buf);
+        out.extend_from_slice(&buf);
+    }
+    out
+}
+
+fn build_section_map<E: Target>(ctx: &Context<E>) -> Vec<u8> {
+    let count = (ctx.output_sections.len() + 1) as u16;
+    let mut out = Vec::with_capacity(4 + usize::from(count) * 20);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+
+    for (idx, osec) in ctx.output_sections.iter().enumerate() {
+        let mut flags: u16 = 0x0108; // AddressIs32Bit | Selector
+        if (osec.characteristics & IMAGE_SCN_MEM_READ) != 0 {
+            flags |= 0x0001;
+        }
+        if (osec.characteristics & IMAGE_SCN_MEM_WRITE) != 0 {
+            flags |= 0x0002;
+        }
+        if (osec.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0 {
+            flags |= 0x0004;
+        }
+        let frame = (idx + 1) as u16;
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // ovl
+        out.extend_from_slice(&0u16.to_le_bytes()); // group
+        out.extend_from_slice(&frame.to_le_bytes());
+        out.extend_from_slice(&0xFFFFu16.to_le_bytes()); // name
+        out.extend_from_slice(&0xFFFFu16.to_le_bytes()); // class
+        out.extend_from_slice(&0u32.to_le_bytes()); // offset
+        out.extend_from_slice(&osec.vsize.to_le_bytes());
+    }
+
+    // Trailing absolute pseudo-section
+    let abs_frame = (ctx.output_sections.len() + 1) as u16;
+    out.extend_from_slice(&0x0208u16.to_le_bytes()); // AddressIs32Bit | IsAbsoluteAddress
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&abs_frame.to_le_bytes());
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out
+}
+
+fn build_section_contribs<E: Target>(ctx: &Context<E>) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&DBI_SC_VER60.to_le_bytes());
+    for (obj_idx, obj) in ctx.objs.iter().enumerate() {
+        let imod = obj_idx as u16;
+        for sec in &obj.sections {
+            if !sec.live || sec.raw_size == 0 {
+                continue;
+            }
+            let isect = (sec.out_sec_idx + 1) as u16;
+            out.extend_from_slice(&isect.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(sec.out_offset as i32).to_le_bytes());
+            out.extend_from_slice(&(sec.raw_size as i32).to_le_bytes());
+            out.extend_from_slice(&sec.characteristics.to_le_bytes());
+            out.extend_from_slice(&imod.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&raw_crc32(sec.data).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dbi_stream<E: Target>(
+    ctx: &Context<E>,
+    mods: &[RewrittenModule],
+    total_mods: usize,
+    linker_pdb_ni: u32,
+    linker_sym_len: u32,
+    sec_contribs: &[u8],
+    sec_map: &[u8],
+    mod_file_tables: &[Vec<FileChecksumEntry>],
+    names: &StringTableBuilder,
+    ec_substream: &[u8],
+    stripped: bool,
+) -> Vec<u8> {
+    // 1. Module Info substream
+    let mut mod_info = Vec::new();
+    if !stripped {
+        for (obj_idx, obj) in ctx.objs.iter().enumerate() {
+            let m = &mods[obj_idx];
+            let mod_stream = (FIRST_MOD_STREAM + obj_idx) as u16;
+            let num_files = mod_file_tables[obj_idx].len() as u16;
+            let name_s = strip_verbatim_prefix(&obj.name.to_string_lossy());
+            let mut first_sc = None::<(u16, i32, i32, u32, u32)>;
+            for sec in &obj.sections {
+                if sec.live && sec.raw_size > 0 {
+                    first_sc = Some((
+                        (sec.out_sec_idx + 1) as u16,
+                        sec.out_offset as i32,
+                        sec.raw_size as i32,
+                        sec.characteristics,
+                        raw_crc32(sec.data),
+                    ));
+                    break;
+                }
+            }
+            write_dbi_mod_entry(
+                &mut mod_info,
+                first_sc,
+                mod_stream,
+                m.sym_bytes_len,
+                m.c13_bytes_len,
+                num_files,
+                0,
+                name_s.as_bytes(),
+                name_s.as_bytes(),
+            );
+        }
+        // `* Linker *` module
+        if total_mods > mods.len() {
+            let mod_stream = (FIRST_MOD_STREAM + mods.len()) as u16;
+            write_dbi_mod_entry(
+                &mut mod_info,
+                None,
+                mod_stream,
+                linker_sym_len,
+                0,
+                0,
+                linker_pdb_ni,
+                b"* Linker *",
+                b"",
+            );
+        }
+    }
+
+    // 2. FileInfo substream
+    let mut file_info = Vec::new();
+    if !stripped && !ctx.objs.is_empty() {
+        let num_mods = total_mods as u16;
+        let mut total_files: u32 = 0;
+        let mut mod_indices = Vec::with_capacity(total_mods);
+        let mut mod_counts = Vec::with_capacity(total_mods);
+        let mut file_name_offs = Vec::new();
+        let mut names_buf = Vec::new();
+
+        for tbl in mod_file_tables {
+            mod_indices.push(total_files as u16);
+            mod_counts.push(tbl.len() as u16);
+            total_files += tbl.len() as u32;
+            for entry in tbl {
+                let s = names.string_at(entry.name_id);
+                file_name_offs.push(names_buf.len() as u32);
+                names_buf.extend_from_slice(s);
+                names_buf.push(0);
+            }
+        }
+        if total_mods > mod_file_tables.len() {
+            // `* Linker *` module has 0 files
+            mod_indices.push(total_files as u16);
+            mod_counts.push(0);
+        }
+        file_info.extend_from_slice(&num_mods.to_le_bytes());
+        file_info.extend_from_slice(&(total_files as u16).to_le_bytes());
+        for i in mod_indices {
+            file_info.extend_from_slice(&i.to_le_bytes());
+        }
+        for c in mod_counts {
+            file_info.extend_from_slice(&c.to_le_bytes());
+        }
+        for off in file_name_offs {
+            file_info.extend_from_slice(&off.to_le_bytes());
+        }
+        file_info.extend_from_slice(&names_buf);
+        while file_info.len() % 4 != 0 {
+            file_info.push(0);
+        }
+    }
+
+    // 3. Optional DbgHeader (11 * u16, slot 5 = SectionHdr stream)
+    let mut dbg_hdr = Vec::with_capacity(22);
+    for slot in 0..11 {
+        let val: u16 = if slot == 5 { STREAM_SEC_HDR as u16 } else { 0xFFFF };
+        dbg_hdr.extend_from_slice(&val.to_le_bytes());
+    }
+
+    // 4. Assemble DBI Header (64 bytes) + substreams
+    let mut dbi_flags: u16 = 0;
+    if stripped {
+        dbi_flags |= 0x0002;
+    }
+
+    let mut out = Vec::with_capacity(64 + mod_info.len() + sec_contribs.len() + sec_map.len() + file_info.len() + ec_substream.len() + dbg_hdr.len());
+    out.extend_from_slice(&DBI_STREAM_VER_SIG.to_le_bytes());
+    out.extend_from_slice(&DBI_STREAM_VERSION_V70.to_le_bytes());
+    out.extend_from_slice(&ctx.debug.pdb_age.to_le_bytes());
+    out.extend_from_slice(&(STREAM_GSI as u16).to_le_bytes());
+    out.extend_from_slice(&0x8E0Bu16.to_le_bytes()); // buildNumber (14.11)
+    out.extend_from_slice(&(STREAM_PSI as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // pdbDllVersion
+    out.extend_from_slice(&(STREAM_SYM_RECS as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // pdbDllRbld
+    out.extend_from_slice(&(mod_info.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(sec_contribs.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(sec_map.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(file_info.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // typeServerMapSize
+    out.extend_from_slice(&0u32.to_le_bytes()); // mfcTypeServerIndex
+    out.extend_from_slice(&(dbg_hdr.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(ec_substream.len() as u32).to_le_bytes());
+    out.extend_from_slice(&dbi_flags.to_le_bytes());
+    out.extend_from_slice(&E::MACHINE.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // padding
+
+    out.extend_from_slice(&mod_info);
+    out.extend_from_slice(sec_contribs);
+    out.extend_from_slice(sec_map);
+    out.extend_from_slice(&file_info);
+    out.extend_from_slice(ec_substream);
+    out.extend_from_slice(&dbg_hdr);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_dbi_mod_entry(
+    out: &mut Vec<u8>,
+    first_sc: Option<(u16, i32, i32, u32, u32)>,
+    mod_stream: u16,
+    sym_bytes_len: u32,
+    c13_bytes_len: u32,
+    num_files: u16,
+    pdb_file_ni: u32,
+    mod_name: &[u8],
+    obj_name: &[u8],
+) {
+    out.extend_from_slice(&0u32.to_le_bytes()); // unused1
+    // Embedded SectionContribEntry (28 bytes)
+    if let Some((isect, off, sz, chars, data_crc)) = first_sc {
+        out.extend_from_slice(&isect.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&sz.to_le_bytes());
+        out.extend_from_slice(&chars.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&data_crc.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+    } else {
+        out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&(-1i32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes()); // flags
+    out.extend_from_slice(&mod_stream.to_le_bytes());
+    out.extend_from_slice(&sym_bytes_len.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // C11ByteSize
+    out.extend_from_slice(&c13_bytes_len.to_le_bytes());
+    out.extend_from_slice(&num_files.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // fileNameOffsets (unused on disk)
+    out.extend_from_slice(&0u32.to_le_bytes()); // srcFileNameNI
+    out.extend_from_slice(&pdb_file_ni.to_le_bytes());
+    out.extend_from_slice(mod_name);
+    out.push(0);
+    out.extend_from_slice(obj_name);
+    out.push(0);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+fn build_pdb_info_stream(guid: [u8; 16], age: u32, named_streams: &[(&[u8], u32)]) -> Vec<u8> {
+    let sig = u32::from_le_bytes(guid[0..4].try_into().unwrap());
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(&PDB_STREAM_VERSION_VC70.to_le_bytes());
+    out.extend_from_slice(&sig.to_le_bytes());
+    out.extend_from_slice(&age.to_le_bytes());
+    out.extend_from_slice(&guid);
+
+    // String buffer of NUL-terminated stream names
+    let mut str_buf = Vec::new();
+    let mut pairs = Vec::with_capacity(named_streams.len());
+    for &(name, strm) in named_streams {
+        let off = str_buf.len() as u32;
+        str_buf.extend_from_slice(name);
+        str_buf.push(0);
+        pairs.push((off, strm));
+    }
+    out.extend_from_slice(&(str_buf.len() as u32).to_le_bytes());
+    out.extend_from_slice(&str_buf);
+
+    // Serialized PDB HashTable with linear-probing bucket assignment (`hashStringV1(name) % cap`)
+    let size = pairs.len() as u32;
+    let cap = (pairs.len() * 2 + 1).next_power_of_two().max(4);
+    let mut table: Vec<Option<(u32, u32)>> = vec![None; cap];
+    for (idx, &(k_off, val)) in pairs.iter().enumerate() {
+        let name = named_streams[idx].0;
+        let mut slot = (cv_hash_string_v1(name) as usize) % cap;
+        while table[slot].is_some() {
+            slot = (slot + 1) % cap;
+        }
+        table[slot] = Some((k_off, val));
+    }
+    let mut present_bits = 0u32;
+    for (slot, entry) in table.iter().enumerate() {
+        if entry.is_some() {
+            present_bits |= 1u32 << slot;
+        }
+    }
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&(cap as u32).to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // present_words = 1 (cap <= 32)
+    out.extend_from_slice(&present_bits.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // deleted_words = 0
+    for entry in table.into_iter().flatten() {
+        out.extend_from_slice(&entry.0.to_le_bytes());
+        out.extend_from_slice(&entry.1.to_le_bytes());
+    }
+
+    // Trailing feature signature
+    out.extend_from_slice(&PDB_FEATURE_VC140.to_le_bytes());
+    out
+}
+
+#[inline]
+const fn align4(v: usize) -> usize {
+    (v + 3) & !3
+}

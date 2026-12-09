@@ -137,6 +137,9 @@ pub struct DebugLayout {
     pub dir_rva: u32,
     pub dir_size: u32,
     pub bytes: Vec<u8>,
+    pub pdb_guid: [u8; 16],
+    pub pdb_age: u32,
+    pub rsds_path: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -251,6 +254,10 @@ impl<E: Target> Context<E> {
             timers,
             _marker: PhantomData,
         }
+    }
+
+    pub fn wants_pdb(&self) -> bool {
+        !self.args.strip_debug && self.args.debug_info
     }
 
     pub fn timer(&self, name: &str) -> Timer {
