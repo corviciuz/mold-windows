@@ -470,6 +470,8 @@ pub fn parse_args(args: &[Cow<'_, OsStr>]) -> ParsedArgs {
                 parsed.lto_cache_dir = Some(PathBuf::from(dir));
             } else if let Some(pol) = v.strip_prefix("cache-policy=") {
                 parsed.lto_cache_policy = Some(pol.to_owned());
+            } else if let Some(cpu) = v.strip_prefix("mcpu=") {
+                parsed.lto_cpu = Some(cpu.to_owned());
             } else if let Some(m) = v.strip_prefix("-mllvm=") {
                 parsed.mllvm.push(m.as_bytes().to_vec());
             }
@@ -617,6 +619,8 @@ mod tests {
             "--defsym",
             "my_abs=0x1234",
             "--defsym=alias_a=target_b",
+            "--thinlto-cache-policy=prune_interval=10m:cache_size=25%",
+            "-plugin-opt=mcpu=x86-64",
             "-u",
             "forced_sym",
             "--no-fat-lto-objects",
@@ -643,6 +647,11 @@ mod tests {
         assert!(parsed.exclude_libs.contains("libbar.a"));
         assert_eq!(parsed.opt_icf, crate::cmdline::IcfMode::All);
         assert!(parsed.fat_lto_objects);
+        assert_eq!(
+            parsed.lto_cache_policy.as_deref(),
+            Some("prune_interval=10m:cache_size=25%")
+        );
+        assert_eq!(parsed.lto_cpu.as_deref(), Some("x86-64"));
 
         let pe32 = parse_args(&to_args(&["ld", "--fat-lto-objects", "--no-fat-lto-objects", "-m", "i386pe", "a.o"]));
         assert_eq!(pe32.machine, "i386");

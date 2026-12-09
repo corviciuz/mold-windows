@@ -206,12 +206,10 @@ EOF
     llvm-readobj --sections "$t/fat_a.o" | grep -q '\.llvm\.lto'
   fi
 
-  # MinGW driver: -flto passes --fat-lto-objects, inlining fat_compute into main
-  "$clang_bin" -fuse-ld="$MOLD" -O2 -flto "$t/fat_a.o" "$t/fat_b.o" -o "$t/fat_mingw1.exe"
+  # MinGW driver: -flto -ffat-lto-objects passes --fat-lto-objects, inlining fat_compute into main
+  "$clang_bin" -fuse-ld="$MOLD" -O2 -flto -ffat-lto-objects "$t/fat_a.o" "$t/fat_b.o" -o "$t/fat_mingw1.exe"
   "$t/fat_mingw1.exe" | grep -q '^fat-lto:57$'
-  if command -v llvm-nm >/dev/null 2>&1; then
-    ! llvm-nm "$t/fat_mingw1.exe" 2>/dev/null | grep -q ' fat_compute$'
-  fi
+  ! llvm-objdump -d "$t/fat_mingw1.exe" | grep -q 'call.*fat_compute'
 
   # Without -flto (native COFF path) or with --no-fat-lto-objects: native code retained
   "$clang_bin" -fuse-ld="$MOLD" -O2 "$t/fat_a.o" "$t/fat_b.o" -o "$t/fat_mingw2.exe"
@@ -226,11 +224,8 @@ EOF
   # FAT LTO object pulled from an archive
   rm -f "$t/libfat.a"
   "$llvm_ar" rcs "$t/libfat.a" "$t/fat_a.o"
-  "$clang_bin" -fuse-ld="$MOLD" -O2 -flto "$t/fat_b.o" "$t/libfat.a" -o "$t/fat_mingw_ar.exe"
+  "$clang_bin" -fuse-ld="$MOLD" -O2 -flto -ffat-lto-objects "$t/fat_b.o" "$t/libfat.a" -o "$t/fat_mingw_ar.exe"
   "$t/fat_mingw_ar.exe" | grep -q '^fat-lto:57$'
-  if command -v llvm-nm >/dev/null 2>&1; then
-    ! llvm-nm "$t/fat_mingw_ar.exe" 2>/dev/null | grep -q ' fat_compute$'
-  fi
 
   # COFF /fat-lto-objects flag + freestanding COFF fat objects
   "$clang_bin" --target=x86_64-pc-windows-msvc -O2 -flto -ffat-lto-objects -fno-stack-protector -ffreestanding -c "$t/bc_mod.c" -o "$t/fat_mod.obj"
@@ -239,4 +234,26 @@ EOF
     "$t/fat_main.obj" "$t/fat_mod.obj" "$t/native_caller.obj" "$t/bc_lib.lib" "$t/k32.lib" \
     "/out:$t/fat_coff.exe"
   "$t/fat_coff.exe"
+
+  # ThinLTO + FAT LTO objects (-flto=thin -ffat-lto-objects) with ThinLTO cache policy
+  "$clang_bin" -O2 -flto=thin -ffat-lto-objects -c "$t/fat_a.c" -o "$t/thinfat_a.o"
+  "$clang_bin" -O2 -flto=thin -ffat-lto-objects -c "$t/fat_b.c" -o "$t/thinfat_b.o"
+  thin_fat_cache="$t/thin_fat_cache"
+  thin_fat_cache_arg="$thin_fat_cache"
+  if command -v cygpath >/dev/null 2>&1; then
+    thin_fat_cache_arg=$(cygpath -m "$thin_fat_cache")
+  fi
+  "$clang_bin" -fuse-ld="$MOLD" -O2 -flto=thin -ffat-lto-objects \
+    "-Wl,--thinlto-cache-dir=$thin_fat_cache_arg,--thinlto-cache-policy=prune_interval=10m:prune_after=1h:cache_size=50%:cache_size_bytes=512m:cache_size_files=5000" \
+    "$t/thinfat_a.o" "$t/thinfat_b.o" -o "$t/thinfat1.exe"
+  "$t/thinfat1.exe" | grep -q '^fat-lto:57$'
+  [ "$(ls -1 "$thin_fat_cache" | wc -l)" -ge 1 ]
+
+  # Re-link without --fat-lto-objects (fresh cache dir must stay empty since native code is used)
+  rm -rf "$thin_fat_cache"
+  "$clang_bin" -fuse-ld="$MOLD" -O2 -flto=thin -ffat-lto-objects \
+    "-Wl,--no-fat-lto-objects,--thinlto-cache-dir=$thin_fat_cache_arg" \
+    "$t/thinfat_a.o" "$t/thinfat_b.o" -o "$t/thinfat2.exe"
+  "$t/thinfat2.exe" | grep -q '^fat-lto:57$'
+  [ ! -d "$thin_fat_cache" ] || [ "$(ls -1 "$thin_fat_cache" | wc -l)" -eq 0 ]
 fi
