@@ -15,6 +15,7 @@ pub mod implib;
 pub mod input_files;
 pub mod lto;
 pub mod mingw;
+pub mod msf;
 pub mod passes;
 pub mod pe;
 pub mod reader;
