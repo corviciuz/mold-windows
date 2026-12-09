@@ -21,6 +21,20 @@ const DOS_STUB: [u8; 64] = [
 pub const PE_HEADER_OFFSET: usize = size_of::<DosHeader>() + DOS_STUB.len(); // 0x80
 pub const CHECKSUM_FILE_OFFSET: usize = PE_HEADER_OFFSET + 4 + size_of::<CoffFileHeader>() + 64;
 
+pub fn count_short_import_dlls<E: Target>(ctx: &Context<E>) -> usize {
+    let mut dlls = std::collections::BTreeSet::new();
+    for imp in &ctx.imports {
+        if imp.is_delay {
+            continue;
+        }
+        let slot_sym = &ctx.symbols.syms[imp.imp_sym_id as usize];
+        if slot_sym.is_referenced() || imp.needs_thunk {
+            dlls.insert(String::from_utf8_lossy(imp.dll_name).to_ascii_lowercase());
+        }
+    }
+    dlls.len()
+}
+
 /// Builds `.idata` (Import Directory Table, ILT, IAT, Hint/Name Table, DLL names)
 /// and updates each referenced import's `iat_rva` and `SymbolKind::ImportSlot` RVA.
 pub fn build_idata<E: Target>(ctx: &mut Context<E>, idata_rva: u32) {
@@ -34,6 +48,11 @@ pub fn build_idata<E: Target>(ctx: &mut Context<E>, idata_rva: u32) {
             let key = String::from_utf8_lossy(imp.dll_name).to_ascii_lowercase();
             by_dll.entry(key).or_default().push(idx);
         }
+    }
+
+    if ctx.idata.has_classic {
+        build_hybrid_idata(ctx, idata_rva, &mut by_dll);
+        return;
     }
 
     if by_dll.is_empty() {
@@ -132,6 +151,129 @@ pub fn build_idata<E: Target>(ctx: &mut Context<E>, idata_rva: u32) {
     ctx.idata.idt_size = idt_size as u32;
     ctx.idata.iat_rva = idata_rva + iat_offset as u32;
     ctx.idata.iat_size = iat_size as u32;
+}
+
+fn build_hybrid_idata<E: Target>(
+    ctx: &mut Context<E>,
+    idata_rva: u32,
+    by_dll: &mut BTreeMap<String, Vec<usize>>,
+) {
+    for list in by_dll.values_mut() {
+        list.sort_by(|&a, &b| {
+            let ia = &ctx.imports[a];
+            let ib = &ctx.imports[b];
+            ia.import_name.cmp(ib.import_name).then(ia.ordinal_or_hint.cmp(&ib.ordinal_or_hint))
+        });
+    }
+
+    let tail_rva = idata_rva + ctx.idata.short_tail_off;
+    let slot_sz = if E::IS_64 { 8 } else { 4 };
+    let n_dlls = by_dll.len();
+
+    if n_dlls == 0 {
+        ctx.idata.bytes.clear();
+        ctx.idata.short_idt_bytes.resize(20, 0);
+        ctx.idata.short_idt_bytes.fill(0);
+        ctx.idata.idt_rva = idata_rva;
+        ctx.idata.idt_size = ctx.idata.classic_idt_bytes_len + 20;
+        ctx.idata.iat_rva = if ctx.idata.classic_iat_len > 0 {
+            idata_rva + ctx.idata.classic_iat_off
+        } else {
+            0
+        };
+        ctx.idata.iat_size = ctx.idata.classic_iat_len;
+        return;
+    }
+
+    let short_idt_size = (n_dlls + 1) * size_of::<ImportDescriptor>();
+    let total_entries: usize = by_dll.values().map(|v| v.len() + 1).sum();
+    let ilt_offset = 0usize;
+    let ilt_size = total_entries * slot_sz;
+    let iat_offset = ilt_offset + ilt_size;
+    let iat_size = total_entries * slot_sz;
+    let strings_offset = iat_offset + iat_size;
+
+    let mut idt_buf = vec![0u8; short_idt_size];
+    let mut tail_buf = vec![0u8; strings_offset];
+    let mut dll_name_rvas = Vec::with_capacity(n_dlls);
+    let mut ilt_cursor = ilt_offset;
+    let mut iat_cursor = iat_offset;
+
+    for (dll_idx, indices) in by_dll.values().enumerate() {
+        let first_imp = &ctx.imports[indices[0]];
+        let dll_rva = tail_rva + tail_buf.len() as u32;
+        dll_name_rvas.push((dll_rva, ilt_cursor, iat_cursor));
+        tail_buf.extend_from_slice(first_imp.dll_name);
+        tail_buf.push(0);
+        if tail_buf.len() % 2 != 0 {
+            tail_buf.push(0);
+        }
+
+        for &imp_idx in indices {
+            let entry_val: u64 = if ctx.imports[imp_idx].name_type == IMPORT_ORDINAL {
+                let ord = u64::from(ctx.imports[imp_idx].ordinal_or_hint);
+                if E::IS_64 { (1u64 << 63) | ord } else { (1u64 << 31) | ord }
+            } else {
+                let hn_rva = tail_rva + tail_buf.len() as u32;
+                let hint = ctx.imports[imp_idx].ordinal_or_hint;
+                let name = ctx.imports[imp_idx].import_name;
+                tail_buf.extend_from_slice(&hint.to_le_bytes());
+                tail_buf.extend_from_slice(name);
+                tail_buf.push(0);
+                if tail_buf.len() % 2 != 0 {
+                    tail_buf.push(0);
+                }
+                u64::from(hn_rva)
+            };
+
+            if E::IS_64 {
+                write_ul64(&mut tail_buf[ilt_cursor..ilt_cursor + 8], entry_val);
+                write_ul64(&mut tail_buf[iat_cursor..iat_cursor + 8], entry_val);
+            } else {
+                write_ul32(&mut tail_buf[ilt_cursor..ilt_cursor + 4], entry_val as u32);
+                write_ul32(&mut tail_buf[iat_cursor..iat_cursor + 4], entry_val as u32);
+            }
+
+            let slot_rva = tail_rva + iat_cursor as u32;
+            ctx.imports[imp_idx].iat_rva = slot_rva;
+            let imp_sym_id = ctx.imports[imp_idx].imp_sym_id;
+            ctx.symbols.syms[imp_sym_id as usize].rva = u64::from(slot_rva);
+            ctx.symbols.syms[imp_sym_id as usize].out_sec_idx =
+                ctx.idata.sec_idx.map_or(0, |i| (i + 1) as u16);
+            ctx.symbols.syms[imp_sym_id as usize].out_sec_rva = u64::from(idata_rva);
+
+            ilt_cursor += slot_sz;
+            iat_cursor += slot_sz;
+        }
+        ilt_cursor += slot_sz;
+        iat_cursor += slot_sz;
+
+        let desc_off = dll_idx * size_of::<ImportDescriptor>();
+        let (dll_rva, dll_ilt_off, dll_iat_off) = dll_name_rvas[dll_idx];
+        let desc = ImportDescriptor {
+            import_lookup_table_rva: U32::new(tail_rva + dll_ilt_off as u32),
+            time_date_stamp: U32::new(0),
+            forwarder_chain: U32::new(0),
+            name_rva: U32::new(dll_rva),
+            import_address_table_rva: U32::new(tail_rva + dll_iat_off as u32),
+        };
+        desc.write(&mut idt_buf[desc_off..desc_off + size_of::<ImportDescriptor>()]);
+    }
+
+    ctx.idata.short_idt_bytes = idt_buf;
+    ctx.idata.bytes = tail_buf;
+    ctx.idata.idt_rva = idata_rva;
+    ctx.idata.idt_size = ctx.idata.classic_idt_bytes_len + short_idt_size as u32;
+    ctx.idata.iat_rva = if ctx.idata.classic_iat_len > 0 {
+        idata_rva + ctx.idata.classic_iat_off
+    } else {
+        tail_rva + iat_offset as u32
+    };
+    ctx.idata.iat_size = if ctx.idata.classic_iat_len > 0 {
+        ctx.idata.classic_iat_len
+    } else {
+        iat_size as u32
+    };
 }
 
 /// Builds `.edata` (Export Directory Table, EAT, Name Pointer Table, Ordinal Table, Strings).

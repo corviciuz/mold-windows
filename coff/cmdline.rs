@@ -188,6 +188,11 @@ pub struct ParsedArgs {
     pub pdb_stripped_path: Option<PathBuf>,
     pub pdb_source_paths: Vec<PathBuf>,
     pub strip_debug: bool,
+    pub output_def: Option<PathBuf>,
+    pub kill_at: bool,
+    pub exclude_all_symbols: bool,
+    pub exclude_symbols: HashSet<String>,
+    pub exclude_libs: HashSet<String>,
 }
 
 impl Default for ParsedArgs {
@@ -271,6 +276,11 @@ impl Default for ParsedArgs {
             pdb_stripped_path: None,
             pdb_source_paths: Vec::new(),
             strip_debug: false,
+            output_def: None,
+            kill_at: false,
+            exclude_all_symbols: false,
+            exclude_symbols: HashSet::new(),
+            exclude_libs: HashSet::new(),
         }
     }
 }
@@ -712,6 +722,8 @@ fn apply_flag(
         } else if key.eq_ignore_ascii_case("pdbsourcepath") {
             let v = val.unwrap_or_else(|| fatal!("missing value for /pdbsourcepath:"));
             parsed.pdb_source_paths.push(PathBuf::from(v));
+        } else if key.eq_ignore_ascii_case("kill-at") {
+            parsed.kill_at = true;
         } else if key.eq_ignore_ascii_case("incremental")
             || key.eq_ignore_ascii_case("errorreport")
             || key.eq_ignore_ascii_case("tlbid")

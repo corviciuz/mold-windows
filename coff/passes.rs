@@ -10,14 +10,86 @@ use mold_common::parallel::rayon::prelude::*;
 
 use crate::arch::Target;
 use crate::chunks::{
-    build_base_relocs, build_delay_rdata, build_edata, build_idata, total_headers_size,
-    write_pe_checksum, write_pe_headers,
+    build_base_relocs, build_delay_rdata, build_edata, build_idata, count_short_import_dlls,
+    total_headers_size, write_pe_checksum, write_pe_headers,
 };
 use crate::context::{Context, DelayDllLayout, GuardTarget, OutputSection, RangeIsland};
 use crate::input_files::RelocTarget;
 use crate::pe::*;
 use crate::rsrc::build_rsrc_section;
 use crate::symbol::{FileId, SymbolKind};
+
+fn compute_idata_groups<E: Target>(ctx: &Context<E>) -> Vec<(u32, u8)> {
+    let mut groups = vec![(0u32, 1u8); ctx.objs.len()];
+    let mut iname_to_tail: HashMap<u32, u32> = HashMap::new();
+
+    for (gid, sym) in ctx.symbols.syms.iter().enumerate() {
+        if sym.kind == SymbolKind::DefinedSection
+            && sym.name.ends_with(b"_iname")
+            && let Some(FileId::Obj(oi)) = sym.file
+        {
+            let obj = &ctx.objs[oi as usize];
+            if !obj.sections.iter().any(|s| s.name == b".idata$2") {
+                iname_to_tail.insert(gid as u32, oi);
+                groups[oi as usize] = (oi, 2);
+            }
+        }
+    }
+    if iname_to_tail.is_empty() {
+        return groups;
+    }
+
+    let mut head_to_tail: HashMap<u32, u32> = HashMap::new();
+    for (oi, obj) in ctx.objs.iter().enumerate() {
+        let mut group = None;
+        for sec in &obj.sections {
+            if sec.name == b".idata$2" {
+                for r in sec.relocs {
+                    let sym_idx = r.symbol_table_index.get() as usize;
+                    if let Some(RelocTarget::Global(gid)) = obj.reloc_targets.get(sym_idx) {
+                        let res = ctx.symbols.resolve_alias(*gid);
+                        if let Some(&tail_oi) = iname_to_tail.get(&res) {
+                            group = Some(tail_oi);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(tail_oi) = group {
+            groups[oi] = (tail_oi, 0);
+            for ext in &obj.ext_symbols {
+                if let Some(RelocTarget::Global(gid)) = obj.reloc_targets.get(ext.sym_idx as usize) {
+                    let res = ctx.symbols.resolve_alias(*gid);
+                    if ctx.symbols.syms[res as usize].file == Some(FileId::Obj(oi as u32)) {
+                        head_to_tail.insert(res, tail_oi);
+                    }
+                }
+            }
+        }
+    }
+
+    for (oi, obj) in ctx.objs.iter().enumerate() {
+        if groups[oi].1 != 1 {
+            continue;
+        }
+        'sec_loop: for sec in &obj.sections {
+            if sec.base_name == b".idata" {
+                for r in sec.relocs {
+                    let sym_idx = r.symbol_table_index.get() as usize;
+                    if let Some(RelocTarget::Global(gid)) = obj.reloc_targets.get(sym_idx) {
+                        let res = ctx.symbols.resolve_alias(*gid);
+                        if let Some(&tail_oi) = head_to_tail.get(&res) {
+                            groups[oi] = (tail_oi, 1);
+                            break 'sec_loop;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    groups
+}
 
 fn resolve_merge_target<'a>(
     name: &'a [u8],
@@ -234,11 +306,15 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         );
     }
 
+    let idata_groups = compute_idata_groups(ctx);
+
     // Sort members within each output section: initialized before BSS, then by
     // original base name (keeping `.CRT$XCA`..`.CRT$XCZ` contiguous!), then `$`-suffix.
     // For MinGW `.rdata`, place normal `.rdata`/`.CRT`/`.xdata` first, then `.ctors*`, then `.dtors*`.
+    // For `.idata`, keep classic GNU `dlltool` members grouped per DLL as `(Head, Stubs..., Tail)`.
     for osec in &mut osecs {
         let is_mingw_rdata = ctx.args.mingw && osec.name == b".rdata";
+        let is_idata = osec.name == b".idata";
         osec.members.sort_by(|&(ao, as_idx), &(bo, bs_idx)| {
             let sa = &ctx.objs[ao as usize].sections[as_idx as usize];
             let sb = &ctx.objs[bo as usize].sections[bs_idx as usize];
@@ -255,12 +331,16 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
             };
             let a_other = sa.base_name != osec.name.as_slice();
             let b_other = sb.base_name != osec.name.as_slice();
+            let (ag, ar) = if is_idata { idata_groups[ao as usize] } else { (0, 0) };
+            let (bg, br) = if is_idata { idata_groups[bo as usize] } else { (0, 0) };
             sa.is_bss()
                 .cmp(&sb.is_bss())
                 .then(group_rank(sa.base_name).cmp(&group_rank(sb.base_name)))
                 .then(a_other.cmp(&b_other))
                 .then(sa.base_name.cmp(sb.base_name))
                 .then(sa.suffix.cmp(sb.suffix))
+                .then(ag.cmp(&bg))
+                .then(ar.cmp(&br))
                 .then(ao.cmp(&bo))
                 .then(as_idx.cmp(&bs_idx))
         });
@@ -287,11 +367,17 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
                 })
     });
 
-    // Determine whether `.idata` is needed (excluding delay-loaded imports).
+    // Determine whether `.idata` is needed (short imports and/or classic GNU `dlltool` `.idata$*` objects).
     let has_imports = ctx.imports.iter().any(|imp| {
         !imp.is_delay && (imp.needs_thunk || ctx.symbols.syms[imp.imp_sym_id as usize].is_referenced())
     });
-    if has_imports {
+    let existing_idata = osecs.iter().position(|o| o.name == b".idata");
+    ctx.idata.has_classic = existing_idata.is_some();
+    if let Some(pos) = existing_idata {
+        osecs[pos].characteristics |=
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+        ctx.idata.sec_idx = Some(pos);
+    } else if has_imports {
         ctx.idata.sec_idx = Some(osecs.len());
         osecs.push(OutputSection {
             name: b".idata".to_vec(),
@@ -354,7 +440,7 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
 
     // Compute intra-section offsets for all input sections, thunks, and COMMON symbols.
     for (osec_idx, osec) in osecs.iter_mut().enumerate() {
-        if Some(osec_idx) == ctx.idata.sec_idx
+        if (Some(osec_idx) == ctx.idata.sec_idx && !ctx.idata.has_classic)
             || Some(osec_idx) == ctx.edata.sec_idx
             || Some(osec_idx) == ctx.rsrc.sec_idx
         {
@@ -364,14 +450,55 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         let mut has_init = false;
         let mut has_bss = false;
         let is_mingw_rdata = ctx.args.mingw && osec.name == b".rdata";
+        let is_classic_idata = Some(osec_idx) == ctx.idata.sec_idx && ctx.idata.has_classic;
         let mut in_ctors = false;
         let mut in_dtors = false;
+
+        let n_short_dlls = if is_classic_idata { count_short_import_dlls(ctx) } else { 0 };
+        let has_classic_idata3 = is_classic_idata
+            && osec
+                .members
+                .iter()
+                .any(|&(oi, si)| ctx.objs[oi as usize].sections[si as usize].suffix == b"3");
+        let short_idt_reserve = if is_classic_idata {
+            if n_short_dlls > 0 {
+                (n_short_dlls + 1) * size_of::<ImportDescriptor>()
+            } else if !has_classic_idata3 {
+                size_of::<ImportDescriptor>()
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let mut idt_inserted = false;
+        let mut seen_suffix4 = false;
+        let mut seen_suffix5 = false;
+        let mut classic_iat_start: Option<u32> = None;
+        let mut classic_iat_end: u32 = 0;
 
         let slot_sz = if E::IS_64 { 8u64 } else { 4u64 };
         for (m_pos, &(obj_idx, sec_idx)) in osec.members.iter().enumerate() {
             let sec = &mut ctx.objs[obj_idx as usize].sections[sec_idx as usize];
             if sec.is_bss() {
                 continue;
+            }
+            if is_classic_idata {
+                if !idt_inserted && sec.suffix != b"2" {
+                    ctx.idata.classic_idt_bytes_len = init_off as u32;
+                    ctx.idata.short_idt_off = init_off as u32;
+                    init_off += short_idt_reserve as u64;
+                    idt_inserted = true;
+                }
+                if !seen_suffix4 && sec.suffix == b"4" {
+                    seen_suffix4 = true;
+                    init_off = align_to(init_off, slot_sz);
+                }
+                if !seen_suffix5 && sec.suffix == b"5" {
+                    seen_suffix5 = true;
+                    init_off = align_to(init_off, slot_sz);
+                    classic_iat_start = Some(init_off as u32);
+                }
             }
             if is_mingw_rdata {
                 if is_ctor_sec(sec.base_name) && !in_ctors {
@@ -403,7 +530,27 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
             init_off = align_to(init_off, align);
             sec.out_offset = init_off;
             init_off += sec.data.len() as u64;
+            if is_classic_idata && sec.suffix == b"5" {
+                classic_iat_end = init_off as u32;
+            }
             let _ = m_pos;
+        }
+
+        if is_classic_idata {
+            has_init = true;
+            if !idt_inserted {
+                ctx.idata.classic_idt_bytes_len = init_off as u32;
+                ctx.idata.short_idt_off = init_off as u32;
+                init_off += short_idt_reserve as u64;
+            }
+            if let Some(start) = classic_iat_start {
+                ctx.idata.classic_iat_off = start;
+                ctx.idata.classic_iat_len = classic_iat_end.saturating_sub(start);
+            }
+            init_off = align_to(init_off, slot_sz);
+            ctx.idata.short_tail_off = init_off as u32;
+            build_idata(ctx, 0);
+            init_off += ctx.idata.bytes.len() as u64;
         }
 
         if is_mingw_rdata && need_mingw_rdata {
@@ -563,9 +710,11 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         if Some(idx) == ctx.idata.sec_idx {
             let rva = ctx.output_sections[idx].rva;
             build_idata(ctx, rva);
-            let len = ctx.idata.bytes.len() as u32;
-            ctx.output_sections[idx].vsize = len;
-            ctx.output_sections[idx].raw_size = align_to(u64::from(len), file_align) as u32;
+            if !ctx.idata.has_classic {
+                let len = ctx.idata.bytes.len() as u32;
+                ctx.output_sections[idx].vsize = len;
+                ctx.output_sections[idx].raw_size = align_to(u64::from(len), file_align) as u32;
+            }
         }
         let vsize = ctx.output_sections[idx].vsize;
         rva_cursor += align_to(u64::from(vsize.max(1)), sec_align);
@@ -873,9 +1022,11 @@ fn assign_symbol_rvas<E: Target>(ctx: &mut Context<E>) {
         12 + (ctx.mingw.pseudo_relocs.len() as u32) * 12
     };
 
-    for sym in &mut ctx.symbols.syms {
-        match sym.kind {
+    for sym_i in 0..ctx.symbols.syms.len() {
+        let kind = ctx.symbols.syms[sym_i].kind;
+        match kind {
             SymbolKind::DefinedSection => {
+                let sym = &mut ctx.symbols.syms[sym_i];
                 if let Some(crate::symbol::FileId::Obj(obj_idx)) = sym.file {
                     let sec = &ctx.objs[obj_idx as usize].sections[sym.index as usize];
                     let osec = &ctx.output_sections[sec.out_sec_idx as usize];
@@ -885,6 +1036,7 @@ fn assign_symbol_rvas<E: Target>(ctx: &mut Context<E>) {
                 }
             }
             SymbolKind::DefinedCommon => {
+                let sym = &mut ctx.symbols.syms[sym_i];
                 let osec = &ctx.output_sections[sym.index as usize];
                 // Note: for DefinedCommon we stored section-relative offset in `sym.rva` only once;
                 // recompute carefully by tracking `out_sec_rva` so repeated calls stay idempotent!
@@ -899,18 +1051,40 @@ fn assign_symbol_rvas<E: Target>(ctx: &mut Context<E>) {
                 }
             }
             SymbolKind::ImportThunk => {
+                let sym = &mut ctx.symbols.syms[sym_i];
                 let imp = &ctx.imports[sym.index as usize];
                 sym.rva = u64::from(imp.thunk_rva);
                 sym.out_sec_idx = text_sec_idx;
                 sym.out_sec_rva = u64::from(text_sec_rva);
             }
             SymbolKind::ImportDataPseudo => {
-                let imp = &ctx.imports[sym.index as usize];
-                sym.rva = u64::from(imp.iat_rva);
-                sym.out_sec_idx = idata_sec_1based;
-                sym.out_sec_rva = u64::from(idata_sec_rva);
+                let slot_id = ctx.symbols.syms[sym_i].index as usize;
+                let slot = &ctx.symbols.syms[slot_id];
+                let (rva, out_sec, out_sec_rva) = if slot.kind == SymbolKind::ImportSlot {
+                    let imp = &ctx.imports[slot.index as usize];
+                    (u64::from(imp.iat_rva), idata_sec_1based, u64::from(idata_sec_rva))
+                } else if slot.kind == SymbolKind::DefinedSection {
+                    if let Some(FileId::Obj(oi)) = slot.file {
+                        let sec = &ctx.objs[oi as usize].sections[slot.index as usize];
+                        let osec_rva = ctx.output_sections[sec.out_sec_idx as usize].rva;
+                        (
+                            u64::from(osec_rva) + sec.out_offset + slot.value,
+                            (sec.out_sec_idx + 1) as u16,
+                            u64::from(osec_rva),
+                        )
+                    } else {
+                        (slot.rva, slot.out_sec_idx, slot.out_sec_rva)
+                    }
+                } else {
+                    (slot.rva, slot.out_sec_idx, slot.out_sec_rva)
+                };
+                let sym = &mut ctx.symbols.syms[sym_i];
+                sym.rva = rva;
+                sym.out_sec_idx = out_sec;
+                sym.out_sec_rva = out_sec_rva;
             }
             SymbolKind::DefinedSynthetic => {
+                let sym = &mut ctx.symbols.syms[sym_i];
                 let (rva, sec_1based, sec_rva) = match sym.name {
                     b"__CTOR_LIST__" | b"___CTOR_LIST__" => (
                         rdata_rva + ctx.mingw.ctor_header_off.unwrap_or(0),
@@ -964,11 +1138,13 @@ fn assign_symbol_rvas<E: Target>(ctx: &mut Context<E>) {
                 sym.out_sec_rva = u64::from(sec_rva);
             }
             SymbolKind::DefinedAbsolute => {
+                let sym = &mut ctx.symbols.syms[sym_i];
                 sym.rva = sym.value;
                 sym.out_sec_idx = 0;
                 sym.out_sec_rva = 0;
             }
             SymbolKind::DefinedImageBase => {
+                let sym = &mut ctx.symbols.syms[sym_i];
                 sym.rva = 0;
                 sym.out_sec_idx = 0;
                 sym.out_sec_rva = 0;
@@ -1416,7 +1592,7 @@ fn build_pseudo_relocs<E: Target>(ctx: &mut Context<E>) {
     bytes.extend_from_slice(&0u32.to_le_bytes());
     bytes.extend_from_slice(&1u32.to_le_bytes());
     for pr in &ctx.mingw.pseudo_relocs {
-        let sym_rva = ctx.imports[pr.imp_idx as usize].iat_rva;
+        let sym_rva = ctx.symbols.syms[pr.imp_sym_id as usize].rva as u32;
         let sec = &ctx.objs[pr.target_obj as usize].sections[pr.target_sec as usize];
         let osec_rva = ctx.output_sections[sec.out_sec_idx as usize].rva;
         let target_rva = osec_rva + sec.out_offset as u32 + pr.reloc_off;
@@ -1453,7 +1629,7 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
 
     let reloc_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     jobs.into_par_iter().zip(slices).for_each(|((osec_idx, _), sec_buf)| {
-        if Some(osec_idx) == ctx.idata.sec_idx {
+        if Some(osec_idx) == ctx.idata.sec_idx && !ctx.idata.has_classic {
             sec_buf[..ctx.idata.bytes.len()].copy_from_slice(&ctx.idata.bytes);
             return;
         }
@@ -1574,6 +1750,18 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
                 }
             }
         });
+
+        if Some(osec_idx) == ctx.idata.sec_idx && ctx.idata.has_classic {
+            if !ctx.idata.short_idt_bytes.is_empty() {
+                let off = ctx.idata.short_idt_off as usize;
+                sec_buf[off..off + ctx.idata.short_idt_bytes.len()]
+                    .copy_from_slice(&ctx.idata.short_idt_bytes);
+            }
+            if !ctx.idata.bytes.is_empty() {
+                let off = ctx.idata.short_tail_off as usize;
+                sec_buf[off..off + ctx.idata.bytes.len()].copy_from_slice(&ctx.idata.bytes);
+            }
+        }
 
         // Write synthetic MinGW ctor/dtor sentinels and pseudo-reloc table in `.rdata`.
         if Some(osec_idx) == ctx.mingw.rdata_sec_idx {

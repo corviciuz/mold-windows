@@ -4,6 +4,8 @@ use std::path::Path;
 
 use mold_common::fatal;
 
+use crate::arch::Target;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportSpec {
     pub name: String,
@@ -287,6 +289,28 @@ pub fn parse_def_file(path: &Path) -> DefFile {
     }
 
     def
+}
+
+/// Emits a `.def` file listing resolved exports (`--output-def <path>`).
+pub fn write_output_def<E: Target>(ctx: &crate::context::Context<E>, path: &Path) {
+    use std::fmt::Write as _;
+    let mut out = String::from("EXPORTS\n");
+    for exp in &ctx.exports {
+        let _ = write!(out, "    {} @{}", exp.name, exp.ordinal);
+        if exp.noname {
+            out.push_str(" NONAME");
+        }
+        if exp.data {
+            out.push_str(" DATA");
+        }
+        if let Some(fwd) = &exp.forward_to {
+            let _ = write!(out, " ={fwd}");
+        }
+        out.push('\n');
+    }
+    if let Err(e) = std::fs::write(path, out) {
+        fatal!("cannot write .def file {}: {e}", path.display());
+    }
 }
 
 #[cfg(test)]

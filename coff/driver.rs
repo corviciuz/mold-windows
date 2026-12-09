@@ -159,6 +159,11 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
         mold_common::error::checkpoint();
     }
 
+    if let Some(def_path) = &ctx.args.output_def {
+        crate::def::write_output_def(&ctx, def_path);
+        mold_common::error::checkpoint();
+    }
+
     if ctx.args.manifest_mode == crate::cmdline::ManifestMode::Sidecar {
         let out_path = ctx.args.manifest_file.clone().unwrap_or_else(|| {
             let mut p = ctx.resolved_output_path().into_os_string();

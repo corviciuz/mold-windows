@@ -1016,6 +1016,14 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
     }
 
     if ctx.args.mingw {
+        pull_mingw_auto_import_stubs(ctx, &mut state);
+        resolve_loop(
+            ctx,
+            &mut state,
+            &mut queued_export_count,
+            &mut entry_seeded,
+            &mut delay_helper_seeded,
+        );
         resolve_mingw_auto_imports(ctx);
     }
 
@@ -1074,15 +1082,14 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                         let imp_slot_id = ctx.imports[imp_idx].imp_sym_id;
                         ctx.symbols.syms[imp_slot_id as usize].mark_referenced();
                     } else if sym.kind == SymbolKind::ImportDataPseudo {
-                        let imp_idx = sym.index;
-                        let imp_slot_id = ctx.imports[imp_idx as usize].imp_sym_id;
+                        let imp_slot_id = sym.index;
                         ctx.symbols.syms[imp_slot_id as usize].mark_referenced();
                         let bits = match rel.reloc_type.get() {
                             IMAGE_REL_AMD64_ADDR64 => 64,
                             _ => 32,
                         };
                         ctx.mingw.pseudo_relocs.push(PseudoRelocEntry {
-                            imp_idx,
+                            imp_sym_id: imp_slot_id,
                             target_obj: obj_idx as u32,
                             target_sec: sec_idx as u32,
                             reloc_off: rel.virtual_address.get(),
@@ -1249,27 +1256,182 @@ fn finalize_guard_cf<E: Target>(ctx: &mut Context<E>) {
     }
 }
 
+fn obj_archive_name(obj: &ObjectFile) -> Option<String> {
+    let s = obj.name.to_string_lossy();
+    let paren = s.rfind('(')?;
+    if !s.ends_with(')') {
+        return None;
+    }
+    let archive_path = &s[..paren];
+    let fname = std::path::Path::new(archive_path)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or(archive_path);
+    Some(fname.to_ascii_lowercase())
+}
+
+fn is_mingw_auto_export_excluded(
+    ctx: &Context<impl Target>,
+    sym: &crate::symbol::Symbol,
+    is_64: bool,
+) -> bool {
+    let name = String::from_utf8_lossy(sym.name);
+    if name.starts_with('.')
+        || name.starts_with("__imp_")
+        || name.starts_with("_imp__")
+        || name.starts_with("_head_")
+        || name.starts_with("__crt")
+        || name.starts_with("___crt")
+        || name.starts_with("__mingw_")
+        || name.starts_with("__gcc_")
+        || name.starts_with("___chkstk")
+        || name.starts_with("__chkstk")
+        || name.ends_with("_iname")
+        || matches!(
+            name.as_ref(),
+            "_DllMainCRTStartup"
+                | "DllMainCRTStartup"
+                | "__DllMainCRTStartup"
+                | "DllMain"
+                | "_DllMain@12"
+                | "DllEntryPoint"
+                | "_CRT_INIT"
+                | "_initterm"
+                | "_initterm_e"
+                | "__acrt_iob_func"
+                | "_execute_onexit_table"
+                | "_initialize_onexit_table"
+                | "_register_onexit_function"
+                | "_pei386_runtime_relocator"
+                | "__do_global_ctors"
+                | "__do_global_dtors"
+                | "__CTOR_LIST__"
+                | "___CTOR_LIST__"
+                | "__DTOR_LIST__"
+                | "___DTOR_LIST__"
+                | "__RUNTIME_PSEUDO_RELOC_LIST__"
+                | "__RUNTIME_PSEUDO_RELOC_LIST_END__"
+                | "_tls_used"
+                | "__tls_used"
+                | "_load_config_used"
+                | "__load_config_used"
+                | "__alloca"
+        )
+    {
+        return true;
+    }
+
+    if ctx.args.exclude_symbols.contains(name.as_ref())
+        || (!is_64
+            && name
+                .strip_prefix('_')
+                .is_some_and(|stripped| ctx.args.exclude_symbols.contains(stripped)))
+    {
+        return true;
+    }
+
+    if let Some(FileId::Obj(oi)) = sym.file {
+        let obj = &ctx.objs[oi as usize];
+        // Never re-export imported DLL stub functions from `.dll.a` objects
+        if obj.sections.iter().any(|s| s.name == b".idata$7") {
+            return true;
+        }
+        let fname_only = obj
+            .name
+            .file_name()
+            .and_then(|f| f.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            fname_only.as_str(),
+            "crt2.o" | "crt2u.o" | "dllcrt2.o" | "crtbegin.o" | "crtend.o" | "crtdll.o"
+        ) {
+            return true;
+        }
+        if let Some(lib_lower) = obj_archive_name(obj) {
+            if ctx.args.exclude_libs.contains("all")
+                || ctx.args.exclude_libs.contains(&lib_lower)
+                || matches!(
+                    lib_lower.as_str(),
+                    "libgcc.a"
+                        | "libgcc_s.a"
+                        | "libgcc_eh.a"
+                        | "libstdc++.a"
+                        | "libstdc++.dll.a"
+                        | "libmingw32.a"
+                        | "libmingwex.a"
+                        | "libmoldname.a"
+                        | "libmsvcrt.a"
+                        | "libmsvcrt-os.a"
+                        | "libucrt.a"
+                        | "libucrtbase.a"
+                        | "libpthread.a"
+                        | "libpthread.dll.a"
+                        | "libwinpthread.a"
+                        | "libwinpthread.dll.a"
+                        | "libkernel32.a"
+                        | "libuser32.a"
+                        | "libadvapi32.a"
+                        | "libshell32.a"
+                        | "libgfortran.a"
+                        | "libquadmath.a"
+                        | "libc++.a"
+                        | "libunwind.a"
+                )
+                || lib_lower.starts_with("libclang_rt.")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn kill_stdcall_at(name: &str) -> Option<&str> {
+    let pos = name.rfind('@')?;
+    let digits = &name[pos + 1..];
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Some(&name[..pos])
+    } else {
+        None
+    }
+}
+
 fn finalize_exports<E: Target>(ctx: &mut Context<E>) {
     let mut raw_exports = std::mem::take(&mut ctx.args.exports);
-    if raw_exports.is_empty() && ctx.args.dll && ctx.args.export_all_symbols {
+    if ctx.args.dll
+        && !ctx.args.exclude_all_symbols
+        && (ctx.args.export_all_symbols || (ctx.args.mingw && raw_exports.is_empty()))
+    {
         for sym in &ctx.symbols.syms {
-            if sym.kind == SymbolKind::DefinedSection {
-                let s = String::from_utf8_lossy(sym.name);
-                if s.starts_with('.')
-                    || matches!(
-                        s.as_ref(),
-                        "_DllMainCRTStartup" | "DllMainCRTStartup" | "DllMain"
-                    )
-                {
+            if matches!(sym.kind, SymbolKind::DefinedSection | SymbolKind::DefinedLto) {
+                if is_mingw_auto_export_excluded(ctx, sym, E::IS_64) {
                     continue;
                 }
+                let s = String::from_utf8_lossy(sym.name);
+                let (exp_name, ext_name) = if !E::IS_64 {
+                    if let Some(stripped) = s.strip_prefix('_') {
+                        (stripped.to_owned(), Some(s.into_owned()))
+                    } else {
+                        (s.into_owned(), None)
+                    }
+                } else {
+                    (s.into_owned(), None)
+                };
+                let data = match sym.file {
+                    Some(FileId::Obj(oi)) => ctx.objs[oi as usize]
+                        .sections
+                        .get(sym.index as usize)
+                        .is_some_and(|sec| (sec.characteristics & IMAGE_SCN_CNT_CODE) == 0),
+                    _ => false,
+                };
                 raw_exports.push(ExportSpec {
-                    name: s.into_owned(),
-                    ext_name: None,
+                    name: exp_name,
+                    ext_name,
                     forward_to: None,
                     ordinal: None,
                     noname: false,
-                    data: false,
+                    data,
                     private: false,
                 });
             }
@@ -1278,6 +1440,20 @@ fn finalize_exports<E: Target>(ctx: &mut Context<E>) {
 
     if raw_exports.is_empty() {
         return;
+    }
+
+    if ctx.args.kill_at {
+        for exp in &mut raw_exports {
+            if exp.forward_to.is_none()
+                && let Some(stripped) = kill_stdcall_at(&exp.name)
+            {
+                let orig = exp.name.clone();
+                if exp.ext_name.is_none() {
+                    exp.ext_name = Some(orig);
+                }
+                exp.name = stripped.to_owned();
+            }
+        }
     }
 
     let mut deduped: Vec<ExportSpec> = Vec::with_capacity(raw_exports.len());
@@ -1410,6 +1586,54 @@ fn finalize_delay_loads<E: Target>(ctx: &mut Context<E>) {
     }
 }
 
+fn pull_mingw_auto_import_stubs<E: Target>(
+    ctx: &mut Context<E>,
+    state: &mut ResolutionState,
+) {
+    let mut undef_names: Vec<&'static [u8]> = Vec::new();
+    for obj in &ctx.objs {
+        for sec in &obj.sections {
+            if !sec.live {
+                continue;
+            }
+            for rel in sec.relocs {
+                let sym_idx = rel.symbol_table_index.get() as usize;
+                if let Some(RelocTarget::Global(gid)) = obj.reloc_targets.get(sym_idx) {
+                    let resolved = ctx.symbols.resolve_alias(*gid);
+                    let sym = &ctx.symbols.syms[resolved as usize];
+                    if !sym.is_defined() {
+                        undef_names.push(sym.name);
+                    }
+                }
+            }
+        }
+    }
+    undef_names.sort_unstable();
+    undef_names.dedup();
+
+    for name in undef_names {
+        let mut imp_cand = Vec::with_capacity(6 + name.len());
+        imp_cand.extend_from_slice(b"__imp_");
+        imp_cand.extend_from_slice(name);
+        let found_in_sym = ctx
+            .symbols
+            .lookup(&imp_cand)
+            .is_some_and(|id| ctx.symbols.syms[id as usize].is_defined());
+        if !found_in_sym && ctx.archives.iter().any(|ar| ar.lookup(&imp_cand).is_some()) {
+            let imp_id = ctx.symbols.get_or_intern(Vec::leak(imp_cand));
+            state.undef_queue.push_back(imp_id);
+        } else if !E::IS_64 {
+            let mut imp32 = Vec::with_capacity(5 + name.len());
+            imp32.extend_from_slice(b"_imp_");
+            imp32.extend_from_slice(name);
+            if ctx.archives.iter().any(|ar| ar.lookup(&imp32).is_some()) {
+                let imp_id = ctx.symbols.get_or_intern(Vec::leak(imp32));
+                state.undef_queue.push_back(imp_id);
+            }
+        }
+    }
+}
+
 fn resolve_mingw_auto_imports<E: Target>(ctx: &mut Context<E>) {
     for (imp_idx, imp) in ctx.imports.iter().enumerate() {
         if imp.import_type != IMPORT_DATA {
@@ -1420,9 +1644,44 @@ fn resolve_mingw_auto_imports<E: Target>(ctx: &mut Context<E>) {
             if !sym.is_defined() {
                 sym.kind = SymbolKind::ImportDataPseudo;
                 sym.file = Some(FileId::Import(imp_idx as u32));
-                sym.index = imp_idx as u32;
+                sym.index = imp.imp_sym_id;
             }
         }
+    }
+
+    // Also resolve undefined symbols via classic GNU `dlltool` `__imp_*` `.idata$5` symbols!
+    let mut updates: Vec<(usize, u32)> = Vec::new();
+    for (gid, sym) in ctx.symbols.syms.iter().enumerate() {
+        if sym.kind != SymbolKind::Undefined || sym.name.is_empty() {
+            continue;
+        }
+        let mut imp_cand = Vec::with_capacity(6 + sym.name.len());
+        imp_cand.extend_from_slice(b"__imp_");
+        imp_cand.extend_from_slice(sym.name);
+        let mut found_imp = ctx.symbols.lookup(&imp_cand).map(|id| ctx.symbols.resolve_alias(id));
+        if !E::IS_64 && !found_imp.is_some_and(|id| ctx.symbols.syms[id as usize].is_defined()) {
+            let mut imp32 = Vec::with_capacity(5 + sym.name.len());
+            imp32.extend_from_slice(b"_imp_");
+            imp32.extend_from_slice(sym.name);
+            found_imp = ctx.symbols.lookup(&imp32).map(|id| ctx.symbols.resolve_alias(id));
+        }
+        if let Some(imp_slot_id) = found_imp {
+            let slot_sym = &ctx.symbols.syms[imp_slot_id as usize];
+            let is_classic_idata_slot = slot_sym.kind == SymbolKind::DefinedSection
+                && matches!(slot_sym.file, Some(FileId::Obj(oi)) if ctx.objs[oi as usize]
+                    .sections
+                    .get(slot_sym.index as usize)
+                    .is_some_and(|sec| sec.base_name == b".idata"));
+            if slot_sym.kind == SymbolKind::ImportSlot || is_classic_idata_slot {
+                updates.push((gid, imp_slot_id));
+            }
+        }
+    }
+    for (gid, imp_slot_id) in updates {
+        let sym = &mut ctx.symbols.syms[gid];
+        sym.kind = SymbolKind::ImportDataPseudo;
+        sym.file = Some(FileId::Internal);
+        sym.index = imp_slot_id;
     }
 
     for (obj_idx, obj) in ctx.objs.iter_mut().enumerate() {
@@ -1456,8 +1715,7 @@ fn resolve_mingw_auto_imports<E: Target>(ctx: &mut Context<E>) {
             if ctx.symbols.syms[resolved_target as usize].kind != SymbolKind::ImportDataPseudo {
                 continue;
             }
-            let imp_idx = ctx.symbols.syms[resolved_target as usize].index as usize;
-            let imp_slot_id = ctx.imports[imp_idx].imp_sym_id;
+            let imp_slot_id = ctx.symbols.syms[resolved_target as usize].index;
 
             let Some(leader_idx) = sec.comdat_leader_sym else {
                 continue;
@@ -1521,9 +1779,12 @@ fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
         }
     }
 
-    if ctx.args.dll && ctx.args.export_all_symbols {
+    if ctx.args.dll
+        && !ctx.args.exclude_all_symbols
+        && (ctx.args.export_all_symbols || (ctx.args.mingw && ctx.args.exports.is_empty()))
+    {
         for sym in &ctx.symbols.syms {
-            if sym.kind == SymbolKind::DefinedLto && !sym.name.starts_with(b".") {
+            if sym.kind == SymbolKind::DefinedLto && !is_mingw_auto_export_excluded(ctx, sym, E::IS_64) {
                 preserve_set.insert(sym.name);
             }
         }

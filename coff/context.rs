@@ -36,7 +36,14 @@ pub struct OutputSection {
 #[derive(Default)]
 pub struct IdataLayout {
     pub sec_idx: Option<usize>,
+    pub has_classic: bool,
     pub bytes: Vec<u8>,
+    pub short_idt_off: u32,
+    pub short_idt_bytes: Vec<u8>,
+    pub short_tail_off: u32,
+    pub classic_idt_bytes_len: u32,
+    pub classic_iat_off: u32,
+    pub classic_iat_len: u32,
     pub idt_rva: u32,
     pub idt_size: u32,
     pub iat_rva: u32,
@@ -51,7 +58,7 @@ pub struct RelocLayout {
 
 #[derive(Clone, Copy, Debug)]
 pub struct PseudoRelocEntry {
-    pub imp_idx: u32,
+    pub imp_sym_id: SymbolId,
     pub target_obj: u32,
     pub target_sec: u32,
     pub reloc_off: u32,

@@ -351,6 +351,40 @@ pub fn parse_args(args: &[Cow<'_, OsStr>]) -> ParsedArgs {
             parsed.dll = true;
         } else if k == "-export-all-symbols" {
             parsed.export_all_symbols = true;
+        } else if k == "-exclude-all-symbols" {
+            parsed.exclude_all_symbols = true;
+        } else if matches!(k, "-k" | "-kill-at") {
+            parsed.kill_at = true;
+        } else if k == "-output-def" {
+            parsed.output_def = Some(PathBuf::from(next_arg(args, &mut i, s).as_ref()));
+        } else if let Some(v) = k.strip_prefix("-output-def=") {
+            parsed.output_def = Some(PathBuf::from(v));
+        } else if k == "-exclude-symbols" {
+            let v = next_arg(args, &mut i, s);
+            for item in v.split([',', ':']) {
+                if !item.is_empty() {
+                    parsed.exclude_symbols.insert(item.to_owned());
+                }
+            }
+        } else if let Some(v) = k.strip_prefix("-exclude-symbols=") {
+            for item in v.split([',', ':']) {
+                if !item.is_empty() {
+                    parsed.exclude_symbols.insert(item.to_owned());
+                }
+            }
+        } else if k == "-exclude-libs" {
+            let v = next_arg(args, &mut i, s);
+            for item in v.split([',', ':']) {
+                if !item.is_empty() {
+                    parsed.exclude_libs.insert(item.to_ascii_lowercase());
+                }
+            }
+        } else if let Some(v) = k.strip_prefix("-exclude-libs=") {
+            for item in v.split([',', ':']) {
+                if !item.is_empty() {
+                    parsed.exclude_libs.insert(item.to_ascii_lowercase());
+                }
+            }
         } else if k == "-out-implib" {
             parsed.implib = Some(PathBuf::from(next_arg(args, &mut i, s).as_ref()));
         } else if let Some(v) = k.strip_prefix("-out-implib=") {
@@ -375,8 +409,7 @@ pub fn parse_args(args: &[Cow<'_, OsStr>]) -> ParsedArgs {
                 | "-h"
                 | "-z"
                 | "-Map"
-                | "-icf"
-                | "-output-def"
+                | "-sysroot"
                 | "-plugin"
                 | "-plugin-opt"
                 | "-threads"
@@ -391,6 +424,17 @@ pub fn parse_args(args: &[Cow<'_, OsStr>]) -> ParsedArgs {
                 | "-wrap"
         ) {
             let _ = next_arg(args, &mut i, s);
+        } else if k == "-icf" {
+            let v = next_arg(args, &mut i, s);
+            parsed.opt_icf = if v.eq_ignore_ascii_case("none") {
+                crate::cmdline::IcfMode::None
+            } else if v.eq_ignore_ascii_case("safe") {
+                crate::cmdline::IcfMode::Safe
+            } else if v.eq_ignore_ascii_case("all") {
+                crate::cmdline::IcfMode::All
+            } else {
+                fatal!("unknown --icf value: {v}");
+            };
         } else if k == "-gc-sections" {
             parsed.opt_ref = Some(true);
         } else if k == "-no-gc-sections" {
@@ -461,23 +505,25 @@ pub fn parse_args(args: &[Cow<'_, OsStr>]) -> ParsedArgs {
                 | "-tsaware"
                 | "-disable-tsaware"
                 | "-allow-multiple-definition"
-                | "-exclude-all-symbols"
-                | "-kill-at"
                 | "-fatal-warnings"
                 | "-no-fatal-warnings"
                 | "-color-diagnostics"
                 | "-no-color-diagnostics"
                 | "-eh-frame-hdr"
                 | "-no-undefined"
+                | "-allow-shlib-undefined"
+                | "-enable-long-section-names"
+                | "-disable-long-section-names"
+                | "-no-insert-timestamp"
                 | "-pie"
                 | "-no-pie"
         ) || k.starts_with("-O")
+            || k.starts_with("-sysroot=")
             || k.starts_with("-build-id=")
             || k.starts_with("-Map=")
             || k.starts_with("-threads=")
             || k.starts_with("-major-")
             || k.starts_with("-minor-")
-            || k.starts_with("-output-def=")
             || k.starts_with("-error-limit=")
             || k.starts_with("-color-diagnostics=")
             || k.starts_with("-sort-section")
@@ -556,6 +602,14 @@ mod tests {
             "windows:6.1",
             "--nxcompat",
             "--gc-sections",
+            "--kill-at",
+            "--exclude-all-symbols",
+            "--output-def=out.def",
+            "--exclude-symbols=sym_a,sym_b",
+            "--exclude-libs=libfoo.a:libbar.a",
+            "--sysroot=D:/msys64/mingw64",
+            "--icf",
+            "all",
             "--defsym",
             "my_abs=0x1234",
             "--defsym=alias_a=target_b",
@@ -574,6 +628,19 @@ mod tests {
         assert_eq!(parsed.inputs, vec![PathBuf::from("crt2.o"), PathBuf::from("bar.a"), dummy_lib]);
         assert!(parsed.whole_archive_indices.contains(&1));
         assert!(!parsed.whole_archive_indices.contains(&0));
+        assert!(parsed.kill_at);
+        assert!(parsed.exclude_all_symbols);
+        assert_eq!(parsed.output_def.as_deref(), Some(Path::new("out.def")));
+        assert!(parsed.exclude_symbols.contains("sym_a"));
+        assert!(parsed.exclude_symbols.contains("sym_b"));
+        assert!(parsed.exclude_libs.contains("libfoo.a"));
+        assert!(parsed.exclude_libs.contains("libbar.a"));
+        assert_eq!(parsed.opt_icf, crate::cmdline::IcfMode::All);
+
+        let pe32 = parse_args(&to_args(&["ld", "-m", "i386pe", "a.o"]));
+        assert_eq!(pe32.machine, "i386");
+        let pe_arm = parse_args(&to_args(&["ld", "-m", "arm64pe", "a.o"]));
+        assert_eq!(pe_arm.machine, "arm64");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
