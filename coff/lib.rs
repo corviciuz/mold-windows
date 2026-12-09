@@ -6,6 +6,7 @@ pub mod arm64;
 pub mod chunks;
 pub mod cmdline;
 pub mod context;
+pub mod cv;
 pub mod def;
 pub mod driver;
 pub mod gc;
