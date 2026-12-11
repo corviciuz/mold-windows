@@ -429,7 +429,9 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
             (s.value.get(), s.section_number.get(), s.storage_class, s.number_of_aux_symbols as usize)
         } else {
             let s = record_from_bytes::<CoffSym16>(entry);
-            (s.value.get(), i32::from(s.section_number.get()), s.storage_class, s.number_of_aux_symbols as usize)
+            let raw = s.section_number.get();
+            let sec = if raw > IMAGE_SYM_SECTION_MAX { i32::from(raw as i16) } else { i32::from(raw) };
+            (s.value.get(), sec, s.storage_class, s.number_of_aux_symbols as usize)
         };
         let sym_name = coff_sym_name(entry, strtab);
 
@@ -442,7 +444,12 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
                 {
                     sec.comdat_selection = aux.selection;
                     if aux.selection == IMAGE_COMDAT_SELECT_ASSOCIATIVE {
-                        sec.comdat_assoc_sec = aux.assoc_section().checked_sub(1);
+                        let assoc = if is_bigobj {
+                            aux.assoc_section()
+                        } else {
+                            u32::from(aux.number_low.get())
+                        };
+                        sec.comdat_assoc_sec = assoc.checked_sub(1);
                     } else {
                         pending_comdat_sec = Some(sec_idx);
                     }
@@ -515,5 +522,70 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
         has_addrsig,
         addrsig_syms,
         llvm_lto_bitcode,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_coff16_unsigned_section_indices_above_32767() {
+        const NUM_SECTIONS: usize = 43_363;
+        const SYM_COUNT: usize = 4;
+        let sec_table_off = size_of::<CoffFileHeader>();
+        let symtab_off = sec_table_off + NUM_SECTIONS * size_of::<CoffSectionHeader>();
+        let strtab_off = symtab_off + SYM_COUNT * size_of::<CoffSym16>();
+        let mut buf = vec![0u8; strtab_off + 4];
+
+        // CoffFileHeader
+        buf[0..2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        buf[2..4].copy_from_slice(&(NUM_SECTIONS as u16).to_le_bytes());
+        buf[8..12].copy_from_slice(&(symtab_off as u32).to_le_bytes());
+        buf[12..16].copy_from_slice(&(SYM_COUNT as u32).to_le_bytes());
+
+        // Target section at 1-based index 43_363 (0xA963 > i16::MAX)
+        let target_sec_off = sec_table_off + (NUM_SECTIONS - 1) * size_of::<CoffSectionHeader>();
+        buf[target_sec_off..target_sec_off + 6].copy_from_slice(b".rdata");
+        buf[target_sec_off + 36..target_sec_off + 40].copy_from_slice(&IMAGE_SCN_LNK_COMDAT.to_le_bytes());
+
+        // Sym 0: STATIC section symbol with AuxSectionDef for section 43_363
+        let s0 = symtab_off;
+        buf[s0..s0 + 6].copy_from_slice(b".rdata");
+        buf[s0 + 12..s0 + 14].copy_from_slice(&(NUM_SECTIONS as u16).to_le_bytes());
+        buf[s0 + 16] = IMAGE_SYM_CLASS_STATIC;
+        buf[s0 + 17] = 1;
+
+        // Sym 1: AuxSectionDef (selection = ANY)
+        let s1 = symtab_off + size_of::<CoffSym16>();
+        buf[s1 + 14] = IMAGE_COMDAT_SELECT_ANY;
+
+        // Sym 2: EXTERNAL COMDAT leader in section 43_363
+        let s2 = symtab_off + 2 * size_of::<CoffSym16>();
+        buf[s2..s2 + 6].copy_from_slice(b"refsym");
+        buf[s2 + 8..s2 + 12].copy_from_slice(&8u32.to_le_bytes());
+        buf[s2 + 12..s2 + 14].copy_from_slice(&(NUM_SECTIONS as u16).to_le_bytes());
+        buf[s2 + 16] = IMAGE_SYM_CLASS_EXTERNAL;
+
+        // Sym 3: IMAGE_SYM_ABSOLUTE (0xFFFF => -1)
+        let s3 = symtab_off + 3 * size_of::<CoffSym16>();
+        buf[s3..s3 + 8].copy_from_slice(b"@feat.00");
+        buf[s3 + 8..s3 + 12].copy_from_slice(&1u32.to_le_bytes());
+        buf[s3 + 12..s3 + 14].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        buf[s3 + 16] = IMAGE_SYM_CLASS_STATIC;
+
+        buf[strtab_off..strtab_off + 4].copy_from_slice(&4u32.to_le_bytes());
+
+        let leaked: &'static [u8] = Box::leak(buf.into_boxed_slice());
+        let obj = parse_object(PathBuf::from("high_sec.o"), leaked, IMAGE_FILE_MACHINE_AMD64, false);
+
+        let sec = &obj.sections[NUM_SECTIONS - 1];
+        assert_eq!(sec.comdat_selection, IMAGE_COMDAT_SELECT_ANY);
+        assert_eq!(sec.comdat_leader_sym, Some(2));
+        assert_eq!(obj.ext_symbols.len(), 1);
+        assert_eq!(obj.ext_symbols[0].sec_num, NUM_SECTIONS as i32);
+        assert!(matches!(obj.reloc_targets[2], RelocTarget::Section { sec_idx: 43_362, value: 8 }));
+        assert!(matches!(obj.reloc_targets[3], RelocTarget::Absolute(1)));
+        assert_eq!(obj.feat_00, Some(1));
     }
 }

@@ -128,6 +128,8 @@ pub const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 pub const IMAGE_SYM_UNDEFINED: i32 = 0;
 pub const IMAGE_SYM_ABSOLUTE: i32 = -1;
 pub const IMAGE_SYM_DEBUG: i32 = -2;
+// Standard COFF reserves 0xFF00..=0xFFFF for special values (-256..-1); 1..=0xFEFF are unsigned section indices.
+pub const IMAGE_SYM_SECTION_MAX: u16 = 0xFEFF;
 
 // Symbol storage classes
 pub const IMAGE_SYM_CLASS_EXTERNAL: u8 = 2;
@@ -347,7 +349,7 @@ impl CoffSectionHeader {
 pub struct CoffSym16 {
     pub name: [u8; 8],
     pub value: U32,
-    pub section_number: I16,
+    pub section_number: U16,
     pub sym_type: U16,
     pub storage_class: u8,
     pub number_of_aux_symbols: u8,
