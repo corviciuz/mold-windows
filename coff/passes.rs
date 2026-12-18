@@ -1719,14 +1719,20 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
                 let (mut s_va, mut s_sec_va, mut s_sec_idx, mut s_is_abs) = match target {
                     RelocTarget::Section { sec_idx: tsec_idx, value } => {
                         let tsec = &obj.sections[tsec_idx as usize];
-                        let tosec = &ctx.output_sections[tsec.out_sec_idx as usize];
-                        let sec_va = ctx.image_base + u64::from(tosec.rva);
-                        (
-                            sec_va + tsec.out_offset + value,
-                            sec_va,
-                            (tsec.out_sec_idx + 1) as u16,
-                            false,
-                        )
+                        if !tsec.live && tsec.folded_into.is_none() && is_discardable_debug_sec(sec) {
+                            // Tombstone (0) for DWARF references to discarded COMDAT/GC'd sections,
+                            // matching lld-link instead of aliasing output_sections[0].
+                            (0, 0, 0, true)
+                        } else {
+                            let tosec = &ctx.output_sections[tsec.out_sec_idx as usize];
+                            let sec_va = ctx.image_base + u64::from(tosec.rva);
+                            (
+                                sec_va + tsec.out_offset + value,
+                                sec_va,
+                                (tsec.out_sec_idx + 1) as u16,
+                                false,
+                            )
+                        }
                     }
                     RelocTarget::Absolute(val) => (val, 0, 0, true),
                     RelocTarget::Global(gid) => {
@@ -1955,6 +1961,11 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
     out.close();
 }
 
+#[inline]
+fn is_discardable_debug_sec(sec: &crate::input_files::InputSection) -> bool {
+    (sec.characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0 && sec.name.starts_with(b".debug_")
+}
+
 fn find_defined_section_sym<E: Target>(
     ctx: &Context<E>,
     names: &[&[u8]],
@@ -1986,5 +1997,30 @@ mod tests {
 
         let id = find_defined_section_sym(&ctx, &[b"_load_config_used", b"__load_config_used"]).unwrap();
         assert_eq!(ctx.symbols.syms[id as usize].rva, 0x5000);
+    }
+
+    #[test]
+    fn detects_discardable_debug_sections_for_tombstones() {
+        let mk = |name: &'static [u8], chars: u32| crate::input_files::InputSection {
+            name,
+            base_name: name,
+            suffix: &[],
+            characteristics: chars,
+            align: 1,
+            raw_size: 0,
+            data: &[],
+            relocs: &[],
+            comdat_selection: 0,
+            comdat_assoc_sec: None,
+            comdat_leader_sym: None,
+            live: true,
+            addrsig: false,
+            folded_into: None,
+            out_sec_idx: 0,
+            out_offset: 0,
+        };
+        assert!(is_discardable_debug_sec(&mk(b".debug_info", IMAGE_SCN_MEM_DISCARDABLE)));
+        assert!(!is_discardable_debug_sec(&mk(b".debug_info", 0)));
+        assert!(!is_discardable_debug_sec(&mk(b".text", IMAGE_SCN_MEM_DISCARDABLE)));
     }
 }
