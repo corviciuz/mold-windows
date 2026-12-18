@@ -17,6 +17,7 @@ pub mod dynsym;
 pub mod eh_frame;
 pub mod eh_frame_hdr;
 pub mod eh_frame_reloc;
+pub mod gnu_attributes;
 pub mod gnu_debuglink;
 pub mod gnu_hash;
 pub mod got;
@@ -113,6 +114,7 @@ pub enum ChunkId {
     BuildId,
     NotePackage,
     NoteProperty,
+    GnuAttributes,
     RiscvAttributes,
     ArmExidx,
     Ppc64SaveRestore,
@@ -271,7 +273,7 @@ fn write_ehdr<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     ehdr.e_machine.set(E::E_MACHINE as u16);
     ehdr.e_version.set(EV_CURRENT);
     ehdr.e_entry.set(entry_addr(ctx));
-    ehdr.e_flags.set(E::eflags(ctx));
+    ehdr.e_flags.set(ctx.e_flags);
     ehdr.e_ehsize.set(size_of::<ElfEhdr<E>>() as u16);
 
     // If e_shstrndx is too large, a dummy value is stored in e_shstrndx,
@@ -365,6 +367,23 @@ pub fn to_phdr_flags<E: Target>(ctx: &Context<E>, id: ChunkId) -> u32 {
     PF_R | if write { PF_W } else { 0 } | if exec { PF_X } else { 0 }
 }
 
+// The ELF spec requires PT_LOAD segments to be sorted by virtual
+// address. TLS BSS sections occupy no space in these segments.
+pub fn loadable_chunks<E: Target>(ctx: &Context<E>) -> Vec<ChunkId> {
+    let is_tbss = |id: ChunkId| {
+        let shdr = &ctx.chunk_header(id).shdr;
+        shdr.sh_type.get() == SHT_NOBITS && shdr.sh_flags.get() & SHF_TLS as u64 != 0
+    };
+    let mut chunks: Vec<ChunkId> = ctx
+        .chunks
+        .iter()
+        .copied()
+        .filter(|&id| ctx.chunk_header(id).is_alloc() && !is_tbss(id))
+        .collect();
+    chunks.sort_by_key(|&id| ctx.chunk_header(id).shdr.sh_addr.get());
+    chunks
+}
+
 fn create_phdr<E: Target>(ctx: &Context<E>) -> Vec<ElfPhdr<E>> {
     let mut vec: Vec<ElfPhdr<E>> = Vec::new();
 
@@ -374,10 +393,9 @@ fn create_phdr<E: Target>(ctx: &Context<E>) -> Vec<ElfPhdr<E>> {
         phdr.set_p_flags(flags);
         phdr.set_p_align(shdr.sh_addralign.get());
         if shdr.sh_type.get() == SHT_NOBITS {
-            // p_offset indicates the in-file start offset and is not
-            // significant for segments with zero on-file size. We still want to
-            // keep it congruent with the virtual address modulo page size
-            // because some loaders (at least FreeBSD's) are picky about it.
+            // llvm-objcopy rejects p_offset past EOF even when p_filesz
+            // is zero. Keep it congruent with p_vaddr modulo the page
+            // size for loaders that check it, such as FreeBSD's.
             phdr.set_p_offset(shdr.sh_addr.get() % ctx.args.page_size);
         } else {
             phdr.set_p_offset(shdr.sh_offset.get());
@@ -403,25 +421,8 @@ fn create_phdr<E: Target>(ctx: &Context<E>) -> Vec<ElfPhdr<E>> {
     };
 
     let is_bss = |id: ChunkId| ctx.chunk_header(id).shdr.sh_type.get() == SHT_NOBITS;
-    let is_tbss = |id: ChunkId| {
-        let shdr = &ctx.chunk_header(id).shdr;
-        shdr.sh_type.get() == SHT_NOBITS && shdr.sh_flags.get() & SHF_TLS as u64 != 0
-    };
     let is_note = |id: ChunkId| ctx.chunk_header(id).shdr.sh_type.get() == SHT_NOTE;
-
-    // When we are creating PT_LOAD segments, we consider only
-    // the following chunks.
-    let mut chunks: Vec<ChunkId> = ctx
-        .chunks
-        .iter()
-        .copied()
-        .filter(|&id| ctx.chunk_header(id).is_alloc() && !is_tbss(id))
-        .collect();
-
-    // The ELF spec says that "loadable segment entries in the program
-    // header table appear in ascending order, sorted on the p_vaddr
-    // member".
-    chunks.sort_by_key(|&id| ctx.chunk_header(id).shdr.sh_addr.get());
+    let chunks = loadable_chunks(ctx);
 
     // Create a PT_PHDR for the program header itself.
     if let Some(phdr) = &ctx.phdr
@@ -435,15 +436,21 @@ fn create_phdr<E: Target>(ctx: &Context<E>) -> Vec<ElfPhdr<E>> {
         define(&mut vec, PT_INTERP, PF_R, &osec.shdr);
     }
 
-    // Create a PT_NOTE for SHF_NOTE sections.
+    // Readers use p_align to find the next note, so notes with
+    // different alignments need separate PT_NOTE segments.
     let mut i = 0;
     while i < chunks.len() {
         let first = chunks[i];
         i += 1;
         if is_note(first) {
             let flags = to_phdr_flags(ctx, first);
-            define(&mut vec, PT_NOTE, flags, &ctx.chunk_header(first).shdr);
-            while i < chunks.len() && is_note(chunks[i]) && to_phdr_flags(ctx, chunks[i]) == flags {
+            let shdr = &ctx.chunk_header(first).shdr;
+            define(&mut vec, PT_NOTE, flags, shdr);
+            while i < chunks.len()
+                && is_note(chunks[i])
+                && to_phdr_flags(ctx, chunks[i]) == flags
+                && ctx.chunk_header(chunks[i]).shdr.sh_addralign == shdr.sh_addralign
+            {
                 append(&mut vec, &ctx.chunk_header(chunks[i]).shdr);
                 i += 1;
             }
@@ -458,34 +465,40 @@ fn create_phdr<E: Target>(ctx: &Context<E>) -> Vec<ElfPhdr<E>> {
         let flags = to_phdr_flags(ctx, first);
         let first_shdr = &ctx.chunk_header(first).shdr;
         define(&mut vec, PT_LOAD, flags, first_shdr);
+        let phdr = vec.last_mut().unwrap();
         if !ctx.args.nmagic && !ctx.args.omagic {
-            let last = vec.last_mut().unwrap();
-            let align = last.p_align().max(ctx.args.page_size);
-            last.set_p_align(align);
+            phdr.set_p_align(phdr.p_align().max(ctx.args.page_size));
         }
 
-        // Add contiguous ALLOC sections as long as they have the same
-        // section flags and there's no on-disk gap in between.
-        if !is_bss(first) {
-            while i < chunks.len()
-                && !is_bss(chunks[i])
-                && to_phdr_flags(ctx, chunks[i]) == flags
-                && {
-                    let shdr = &ctx.chunk_header(chunks[i]).shdr;
-                    let offset = shdr.sh_offset.get();
-                    let addr = shdr.sh_addr.get();
-                    offset.wrapping_sub(first_shdr.sh_offset.get())
-                        == addr.wrapping_sub(first_shdr.sh_addr.get())
+        // Sections in a PT_LOAD share the same difference between
+        // virtual addresses and file offsets. BSS must come last.
+        let base = phdr.p_vaddr().wrapping_sub(phdr.p_offset());
+        while i < chunks.len() && to_phdr_flags(ctx, chunks[i]) == flags {
+            let shdr = &ctx.chunk_header(chunks[i]).shdr;
+            if is_bss(chunks[i]) {
+                // BSS occupies no file space. Its alignment may raise
+                // p_align, so p_vaddr and p_offset must still be congruent.
+                if !base.is_multiple_of(shdr.sh_addralign.get().max(1)) {
+                    break;
                 }
+            } else if is_bss(chunks[i - 1])
+                || shdr.sh_addr.get().wrapping_sub(shdr.sh_offset.get()) != base
             {
-                append(&mut vec, &ctx.chunk_header(chunks[i]).shdr);
-                i += 1;
+                break;
             }
-        }
-        while i < chunks.len() && is_bss(chunks[i]) && to_phdr_flags(ctx, chunks[i]) == flags {
-            append(&mut vec, &ctx.chunk_header(chunks[i]).shdr);
+            append(&mut vec, shdr);
             i += 1;
         }
+    }
+
+    // Add PT_DYNAMIC. It comes before PT_TLS as with GNU ld: uClibc's
+    // ld.so (0.9.33) stops scanning the executable's program headers at
+    // PT_TLS, so a PT_DYNAMIC after it is never read and ld.so crashes.
+    if let Some(osec) = &ctx.dynamic
+        && osec.shdr.sh_size.get() != 0
+    {
+        let flags = to_phdr_flags(ctx, ChunkId::Dynamic);
+        define(&mut vec, PT_DYNAMIC, flags, &osec.shdr);
     }
 
     // Create a PT_TLS.
@@ -501,14 +514,6 @@ fn create_phdr<E: Target>(ctx: &Context<E>) -> Vec<ElfPhdr<E>> {
                 i += 1;
             }
         }
-    }
-
-    // Add PT_DYNAMIC
-    if let Some(osec) = &ctx.dynamic
-        && osec.shdr.sh_size.get() != 0
-    {
-        let flags = to_phdr_flags(ctx, ChunkId::Dynamic);
-        define(&mut vec, PT_DYNAMIC, flags, &osec.shdr);
     }
 
     // Add PT_GNU_EH_FRAME
@@ -781,6 +786,7 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
         ChunkId::BuildId => build_id::copy_buf(ctx, buf),
         ChunkId::NotePackage => note_package::copy_buf(ctx, buf),
         ChunkId::NoteProperty => note_property::copy_buf(ctx, buf),
+        ChunkId::GnuAttributes => gnu_attributes::copy_buf(ctx, buf),
         ChunkId::RiscvAttributes => riscv_attributes::copy_buf(ctx, buf),
         ChunkId::ArmExidx => arm_exidx::copy_buf(ctx, buf),
         ChunkId::Ppc64SaveRestore => ppc64_save_restore::copy_buf(ctx, buf),

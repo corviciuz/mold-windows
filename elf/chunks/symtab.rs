@@ -56,6 +56,10 @@ pub fn update_shdr<E: Target>(ctx: &mut Context<E>) {
     ctx.symtab.shdr.sh_info.set(first_global);
     ctx.symtab.shdr.sh_link.set(ctx.strtab.shndx);
     ctx.symtab.shdr.sh_size.set(size);
+
+    if let Some(shndx) = &mut ctx.symtab_shndx {
+        shndx.shdr.sh_size.set(nsyms as u64 * 4);
+    }
 }
 
 /// Writes `.symtab`, `.strtab` and `.symtab_shndx`.
@@ -176,8 +180,8 @@ pub fn copy_buf<E: Target>(
 
     work.into_par_iter().for_each(|(writer, mut block)| match writer {
         Writer::Chunk(id) => chunks::populate_symtab(ctx, id, &mut block),
-        Writer::Obj(id) => ctx.objs[id.index()].populate_symtab(ctx, id, &mut block),
-        Writer::Dso(id) => ctx.dsos[id.index()].populate_symtab(ctx, id, &mut block),
+        Writer::Obj(id) => ctx.objs[id.index()].populate_symtab(ctx, &mut block),
+        Writer::Dso(id) => ctx.dsos[id.index()].populate_symtab(ctx, &mut block),
     });
 }
 
@@ -269,6 +273,9 @@ pub fn to_output_esym<E: Target>(ctx: &Context<E>, sym: &Symbol, st_name: u32) -
         // Undefined symbol, or symbol defined in a DSO
         esym.set_st_shndx(SHN_UNDEF);
         esym.set_st_size(0);
+        if ctx.args.relocatable {
+            esym.set_visibility(sym.visibility());
+        }
         if sym.is_canonical() {
             esym.set_st_value(sym.plt_addr(ctx));
         }

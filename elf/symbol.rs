@@ -299,8 +299,6 @@ const SYMBOL_LOCKED: u8 = 1 << 0;
 const SYMBOL_SKIP_DSO: u8 = 1 << 1;
 
 const NO_AUX: u32 = u32::MAX;
-const WRITE_TO_SYMTAB: u8 = 1 << 7; // for --strip-all and the like
-const NEEDS_MASK: u8 = !WRITE_TO_SYMTAB;
 
 const VISIBILITY_MASK: u8 = 0b11;
 const SYMBOL_STATE_SHIFT: u32 = 2;
@@ -425,8 +423,9 @@ const VERSIONED_DEFAULT: u16 = 1 << 8;
 // compute_import_export().
 const SHARES_DYNSYM: u16 = 1 << 9;
 
-// For --gc-sections
-const GC_ROOT: u16 = 1 << 10;
+// Set on GC roots before marking and on undefined symbols reached
+// while marking. Defined symbols live or die with their sections.
+const GC_MARK: u16 = 1 << 10;
 
 // For LTO. True if the symbol is referenced by a regular object (as
 // opposed to an IR object).
@@ -443,9 +442,20 @@ const FRAGMENT_DUMMY: u16 = 1 << 13;
 /// legacy-mangled name is demangled.
 const RUST: u16 = 1 << 14;
 
+const RETAINED: u16 = 1 << 15; // for --retain-symbols-file
+
 /// Defines a getter and a setter for each of the packed attributes.
 macro_rules! symbol_bits {
     ($($get:ident, $set:ident: $bit:ident;)*) => {
+        // Each attribute needs a bit of its own.
+        const _: () = {
+            let mut all = 0u16;
+            $(
+                assert!(all & $bit == 0, concat!(stringify!($bit), " shares a bit with another attribute"));
+                all |= $bit;
+            )*
+        };
+
         impl Symbol {
             $(
                 #[inline]
@@ -478,11 +488,12 @@ symbol_bits! {
     is_wrapped, set_wrapped: WRAPPED;
     is_versioned_default, set_versioned_default: VERSIONED_DEFAULT;
     shares_dynsym, set_shares_dynsym: SHARES_DYNSYM;
-    gc_root, set_gc_root: GC_ROOT;
+    is_gc_marked, set_gc_marked: GC_MARK;
     referenced_by_regular_obj, set_referenced_by_regular_obj: REFERENCED_BY_REGULAR_OBJ;
     comdat_claimed_by_ir, set_comdat_claimed_by_ir: COMDAT_CLAIMED_BY_IR;
     is_fragment_dummy, set_fragment_dummy: FRAGMENT_DUMMY;
     is_rust, set_rust: RUST;
+    is_retained, set_retained: RETAINED;
 }
 
 impl Symbol {
@@ -669,12 +680,11 @@ impl Symbol {
 
     #[inline]
     pub fn flags(&self) -> u8 {
-        self.flags.load(Ordering::Relaxed) & NEEDS_MASK
+        self.flags.load(Ordering::Relaxed)
     }
 
     #[inline]
     pub fn add_flags(&self, flags: u8) {
-        debug_assert_eq!(flags & WRITE_TO_SYMTAB, 0);
         mold_common::parallel::atomic_or(&self.flags, flags);
     }
 
@@ -694,6 +704,11 @@ impl Symbol {
     }
 
     #[inline]
+    pub fn set_gc_marked_shared(&self) {
+        self.set_bits_shared(GC_MARK);
+    }
+
+    #[inline]
     pub fn clear_weak_shared(&self) {
         if self.bits.load(Ordering::Relaxed) & WEAK != 0 {
             self.bits.fetch_and(!WEAK, Ordering::Relaxed);
@@ -708,18 +723,8 @@ impl Symbol {
     }
 
     #[inline]
-    pub fn write_to_symtab(&self) -> bool {
-        self.flags.load(Ordering::Relaxed) & WRITE_TO_SYMTAB != 0
-    }
-
-    #[inline]
-    pub fn set_write_to_symtab(&self) {
-        mold_common::parallel::atomic_or(&self.flags, WRITE_TO_SYMTAB);
-    }
-
-    #[inline]
     pub fn clear_flags(&self) {
-        self.flags.fetch_and(WRITE_TO_SYMTAB, Ordering::Relaxed);
+        self.flags.store(0, Ordering::Relaxed);
     }
 
     /// Marks the symbol, returning true if it wasn't marked yet. Once the
@@ -731,15 +736,15 @@ impl Symbol {
         // while an atomic RMW can easily take hundreds on x86. Another thread
         // has often marked the symbol already, so doing an optimistic early
         // test tends to improve performance in the ~20% ballpark.
-        if self.flags.load(Ordering::Relaxed) & NEEDS_MASK != 0 {
+        if self.is_marked() {
             return false;
         }
-        self.flags.fetch_or(1, Ordering::Relaxed) & NEEDS_MASK == 0
+        self.flags.fetch_or(1, Ordering::Relaxed) == 0
     }
 
     #[inline]
     pub fn is_marked(&self) -> bool {
-        self.flags.load(Ordering::Relaxed) & NEEDS_MASK != 0
+        self.flags() != 0
     }
 
     #[inline]
@@ -1213,6 +1218,12 @@ impl Symbol {
             }
         }
         mold_common::fatal!("range extension thunk out of range: {}", self);
+    }
+
+    /// Whether this symbol was assigned an entry in .symtab.
+    pub fn is_in_symtab<E: Target>(&self, ctx: &Context<E>) -> bool {
+        let Some(file) = self.file() else { return false };
+        ctx.file(file).output_sym_indices.get(self.sym_idx() as usize).is_some_and(|&i| i >= 0)
     }
 
     /// The symbol's index in the output symbol table.

@@ -3,8 +3,8 @@
 //! script to include a "real" libc.so file. Therefore, we need to
 //! support a (very limited) subset of the linker script language.
 //!
-//! The supported subset also includes `OUTPUT_FORMAT`, symbol assignments,
-//! version scripts and dynamic lists.
+//! The supported subset also includes `OUTPUT_FORMAT`, `PROVIDE`,
+//! `PROVIDE_HIDDEN`, symbol assignments, version scripts and dynamic lists.
 
 use std::path::{Path, PathBuf};
 
@@ -12,13 +12,15 @@ use mold_common::bytes::{display, os_str};
 use mold_common::mapped_file::{MappedFile, apply_chroot, must_open_file};
 use mold_common::mem::leak_bytes;
 use mold_common::path::clean_path;
-use mold_common::{fatal, warn};
+use mold_common::{error, fatal, warn};
 
 use crate::arch::Target;
+use crate::chunks::ChunkId;
 use crate::cmdline::{DefsymValue, ReaderContext};
 use crate::context::Context;
 use crate::elf::*;
 use crate::reader;
+use crate::symbol::SymbolId;
 
 /// A version script pattern.
 #[derive(Clone, Debug)]
@@ -36,6 +38,78 @@ pub struct DynamicPattern {
     pub pattern: &'static [u8],
     pub source: &'static Path,
     pub is_cpp: bool,
+}
+
+/// A simple linker script value expression.
+#[derive(Clone, Debug)]
+pub enum Expr {
+    Num(u64),
+    Addr(&'static [u8]),
+    Sizeof(&'static [u8]),
+    Add(Box<Self>, Box<Self>),
+    Sub(Box<Self>, Box<Self>),
+}
+
+impl Expr {
+    /// Returns the section the expression is relative to (None for an
+    /// absolute expression) and its value.
+    pub fn evaluate<E: Target>(&self, ctx: &Context<E>) -> Result<(Option<ChunkId>, u64), ()> {
+        let find = |name: &[u8]| {
+            ctx.chunks.iter().copied().find(|&c| !c.is_header() && ctx.chunk_header(c).name == name)
+        };
+
+        match self {
+            Expr::Num(val) => Ok((None, *val)),
+            Expr::Sizeof(name) => {
+                let size = find(name).map_or(0, |c| ctx.chunk_header(c).shdr.sh_size.get());
+                Ok((None, size))
+            }
+            Expr::Addr(name) => {
+                let Some(c) = find(name) else {
+                    error!(
+                        "linker script: ADDR() referenced non-existent section: {}",
+                        display(name)
+                    );
+                    return Err(());
+                };
+                Ok((Some(c), ctx.chunk_header(c).shdr.sh_addr.get()))
+            }
+            Expr::Add(lhs, rhs) => {
+                let (a, x) = lhs.evaluate(ctx)?;
+                let (b, y) = rhs.evaluate(ctx)?;
+                if let (Some(a), Some(b)) = (a, b) {
+                    error!(
+                        "linker script: invalid addition of two section-relative values: {} and {}",
+                        ctx.chunk_header(a).name,
+                        ctx.chunk_header(b).name
+                    );
+                    return Err(());
+                }
+                Ok((a.or(b), x.wrapping_add(y)))
+            }
+            Expr::Sub(lhs, rhs) => {
+                let (a, x) = lhs.evaluate(ctx)?;
+                let (b, y) = rhs.evaluate(ctx)?;
+                if let (None, Some(c)) = (a, b) {
+                    error!(
+                        "linker script: invalid subtraction of section-relative value: {}",
+                        ctx.chunk_header(c).name
+                    );
+                    return Err(());
+                }
+                let section = if b.is_some() { None } else { a };
+                Ok((section, x.wrapping_sub(y)))
+            }
+        }
+    }
+}
+
+/// A `PROVIDE` or `PROVIDE_HIDDEN` symbol assignment from a linker script.
+#[derive(Clone, Debug)]
+pub struct Provide {
+    pub sym: SymbolId,
+    pub expr: Expr,
+    pub hidden: bool,
 }
 
 pub struct Script<'a, E: Target> {
@@ -62,15 +136,20 @@ fn unquote(s: &[u8]) -> &[u8] {
     }
 }
 
-/// Version scripts and dynamic lists take a quoted name literally, while
-/// an unquoted one is a glob pattern. We escape glob metacharacters in a
-/// quoted name so that the pattern matcher treats them as literals.
-fn unquote_pattern(tok: &'static [u8]) -> &'static [u8] {
+pub(crate) fn has_wildcard(s: &[u8]) -> bool {
+    s.iter().any(|&c| matches!(c, b'*' | b'?' | b'['))
+}
+
+/// Quoted names are literal. Escape them only for the glob matcher,
+/// which handles wildcards and all C++ names. An exact symbol lookup
+/// needs the original backslashes.
+fn unquote_pattern(tok: &'static [u8], is_cpp: bool) -> &'static [u8] {
     if !tok.starts_with(b"\"") {
         return tok;
     }
     let s = unquote(tok);
-    if !s.iter().any(|&c| matches!(c, b'*' | b'?' | b'[' | b'\\')) {
+    let needs_escape = has_wildcard(s) || (is_cpp && s.contains(&b'\\'));
+    if !needs_escape {
         return s;
     }
     let mut out = Vec::with_capacity(s.len() * 2);
@@ -149,11 +228,15 @@ fn is_in_sysroot<E: Target>(ctx: &Context<E>, path: &Path) -> bool {
     if ctx.args.sysroot.as_os_str().is_empty() {
         return true;
     }
+
+    // The script may be a symlink to a file outside the sysroot.
+    // Canonicalize only the directory containing it.
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let sysroot = apply_chroot(&ctx.args.chroot, &ctx.args.sysroot);
-    let (Ok(path), Ok(sysroot)) = (path.canonicalize(), sysroot.canonicalize()) else {
+    let (Ok(dir), Ok(sysroot)) = (dir.canonicalize(), sysroot.canonicalize()) else {
         return false;
     };
-    path != sysroot && path.starts_with(&sysroot)
+    dir.starts_with(sysroot)
 }
 
 /// Opens a file named by a script, retaining the pathname's original bytes.
@@ -315,6 +398,22 @@ impl<'a, E: Target> Script<'a, E> {
                 tok = self.skip(&tok[1..], "{");
                 tok = self.read_version_script(tok);
                 tok = self.skip(tok, "}");
+            } else if t == b"PROVIDE" || t == b"PROVIDE_HIDDEN" {
+                if self.ctx.args.relocatable {
+                    self.error(t, "not supported with -r");
+                }
+                tok = self.skip(&tok[1..], "(");
+                let Some(&name) = tok.first() else {
+                    fatal!("{}: expected symbol name, but got EOF", self.mf.name.display());
+                };
+                if matches!(name, b"(" | b")" | b"=" | b";") {
+                    self.error(name, "expected symbol name");
+                }
+                tok = self.skip(&tok[1..], "=");
+                let (expr, rest) = self.parse_expr(tok);
+                tok = self.skip(rest, ")");
+                let sym = self.ctx.symbols.intern(unquote(name));
+                self.ctx.provides.push(Provide { sym, expr, hidden: t == b"PROVIDE_HIDDEN" });
             } else if let [name, b"=", value, b";", rest @ ..] = tok {
                 let name = unquote(name).to_vec();
                 let value = DefsymValue::Symbol(unquote(value).to_vec());
@@ -391,7 +490,7 @@ impl<'a, E: Target> Script<'a, E> {
             if t == b"*" {
                 self.ctx.default_version = idx;
             } else {
-                let pattern = unquote_pattern(t);
+                let pattern = unquote_pattern(t, is_cpp);
                 self.ctx.version_patterns.push(VersionPattern {
                     pattern,
                     source: &self.mf.name,
@@ -478,7 +577,7 @@ impl<'a, E: Target> Script<'a, E> {
             }
 
             result.push(DynamicPattern {
-                pattern: unquote_pattern(t),
+                pattern: unquote_pattern(t, is_cpp),
                 source: &self.mf.name,
                 is_cpp,
             });
@@ -499,6 +598,61 @@ impl<'a, E: Target> Script<'a, E> {
             self.error(t, "trailing garbage token");
         }
         result
+    }
+
+    /// Parses an expression supporting binary `+` and `-` chains.
+    fn parse_expr<'t>(&self, tok: &'t [&'static [u8]]) -> (Expr, &'t [&'static [u8]]) {
+        let (mut lhs, mut rest) = self.parse_primary(tok);
+        while let Some(&op @ (b"+" | b"-")) = rest.first() {
+            let (rhs, next) = self.parse_primary(&rest[1..]);
+            lhs = if op == b"+" {
+                Expr::Add(Box::new(lhs), Box::new(rhs))
+            } else {
+                Expr::Sub(Box::new(lhs), Box::new(rhs))
+            };
+            rest = next;
+        }
+        (lhs, rest)
+    }
+
+    /// Parses a primary term: `(expr)`, `ADDR(sec)`, `SIZEOF(sec)`, or an integer literal.
+    fn parse_primary<'t>(&self, tok: &'t [&'static [u8]]) -> (Expr, &'t [&'static [u8]]) {
+        let Some(&t) = tok.first() else {
+            fatal!("{}: unexpected EOF in expression", self.mf.name.display());
+        };
+
+        if t == b"(" {
+            let (expr, rest) = self.parse_expr(&tok[1..]);
+            let rest = self.skip(rest, ")");
+            return (expr, rest);
+        }
+
+        if t == b"ADDR" || t == b"SIZEOF" {
+            let rest = self.skip(&tok[1..], "(");
+            let Some(&sec) = rest.first() else {
+                fatal!("{}: expected section name, but got EOF", self.mf.name.display());
+            };
+            if sec == b")" {
+                self.error(sec, "expected section name");
+            }
+            let rest = self.skip(&rest[1..], ")");
+            let name = unquote(sec);
+            let expr = if t == b"ADDR" { Expr::Addr(name) } else { Expr::Sizeof(name) };
+            return (expr, rest);
+        }
+
+        let (digits, radix) = match t.strip_prefix(b"0x").or_else(|| t.strip_prefix(b"0X")) {
+            Some(hex) => (hex, 16),
+            None => (t, 10),
+        };
+        if let Ok(s) = std::str::from_utf8(digits)
+            && !s.starts_with('+')
+            && let Ok(val) = u64::from_str_radix(s, radix)
+        {
+            return (Expr::Num(val), &tok[1..]);
+        }
+
+        self.error(t, "malformed expression");
     }
 }
 

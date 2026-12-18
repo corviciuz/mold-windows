@@ -11,7 +11,9 @@
 /// harmonic mean of the registers.
 #[derive(Clone)]
 pub struct HyperLogLog {
-    registers: [u8; Self::NUM_REGISTERS],
+    // Returning a 2 KiB HyperLogLog by value through recursive Rayon joins
+    // can overflow a worker thread's stack.
+    registers: Box<[u8; Self::NUM_REGISTERS]>,
 }
 
 impl HyperLogLog {
@@ -28,7 +30,7 @@ impl HyperLogLog {
     /// one of them.
     #[inline]
     pub fn merged(mut self, other: &Self) -> Self {
-        for (a, b) in self.registers.iter_mut().zip(&other.registers) {
+        for (a, b) in self.registers.iter_mut().zip(other.registers.iter()) {
             *a = (*a).max(*b);
         }
         self
@@ -43,7 +45,7 @@ impl HyperLogLog {
 
 impl Default for HyperLogLog {
     fn default() -> Self {
-        Self { registers: [0; Self::NUM_REGISTERS] }
+        Self { registers: vec![0; Self::NUM_REGISTERS].try_into().unwrap() }
     }
 }
 
@@ -66,5 +68,10 @@ mod tests {
         let n = hll.cardinality();
         // The scale constant follows mold, whose estimates run about 10% high.
         assert!((95_000..125_000).contains(&n), "estimate {n}");
+    }
+
+    #[test]
+    fn small_on_stack() {
+        assert_eq!(size_of::<HyperLogLog>(), size_of::<usize>());
     }
 }

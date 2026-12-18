@@ -122,7 +122,7 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     if let Some(names) = &ctx.args.retain_symbols_file {
         for name in names {
             let id = ctx.symbols.get_or_intern(name);
-            ctx.symbols[id].set_write_to_symtab();
+            ctx.symbols[id].set_retained(true);
         }
     }
     for name in &ctx.args.trace_symbol {
@@ -179,7 +179,7 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     passes::apply_exclude_libs(&mut ctx);
 
     // Create a dummy file containing linker-synthesized symbols.
-    if !ctx.args.relocatable {
+    if !ctx.args.relocatable || !ctx.args.defsyms.is_empty() {
         let t = ctx.timer("create_internal_file");
         passes::create_internal_file(&mut ctx);
         drop(t);
@@ -201,6 +201,13 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     let t = ctx.timer("remove_unreachable_files");
     passes::remove_unreachable_files(&mut ctx);
     drop(t);
+
+    // Computing e_flags also checks ABI compatibility, even when
+    // --oformat=binary suppresses the ELF header.
+    ctx.e_flags = E::eflags(&ctx);
+    if E::FAMILY == Family::Arm32 {
+        passes::check_arm_vfp_args(&ctx);
+    }
 
     // Building .gdb_index is split into three stages because the required data
     // becomes available at different points in the link. Compilation units and
@@ -237,11 +244,11 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     // Create .bss sections for common symbols.
     passes::convert_common_symbols(&mut ctx);
 
+    // Define symbols PROVIDE'd by linker scripts.
+    passes::add_provided_symbols(&mut ctx);
+
     // Apply version scripts.
     passes::apply_version_script(&mut ctx);
-
-    // Parse symbol version suffixes (e.g. "foo@ver1").
-    passes::parse_symbol_version(&mut ctx);
 
     // Set is_imported and is_exported bits for each symbol.
     passes::compute_import_export(&mut ctx);
@@ -288,6 +295,9 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     // Now that no pass needs the DSOs other DSOs refer to, drop the
     // --as-needed DSOs that the output does not need.
     passes::remove_unneeded_dsos(&mut ctx);
+
+    // Only the DSOs we keep contribute to .gnu.attributes.
+    chunks::gnu_attributes::create(&mut ctx);
 
     // Warn if symbols with different types are defined under the same name.
     passes::check_symbol_types(&ctx);
@@ -527,9 +537,9 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     }
 
     // At this point, both memory and file layouts are fixed.
-
-    // Report a segment that is both writable and executable.
+    passes::check_section_overlaps(&ctx);
     passes::check_rwx_segments(&ctx);
+    error::checkpoint();
 
     let t = ctx.timer("update_reldyn");
     chunks::reldyn::update_shdr(&mut ctx);
@@ -581,10 +591,7 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
         // The .note.gnu.build-id section contains a cryptographic hash of the
         // entire output file. Now that we have written everything except the
         // build ID, we can compute it.
-        if ctx.buildid.is_some() {
-            let is_mmapped = output.is_mmapped();
-            passes::write_build_id(&mut ctx, output.buf(), is_mmapped);
-        }
+        passes::write_build_id(&mut ctx, &mut output);
         if ctx.gnu_debuglink.is_some() {
             passes::write_gnu_debuglink(&mut ctx, output.buf());
         }

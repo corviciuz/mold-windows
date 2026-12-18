@@ -25,13 +25,18 @@ __asm__(".data\n"
         ".text\n");
 extern char asm_sym;
 void baz() { *(volatile char *)&asm_sym; }
+void foo() {}
+__attribute__((weak)) void unused() {}
 EOF
 
-# Non-LTO archive member: defines asm_sym only.
-# This will be extracted pre-LTO to satisfy the undefined reference,
-# but after LTO the compiled output also provides asm_sym.
+# This member also defines foo, but the duplicate is harmless because
+# the member is no longer needed once LTO has provided asm_sym.
+# Its definition of unused preempts the IR definition, but nothing
+# refers to it, so it shouldn't keep the member in the link.
 cat <<EOF | $CC -o $t/b.o -c -xc -
 char asm_sym = 42;
+void foo() {}
+void unused() {}
 EOF
 
 rm -f $t/b.a
