@@ -235,6 +235,7 @@ pub struct LtoModule {
     pub is_thin: bool,
     pub syms: Vec<LtoSymEntry>,
     pub drectve: &'static [u8],
+    pub is_archive_member: bool,
 }
 
 fn target_matches_triple<E: Target>(triple: &str) -> bool {
@@ -336,6 +337,7 @@ pub fn parse_bitcode_module<E: Target>(
         is_thin,
         syms,
         drectve,
+        is_archive_member: false,
     }
 }
 

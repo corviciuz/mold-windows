@@ -1914,6 +1914,7 @@ mod tests {
             has_addrsig: false,
             addrsig_syms: Vec::new(),
             llvm_lto_bitcode: None,
+            is_archive_member: false,
         };
 
         let ctx = Context::<X86_64>::new(ParsedArgs::default());

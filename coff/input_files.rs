@@ -124,6 +124,7 @@ pub struct ObjectFile {
     pub has_addrsig: bool,
     pub addrsig_syms: Vec<u32>,
     pub llvm_lto_bitcode: Option<&'static [u8]>,
+    pub is_archive_member: bool,
 }
 
 #[derive(Debug)]
@@ -557,6 +558,7 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
         has_addrsig,
         addrsig_syms,
         llvm_lto_bitcode,
+        is_archive_member: false,
     }
 }
 

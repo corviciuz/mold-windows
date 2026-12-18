@@ -189,6 +189,19 @@ fn flush_pending_directives<E: Target>(ctx: &mut Context<E>, state: &mut Resolut
     }
 }
 
+#[inline]
+fn should_report_lto_duplicate(
+    existing_is_archive: bool,
+    incoming_is_archive: bool,
+    existing_is_weak_or_comdat: bool,
+    incoming_is_weak_or_comdat: bool,
+) -> bool {
+    !existing_is_archive
+        && !incoming_is_archive
+        && !existing_is_weak_or_comdat
+        && !incoming_is_weak_or_comdat
+}
+
 fn add_object<E: Target>(
     ctx: &mut Context<E>,
     state: &mut ResolutionState,
@@ -315,13 +328,22 @@ fn add_object<E: Target>(
                     sym.comdat_selection = obj.sections[sec_idx].comdat_selection;
                 }
                 SymbolKind::DefinedLto => {
+                    let existing_is_archive = matches!(
+                        sym.file,
+                        Some(FileId::Lto(mi)) if ctx.lto_modules[mi as usize].is_archive_member
+                    );
                     if sym.value == 1 {
                         sym.kind = SymbolKind::DefinedSection;
                         sym.file = Some(FileId::Obj(obj_idx));
                         sym.index = sec_idx as u32;
                         sym.value = u64::from(ext.value);
                         sym.comdat_selection = obj.sections[sec_idx].comdat_selection;
-                    } else if !incoming_is_comdat {
+                    } else if should_report_lto_duplicate(
+                        existing_is_archive,
+                        obj.is_archive_member,
+                        sym.value == 1,
+                        incoming_is_comdat,
+                    ) {
                         if ctx.args.force_multiple {
                             warn!(
                                 "duplicate symbol: {} in {}",
@@ -496,11 +518,13 @@ fn add_bitcode<E: Target>(
     state: &mut ResolutionState,
     name: PathBuf,
     data: &'static [u8],
+    is_archive_member: bool,
 ) {
     let plugin = *ctx
         .lto_plugin
         .get_or_insert_with(|| crate::lto::load_plugin(ctx.args.lto_library.as_deref()));
-    let module = crate::lto::parse_bitcode_module::<E>(plugin, name, data);
+    let mut module = crate::lto::parse_bitcode_module::<E>(plugin, name, data);
+    module.is_archive_member = is_archive_member;
     if !module.drectve.is_empty() {
         let added = parse_directives(
             &module.name,
@@ -530,6 +554,43 @@ fn add_bitcode<E: Target>(
                 sym.file = Some(FileId::Lto(mod_idx));
                 sym.index = 0;
                 sym.value = u64::from(entry.is_weak || entry.is_common);
+            } else {
+                let incoming_weak = entry.is_weak || entry.is_common;
+                let (is_dup_target, existing_is_archive, existing_weak) = match sym.kind {
+                    SymbolKind::DefinedSection => (
+                        true,
+                        matches!(sym.file, Some(FileId::Obj(oi)) if ctx.objs[oi as usize].is_archive_member),
+                        sym.comdat_selection != 0,
+                    ),
+                    SymbolKind::DefinedLto => (
+                        true,
+                        matches!(sym.file, Some(FileId::Lto(mi)) if ctx.lto_modules[mi as usize].is_archive_member),
+                        sym.value == 1,
+                    ),
+                    _ => (false, false, false),
+                };
+                if is_dup_target
+                    && should_report_lto_duplicate(
+                        existing_is_archive,
+                        is_archive_member,
+                        existing_weak,
+                        incoming_weak,
+                    )
+                {
+                    if ctx.args.force_multiple {
+                        warn!(
+                            "duplicate symbol: {} in {}",
+                            String::from_utf8_lossy(sym.name),
+                            module.name.display()
+                        );
+                    } else {
+                        error!(
+                            "duplicate symbol: {} in {}",
+                            String::from_utf8_lossy(sym.name),
+                            module.name.display()
+                        );
+                    }
+                }
             }
         } else if !sym.is_defined() {
             state.undef_queue.push_back(gid);
@@ -567,18 +628,22 @@ fn consume_parsed_non_container<E: Target>(
     ctx: &mut Context<E>,
     state: &mut ResolutionState,
     item: ParsedInput,
+    is_archive_member: bool,
 ) {
     match item {
-        ParsedInput::Obj(obj) => {
+        ParsedInput::Obj(mut obj) => {
             if ctx.args.fat_lto_objects
                 && let Some(bitcode) = obj.llvm_lto_bitcode
             {
-                add_bitcode(ctx, state, obj.name, bitcode);
+                add_bitcode(ctx, state, obj.name, bitcode, is_archive_member);
             } else {
+                obj.is_archive_member = is_archive_member;
                 add_object(ctx, state, obj);
             }
         }
-        ParsedInput::Bitcode(bname, data) => add_bitcode(ctx, state, bname, data),
+        ParsedInput::Bitcode(bname, data) => {
+            add_bitcode(ctx, state, bname, data, is_archive_member)
+        }
         ParsedInput::Import(imp) => add_import(ctx, imp),
         ParsedInput::Archive(_) | ParsedInput::Res(_) => unreachable!(),
     }
@@ -627,7 +692,7 @@ fn open_default_libs<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionStat
                 added_archive = true;
             }
             ParsedInput::Res(res) => ctx.resources.extend(res),
-            other => consume_parsed_non_container(ctx, state, other),
+            other => consume_parsed_non_container(ctx, state, other, true),
         }
     }
     added_archive
@@ -675,7 +740,12 @@ fn pull_archives<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) -
                 String::from_utf8_lossy(sym_name)
             );
         }
-        consume_parsed_non_container(ctx, state, parse_member_bytes::<E>(member_name, member_bytes));
+        consume_parsed_non_container(
+            ctx,
+            state,
+            parse_member_bytes::<E>(member_name, member_bytes),
+            true,
+        );
         loaded_any = true;
     }
     loaded_any
@@ -900,6 +970,7 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                                 ctx,
                                 &mut state,
                                 parse_member_bytes::<E>(full_name, member_bytes),
+                                false,
                             );
                         }
                     }
@@ -907,7 +978,7 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                     ctx.archives.push(ar);
                 }
             }
-            other => consume_parsed_non_container(ctx, &mut state, other),
+            other => consume_parsed_non_container(ctx, &mut state, other, false),
         }
     }
 
@@ -2098,11 +2169,21 @@ mod tests {
             has_addrsig: false,
             addrsig_syms: Vec::new(),
             llvm_lto_bitcode: None,
+            is_archive_member: false,
         };
 
         let mut state = ResolutionState::new();
         add_object(&mut ctx, &mut state, obj);
         assert_eq!(ctx.symbols.syms[a_id as usize].kind, SymbolKind::DefinedSection);
         assert_eq!(ctx.symbols.syms[a_id as usize].file, Some(FileId::Obj(0)));
+    }
+
+    #[test]
+    fn reports_lto_duplicates_only_for_non_archive_strong_symbols() {
+        assert!(should_report_lto_duplicate(false, false, false, false));
+        assert!(!should_report_lto_duplicate(true, false, false, false));
+        assert!(!should_report_lto_duplicate(false, true, false, false));
+        assert!(!should_report_lto_duplicate(false, false, true, false));
+        assert!(!should_report_lto_duplicate(false, false, false, true));
     }
 }

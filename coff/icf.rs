@@ -711,6 +711,7 @@ mod tests {
             has_addrsig: false,
             addrsig_syms: Vec::new(),
             llvm_lto_bitcode: None,
+            is_archive_member: false,
         });
 
         compute_addrsig(&mut ctx);
