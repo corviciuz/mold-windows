@@ -218,14 +218,42 @@ fn coff_sym_name(raw_name: &'static [u8], strtab: &'static [u8]) -> &'static [u8
     &name8[..end]
 }
 
-fn section_name(raw_name: &'static [u8; 8], strtab: &'static [u8]) -> &'static [u8] {
+/// Decodes a COFF big-endian base64 string-table offset used after `//` when
+/// the offset exceeds 7 decimal digits (`>= 10_000_000`).
+fn decode_coff_base64(s: &[u8]) -> Option<usize> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut val: usize = 0;
+    for &b in s {
+        let digit = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        val = val.checked_mul(64)?.checked_add(usize::from(digit))?;
+    }
+    Some(val)
+}
+
+fn section_name(raw_name: &'static [u8; 8], strtab: &'static [u8]) -> Result<&'static [u8], usize> {
     let end = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
     let s = &raw_name[..end];
     if let Some(rest) = s.strip_prefix(b"/") {
-        let off = std::str::from_utf8(rest).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-        return cstr_at(strtab, off);
+        let off = if let Some(b64) = rest.strip_prefix(b"/") {
+            decode_coff_base64(b64)
+        } else {
+            std::str::from_utf8(rest).ok().and_then(|v| v.parse::<usize>().ok())
+        };
+        let Some(off) = off.filter(|&o| o >= 4 && o < strtab.len()) else {
+            return Err(off.unwrap_or(0));
+        };
+        return Ok(cstr_at(strtab, off));
     }
-    s
+    Ok(s)
 }
 
 fn is_discarded_metadata_section(name: &[u8], characteristics: u32) -> bool {
@@ -316,7 +344,14 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
     };
 
     for sh in sec_hdrs {
-        let sec_name = section_name(&sh.name, strtab);
+        let sec_name = section_name(&sh.name, strtab).unwrap_or_else(|off| {
+            fatal!(
+                "{}: invalid section name string-table reference '{}' (offset {off}, strtab len {})",
+                name.display(),
+                String::from_utf8_lossy(&sh.name),
+                strtab.len()
+            )
+        });
         let chars = sh.characteristics.get();
         let raw_size = sh.size_of_raw_data.get();
         let raw_ptr = sh.pointer_to_raw_data.get() as usize;
@@ -587,5 +622,29 @@ mod tests {
         assert!(matches!(obj.reloc_targets[2], RelocTarget::Section { sec_idx: 43_362, value: 8 }));
         assert!(matches!(obj.reloc_targets[3], RelocTarget::Absolute(1)));
         assert_eq!(obj.feat_00, Some(1));
+    }
+
+    #[test]
+    fn decodes_coff_base64_and_decimal_long_section_names() {
+        let target_off = 10_000_000usize;
+        let sec_text = b".tls$long_rust_tls_symbol\0";
+        let strtab_len = target_off + sec_text.len();
+        let mut strtab = vec![0u8; strtab_len];
+        strtab[0..4].copy_from_slice(&(strtab_len as u32).to_le_bytes());
+        strtab[4..11].copy_from_slice(b".debug\0");
+        strtab[target_off..].copy_from_slice(sec_text);
+        let leaked: &'static [u8] = Box::leak(strtab.into_boxed_slice());
+
+        // Decimal `/4`
+        assert_eq!(section_name(b"/4\0\0\0\0\0\0", leaked), Ok(&b".debug"[..]));
+        // Base64 `//AAmJaA` == 10_000_000 (verified against llvm-readobj)
+        assert_eq!(
+            section_name(b"//AAmJaA", leaked),
+            Ok(&b".tls$long_rust_tls_symbol"[..])
+        );
+        // Invalid offset `< 4` or bad base64 must error instead of reading strtab size header at 0.
+        assert!(section_name(b"/0\0\0\0\0\0\0", leaked).is_err());
+        assert!(section_name(b"//??????", leaked).is_err());
+        assert!(section_name(b"//zzzzzz", leaked).is_err());
     }
 }
