@@ -812,19 +812,12 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
                 && sec.data.len() >= 4
                 && read_ul32(&sec.data[0..4]) == CV_SIGNATURE_C13
             {
-                let mut sig_opt = None::<u32>;
-                if let Some(last) = scan_last_record(&sec.data[4..])
-                    && read_ul16(&last[2..4]) == LF_ENDPRECOMP
-                    && last.len() >= 8
-                {
-                    sig_opt = Some(read_ul32(&last[4..8]));
-                }
-                if let Some(sig) = sig_opt
+                if let Some((sig, prefix)) = scan_endprecomp(&sec.data[4..])
                     && !pch_cache.contains_key(&sig)
                 {
                     let mut map = Vec::new();
                     merge_record_stream_inner(
-                        &sec.data[4..],
+                        prefix,
                         None,
                         &mut map,
                         &mut tpi,
@@ -1050,13 +1043,15 @@ fn next_cv_record(data: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&data[..total], &data[total..]))
 }
 
-fn scan_last_record(mut data: &[u8]) -> Option<&[u8]> {
-    let mut last = None;
-    while let Some((rec, rest)) = next_cv_record(data) {
-        last = Some(rec);
-        data = rest;
+fn scan_endprecomp(data: &[u8]) -> Option<(u32, &[u8])> {
+    let mut off = 0usize;
+    while let Some((rec, rest)) = next_cv_record(&data[off..]) {
+        if read_ul16(&rec[2..4]) == LF_ENDPRECOMP && rec.len() >= 8 {
+            return Some((read_ul32(&rec[4..8]), &data[..off]));
+        }
+        off = data.len() - rest.len();
     }
-    last
+    None
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1050,7 +1050,8 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         ctx.rsrc.rva = rsrc_sec.rva;
         ctx.rsrc.size = rsrc_sec.vsize;
     }
-    if ctx.args.guard_cf || has_safeseh {
+    let has_cf_feat = ctx.objs.iter().any(|o| o.feat_00.is_some_and(|f| (f & 0x800) != 0));
+    if ctx.args.guard_cf || has_safeseh || has_cf_feat {
         build_guard_tables(ctx);
         assign_symbol_rvas(ctx);
     }

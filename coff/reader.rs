@@ -63,6 +63,7 @@ fn parse_member_bytes<E: Target>(name: PathBuf, data: &'static [u8]) -> ParsedIn
 struct ResolutionState {
     comdat_winners: FxHashMap<SymbolId, (u32, u32)>,
     undef_queue: VecDeque<SymbolId>,
+    unresolved_refs: Vec<SymbolId>,
     defaultlib_queue: VecDeque<String>,
     visited_libs: FxHashSet<String>,
     fail_if_mismatch: HashMap<String, String>,
@@ -75,6 +76,7 @@ impl ResolutionState {
         Self {
             comdat_winners: FxHashMap::default(),
             undef_queue: VecDeque::new(),
+            unresolved_refs: Vec::new(),
             defaultlib_queue: VecDeque::new(),
             visited_libs: FxHashSet::default(),
             fail_if_mismatch: HashMap::new(),
@@ -659,6 +661,17 @@ fn add_import<E: Target>(ctx: &mut Context<E>, mut imp: ImportMember) {
             sym.kind = SymbolKind::ImportSlot;
             sym.file = Some(FileId::Import(imp_idx));
             sym.index = imp_idx;
+        } else {
+            let msg = format!(
+                "duplicate symbol: {} in {}",
+                String::from_utf8_lossy(sym.name),
+                String::from_utf8_lossy(imp.dll_name)
+            );
+            if ctx.args.force_multiple {
+                warn!("{msg}");
+            } else {
+                error!("{msg}");
+            }
         }
     }
     if imp.import_type == IMPORT_CODE {
@@ -669,6 +682,17 @@ fn add_import<E: Target>(ctx: &mut Context<E>, mut imp: ImportMember) {
             sym.kind = SymbolKind::ImportThunk;
             sym.file = Some(FileId::Import(imp_idx));
             sym.index = imp_idx;
+        } else {
+            let msg = format!(
+                "duplicate symbol: {} in {}",
+                String::from_utf8_lossy(sym.name),
+                String::from_utf8_lossy(imp.dll_name)
+            );
+            if ctx.args.force_multiple {
+                warn!("{msg}");
+            } else {
+                error!("{msg}");
+            }
         }
     }
     ctx.imports.push(imp);
@@ -758,54 +782,88 @@ fn open_default_libs<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionStat
 fn pull_archives<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) -> bool {
     let mut loaded_any = false;
     let mut imp_buf = Vec::new();
-    while let Some(sym_id) = state.undef_queue.pop_front() {
-        if ctx.symbols.syms[sym_id as usize].is_defined() {
-            continue;
+    let mut pending: Vec<SymbolId> = Vec::new();
+    let mut next_pending: Vec<SymbolId> = Vec::new();
+    while !state.undef_queue.is_empty() || !pending.is_empty() {
+        while let Some(sym_id) = state.undef_queue.pop_front() {
+            if !ctx.symbols.syms[sym_id as usize].is_defined() {
+                pending.push(sym_id);
+            }
         }
-        let sym_name = ctx.symbols.syms[sym_id as usize].name;
-        let strip_imp = sym_name.strip_prefix(b"__imp_");
-        let has_imp = if (ctx.args.mingw || !ctx.lto_modules.is_empty()) && strip_imp.is_none() {
-            imp_buf.clear();
-            imp_buf.extend_from_slice(b"__imp_");
-            imp_buf.extend_from_slice(sym_name);
-            true
-        } else {
-            false
-        };
-        let mut found: Option<(usize, usize)> = None;
-        for (ar_idx, ar) in ctx.archives.iter().enumerate() {
-            let lookup_off = ar
-                .lookup(sym_name)
-                .or_else(|| strip_imp.and_then(|base| ar.lookup(base)))
-                .or_else(|| if has_imp { ar.lookup(&imp_buf) } else { None });
-            if let Some(off) = lookup_off
-                && !ar.loaded_offsets.contains(&off)
-            {
-                found = Some((ar_idx, off));
+        if pending.is_empty() {
+            break;
+        }
+        // Scan archives in command-line order so earlier libraries satisfy
+        // references before later ones (matching link.exe / lld-link).
+        let mut loaded_this_pass = false;
+        let mut restart_from_zero = false;
+        for ar_idx in 0..ctx.archives.len() {
+            if pending.is_empty() {
+                break;
+            }
+            let mut loaded_from_ar = false;
+            next_pending.clear();
+            for &sym_id in &pending {
+                if ctx.symbols.syms[sym_id as usize].is_defined() {
+                    continue;
+                }
+                let sym_name = ctx.symbols.syms[sym_id as usize].name;
+                let strip_imp = sym_name.strip_prefix(b"__imp_");
+                let has_imp =
+                    if (ctx.args.mingw || !ctx.lto_modules.is_empty()) && strip_imp.is_none() {
+                        imp_buf.clear();
+                        imp_buf.extend_from_slice(b"__imp_");
+                        imp_buf.extend_from_slice(sym_name);
+                        true
+                    } else {
+                        false
+                    };
+                let ar = &ctx.archives[ar_idx];
+                let lookup_off = ar
+                    .lookup(sym_name)
+                    .or_else(|| strip_imp.and_then(|base| ar.lookup(base)))
+                    .or_else(|| if has_imp { ar.lookup(&imp_buf) } else { None });
+                if let Some(off) = lookup_off
+                    && !ar.loaded_offsets.contains(&off)
+                {
+                    ctx.archives[ar_idx].loaded_offsets.insert(off);
+                    if let Some((member_name, member_bytes)) = ctx.archives[ar_idx].read_member(off)
+                    {
+                        if ctx.args.verbose {
+                            notice!(
+                                "mold-coff: loaded {} for {}",
+                                member_name.display(),
+                                String::from_utf8_lossy(sym_name)
+                            );
+                        }
+                        consume_parsed_non_container(
+                            ctx,
+                            state,
+                            parse_member_bytes::<E>(member_name, member_bytes),
+                            true,
+                        );
+                        loaded_any = true;
+                        loaded_this_pass = true;
+                        loaded_from_ar = true;
+                        continue;
+                    }
+                }
+                next_pending.push(sym_id);
+            }
+            std::mem::swap(&mut pending, &mut next_pending);
+            if loaded_from_ar && !state.undef_queue.is_empty() && ar_idx > 0 {
+                restart_from_zero = true;
                 break;
             }
         }
-        let Some((ar_idx, off)) = found else {
-            continue;
-        };
-        ctx.archives[ar_idx].loaded_offsets.insert(off);
-        let Some((member_name, member_bytes)) = ctx.archives[ar_idx].read_member(off) else {
-            continue;
-        };
-        if ctx.args.verbose {
-            notice!(
-                "mold-coff: loaded {} for {}",
-                member_name.display(),
-                String::from_utf8_lossy(sym_name)
-            );
+        if !loaded_this_pass {
+            state.unresolved_refs.extend(pending.drain(..));
+            break;
         }
-        consume_parsed_non_container(
-            ctx,
-            state,
-            parse_member_bytes::<E>(member_name, member_bytes),
-            true,
-        );
-        loaded_any = true;
+        if !restart_from_zero && state.undef_queue.is_empty() {
+            state.unresolved_refs.extend(pending.drain(..));
+            break;
+        }
     }
     loaded_any
 }
@@ -1181,7 +1239,7 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
             }
             let progress = open_default_libs(ctx, state);
             if progress {
-                for id in 0..ctx.symbols.syms.len() as u32 {
+                for id in state.unresolved_refs.drain(..) {
                     if !ctx.symbols.syms[id as usize].is_defined() {
                         state.undef_queue.push_back(id);
                     }
