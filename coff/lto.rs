@@ -19,6 +19,8 @@ const LTO_SYMBOL_DEFINITION_TENTATIVE: u32 = 0x200;
 const LTO_SYMBOL_DEFINITION_WEAK: u32 = 0x300;
 const LTO_SYMBOL_SCOPE_MASK: u32 = 0x3800;
 const LTO_SYMBOL_SCOPE_INTERNAL: u32 = 0x800;
+const LTO_SYMBOL_COMDAT: u32 = 0x4000;
+const LTO_SYMBOL_ALIAS: u32 = 0x8000;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -225,6 +227,9 @@ pub struct LtoSymEntry {
     pub is_defined: bool,
     pub is_weak: bool,
     pub is_common: bool,
+    pub is_comdat: bool,
+    pub is_alias: bool,
+    pub common_size: u64,
 }
 
 #[derive(Debug)]
@@ -294,6 +299,100 @@ pub fn bitcode_defined_symbols(name: &Path, data: &[u8]) -> Result<Vec<Vec<u8>>,
     Ok(out)
 }
 
+/// Extracts exact COMMON sizes and FB_indirect alias flags from LLVM IRSymtab (v3/v4).
+fn read_bitcode_symtab_extras(
+    data: &[u8],
+) -> (crate::fxhash::FxHashMap<Vec<u8>, u64>, crate::fxhash::FxHashSet<Vec<u8>>) {
+    use mold_common::endian::{read_ul32, read_ul64};
+    let mut common_sizes = crate::fxhash::FxHashMap::default();
+    let mut indirects = crate::fxhash::FxHashSet::default();
+    let Some(mut rest) = data.strip_prefix(b"BC\xC0\xDE") else {
+        return (common_sizes, indirects);
+    };
+    fn blob(block: &[u8]) -> Option<&[u8]> {
+        block.strip_prefix(b"\x12\x03\x94")?;
+        let mut size = 0u64;
+        for i in 0..7 {
+            let bit = 24 + 6 * i;
+            let byte = bit / 8;
+            let group = mold_common::endian::read_ul16(block.get(byte..byte + 2)?) >> (bit % 8);
+            size |= u64::from(group & 31) << (5 * i);
+            if group & 32 == 0 {
+                let start = (bit + 6).div_ceil(32) * 4;
+                return block.get(start..)?.get(..usize::try_from(size).ok()?);
+            }
+        }
+        None
+    }
+    let (mut symtab, mut strtab) = (None, None);
+    while !rest.is_empty() {
+        let Some(header) = rest.get(..8) else { break };
+        let code = read_ul32(header);
+        if code & 3 != 1 || code >> 2 & 0x80 != 0 || code >> 10 >= 8 {
+            return (common_sizes, indirects);
+        }
+        let Some(size) = (read_ul32(&header[4..]) as usize).checked_mul(4) else { break };
+        let Some((block, next)) = rest[8..].split_at_checked(size) else { break };
+        match code >> 2 & 0x7f {
+            23 if code >> 10 == 3 => strtab = blob(block),
+            25 if code >> 10 == 3 => symtab = blob(block),
+            _ => {}
+        }
+        rest = next;
+    }
+    let (Some(symtab), Some(strtab)) = (symtab, strtab) else {
+        return (common_sizes, indirects);
+    };
+    let Some(hdr) = symtab.get(..76) else {
+        return (common_sizes, indirects);
+    };
+    let extra_size = match read_ul32(hdr) {
+        3 => 24,
+        4 => 28,
+        _ => return (common_sizes, indirects),
+    };
+    let start = read_ul32(&hdr[28..]) as usize;
+    let count = read_ul32(&hdr[32..]) as usize;
+    let Some(records) = symtab.get(start..).and_then(|s| s.get(..count.checked_mul(24)?)) else {
+        return (common_sizes, indirects);
+    };
+    let off = read_ul32(&hdr[36..]) as usize;
+    let num_extra = read_ul32(&hdr[40..]) as usize;
+    let Some(mut extra) = symtab.get(off..).and_then(|s| s.get(..num_extra.checked_mul(extra_size)?)) else {
+        return (common_sizes, indirects);
+    };
+    for rec in records.as_chunks::<24>().0 {
+        let flags = read_ul32(&rec[20..]);
+        let uncommon = if flags & (1 << 2) != 0 {
+            let Some((r, next)) = extra.split_at_checked(extra_size) else { break };
+            extra = next;
+            Some(r)
+        } else {
+            None
+        };
+        if flags & ((1 << 10) | (1 << 11)) != (1 << 10) {
+            continue;
+        }
+        let noff = read_ul32(rec) as usize;
+        let nsz = read_ul32(&rec[4..]) as usize;
+        let Some(name) = strtab.get(noff..).and_then(|s| s.get(..nsz)) else { continue };
+        if flags & (1 << 5) != 0
+            && let Some(u) = uncommon
+        {
+            let sz = if extra_size == 24 {
+                u64::from(read_ul32(u))
+            } else {
+                read_ul64(u)
+            };
+            common_sizes.insert(name.to_vec(), sz);
+        }
+        if flags & (1 << 6) != 0 {
+            indirects.insert(name.to_vec());
+        }
+    }
+    (common_sizes, indirects)
+}
+
 pub fn parse_bitcode_module<E: Target>(
     plugin: LtoPlugin,
     name: PathBuf,
@@ -334,6 +433,7 @@ pub fn parse_bitcode_module<E: Target>(
     }
 
     let is_thin = unsafe { (plugin.module_is_thinlto)(module) };
+    let (common_sizes, indirects) = read_bitcode_symtab_extras(data);
     let num_syms = unsafe { (plugin.module_get_num_symbols)(module) };
     let mut syms = Vec::with_capacity(num_syms as usize);
     unsafe {
@@ -346,18 +446,30 @@ pub fn parse_bitcode_module<E: Target>(
             if scope == LTO_SYMBOL_SCOPE_INTERNAL || name_ptr.is_null() {
                 continue;
             }
-            let sym_name = leak_bytes(CStr::from_ptr(name_ptr).to_bytes().to_vec());
+            let raw_name = CStr::from_ptr(name_ptr).to_bytes();
+            let sym_name = leak_bytes(raw_name.to_vec());
             let is_defined = matches!(
                 def,
                 LTO_SYMBOL_DEFINITION_REGULAR
                     | LTO_SYMBOL_DEFINITION_TENTATIVE
                     | LTO_SYMBOL_DEFINITION_WEAK
             );
+            let is_common = def == LTO_SYMBOL_DEFINITION_TENTATIVE;
+            let is_comdat = (attr & LTO_SYMBOL_COMDAT) != 0;
+            let is_alias = (attr & LTO_SYMBOL_ALIAS) != 0 || indirects.contains(raw_name);
+            let common_size = if is_common {
+                common_sizes.get(raw_name).copied().unwrap_or(0)
+            } else {
+                0
+            };
             syms.push(LtoSymEntry {
                 name: sym_name,
                 is_defined,
                 is_weak: def == LTO_SYMBOL_DEFINITION_WEAK,
-                is_common: def == LTO_SYMBOL_DEFINITION_TENTATIVE,
+                is_common,
+                is_comdat,
+                is_alias,
+                common_size,
             });
         }
     }

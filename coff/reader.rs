@@ -540,19 +540,20 @@ fn add_bitcode<E: Target>(
         let gid = ctx.symbols.get_or_intern(entry.name);
         let sym = &mut ctx.symbols.syms[gid as usize];
         if entry.is_defined {
+            let incoming_coalescible = entry.is_weak || entry.is_common || entry.is_comdat;
             let replace = match sym.kind {
                 SymbolKind::Undefined | SymbolKind::WeakExternal | SymbolKind::Alias(_) => true,
                 SymbolKind::DefinedCommon => !entry.is_common,
-                SymbolKind::DefinedLto => !entry.is_weak && sym.value == 1,
+                SymbolKind::DefinedLto => !incoming_coalescible && sym.value == 1,
                 _ => sym.file == Some(FileId::Internal),
             };
             if replace {
                 sym.kind = SymbolKind::DefinedLto;
                 sym.file = Some(FileId::Lto(mod_idx));
                 sym.index = 0;
-                sym.value = u64::from(entry.is_weak || entry.is_common);
+                sym.value = u64::from(incoming_coalescible);
             } else {
-                let incoming_weak = entry.is_weak || entry.is_common;
+                let incoming_weak = incoming_coalescible;
                 let (is_dup_target, existing_is_archive, existing_weak) = match sym.kind {
                     SymbolKind::DefinedSection => (
                         true,
@@ -1179,7 +1180,9 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
         &mut load_config_seeded,
     );
 
-    if !ctx.lto_modules.is_empty() {
+    let mut lto_rounds = 0usize;
+    while !ctx.lto_modules.is_empty() && lto_rounds < 16 {
+        lto_rounds += 1;
         run_lto_pass(ctx, &mut state);
         resolve_loop(
             ctx,
@@ -2270,7 +2273,37 @@ fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
         }
     }
 
-    // Track cross-module references between bitcode modules and native definitions.
+    // Track cross-module references between bitcode modules and native definitions,
+    // and preserve COMDAT alias mismatches across ThinLTO (origin/main 4084592ea).
+    let mut comdat_alias_flags: FxHashMap<&'static [u8], u8> = FxHashMap::default();
+    for m in &ctx.lto_modules {
+        for entry in &m.syms {
+            if entry.is_defined && entry.is_comdat {
+                let bit = if entry.is_alias { 2u8 } else { 1u8 };
+                let e = comdat_alias_flags.entry(entry.name).or_insert(0);
+                *e |= bit;
+            }
+        }
+    }
+    for (name, mask) in comdat_alias_flags {
+        if mask == 3 {
+            preserve_set.insert(name);
+            cross_set.insert(name);
+        }
+    }
+
+    let mut prev_commons: FxHashMap<&'static [u8], (u64, u32)> = FxHashMap::default();
+    for m in &ctx.lto_modules {
+        for entry in &m.syms {
+            if entry.is_common && entry.common_size > 0 {
+                let align = 1u32 << (63 - entry.common_size.leading_zeros()).min(5);
+                let e = prev_commons.entry(entry.name).or_insert((0, 1));
+                e.0 = e.0.max(entry.common_size);
+                e.1 = e.1.max(align);
+            }
+        }
+    }
+
     for (mod_idx, m) in ctx.lto_modules.iter().enumerate() {
         for entry in &m.syms {
             let Some(gid) = ctx.symbols.lookup(entry.name) else {
@@ -2313,10 +2346,11 @@ fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
     let cross_refs: Vec<&'static [u8]> = cross_set.into_iter().collect();
     let compiled = crate::lto::compile_lto_modules(ctx, &preserve, &cross_refs);
 
-    let mut prev_commons: FxHashMap<&'static [u8], (u64, u32)> = FxHashMap::default();
     for sym in &mut ctx.symbols.syms {
         if sym.kind == SymbolKind::DefinedCommon {
-            prev_commons.insert(sym.name, (sym.value, sym.common_align));
+            let e = prev_commons.entry(sym.name).or_insert((0, 1));
+            e.0 = e.0.max(sym.value);
+            e.1 = e.1.max(sym.common_align);
         }
         if matches!(sym.file, Some(FileId::Lto(_))) {
             sym.kind = SymbolKind::Undefined;
@@ -2326,6 +2360,7 @@ fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
         }
     }
 
+    let mut lto_obj_start = ctx.objs.len();
     for (name, bytes) in compiled {
         let obj = match identify_file(bytes) {
             FileKind::BigObj => parse_object(name, bytes, E::MACHINE, true),
@@ -2341,9 +2376,21 @@ fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
             if sym.kind == SymbolKind::DefinedCommon {
                 sym.value = sym.value.max(prev_sz);
                 sym.common_align = sym.common_align.max(prev_align);
+            } else if sym.kind == SymbolKind::DefinedSection
+                && let Some(FileId::Obj(oi)) = sym.file
+                && (oi as usize) >= lto_obj_start
+                && let Some(sec) = ctx.objs[oi as usize].sections.get_mut(sym.index as usize)
+                && (sec.data.len() as u64) < prev_sz
+            {
+                let mut padded = sec.data.to_vec();
+                padded.resize(prev_sz as usize, 0);
+                sec.data = mold_common::mem::leak_bytes(padded);
+                sec.raw_size = prev_sz as u32;
+                sec.align = sec.align.max(prev_align);
             }
         }
     }
+    let _ = &mut lto_obj_start;
 }
 
 #[cfg(test)]

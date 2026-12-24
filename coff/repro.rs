@@ -79,6 +79,30 @@ pub fn record_file(path: &Path) {
     }
 }
 
+fn type_server_archive_path(root: &Path, (guid, index): ([u8; 16], usize)) -> PathBuf {
+    let id = u128::from_be_bytes(guid);
+    if index == 0 {
+        root.join(format!("pdb/{id:032x}.pdb"))
+    } else {
+        root.join(format!("pdb/{id:032x}-{index}.pdb"))
+    }
+}
+
+pub fn record_type_server(key: ([u8; 16], usize), data: &[u8]) {
+    let Some(state) = CAPTURE.get() else {
+        return;
+    };
+    let rel = type_server_archive_path(Path::new("files"), key);
+    let mut map = state.lock().unwrap();
+    if !map.contains_key(&rel) {
+        map.insert(rel, data.to_vec());
+    }
+}
+
+pub fn type_server_path(key: ([u8; 16], usize)) -> Option<PathBuf> {
+    Some(type_server_archive_path(ROOT.get()?, key))
+}
+
 fn relative_archive_path(path: &Path) -> Option<PathBuf> {
     let abs = std::path::absolute(path).ok()?;
     archive_path(Path::new("files"), &abs)

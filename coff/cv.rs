@@ -1,7 +1,7 @@
 //! CodeView type parser, deduplicating TPI/IPI merger, Type Server (/Zi) & PCH (.debug$P),
 //! `.debug$H` ghash fast path, and PDB/CodeView hash functions.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use mold_common::bytes::cstr_at;
 use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
@@ -772,9 +772,18 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
 
     // Cache for `.debug$H` global hashes (8-byte SHA1 prefix -> canonical MappedTi)
     let mut ghash_cache: FxHashMap<u64, MappedTi> = FxHashMap::default();
-    // Cache for loaded `/Zi` Type Server PDBs keyed by `(guid, age)` -> `(tpi_map, ipi_map)`
-    let mut typeserver_cache: FxHashMap<([u8; 16], u32), (Vec<MappedTi>, Vec<MappedTi>)> =
+    // Cache for loaded `/Zi` Type Server PDBs keyed by `(server_id)` -> `(tpi_map, ipi_map)`
+    let mut typeserver_cache: FxHashMap<([u8; 16], usize), (Vec<MappedTi>, Vec<MappedTi>)> =
         FxHashMap::default();
+    let mut server_ids: FxHashMap<([u8; 16], PathBuf), usize> = FxHashMap::default();
+    let mut guid_counts: FxHashMap<[u8; 16], usize> = FxHashMap::default();
+    let out_pdb_dir = ctx
+        .args
+        .pdb_path
+        .clone()
+        .unwrap_or_else(|| ctx.resolved_output_path().with_extension("pdb"))
+        .parent()
+        .map(Path::to_path_buf);
     // Cache for `.debug$P` PCH streams keyed by signature
     let mut pch_cache: FxHashMap<u32, Vec<MappedTi>> = FxHashMap::default();
 
@@ -912,13 +921,23 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
                         let age = read_ul32(&first_rec[20..24]);
                         let pdb_name =
                             String::from_utf8_lossy(cstr_at(first_rec, 24)).into_owned();
-                        if let Some((ts_tpi, ts_ipi)) = typeserver_cache.get(&(sig, age)) {
+                        let server_key = resolve_typeserver_key(
+                            &pdb_name,
+                            &ctx.objs[obj_idx].name,
+                            out_pdb_dir.as_deref(),
+                            sig,
+                            &mut server_ids,
+                            &mut guid_counts,
+                        );
+                        if let Some((ts_tpi, ts_ipi)) = typeserver_cache.get(&server_key) {
                             *map = ts_tpi.clone();
                             obj_ipi_maps[obj_idx] = ts_ipi.clone();
                         } else {
                             let loaded = load_typeserver_pdb_inner(
                                 &pdb_name,
                                 &ctx.objs[obj_idx].name,
+                                out_pdb_dir.as_deref(),
+                                server_key,
                                 sig,
                                 age,
                                 &mut tpi,
@@ -928,7 +947,7 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
                                 &mut seen_udts,
                                 true,
                             );
-                            typeserver_cache.insert((sig, age), loaded.clone());
+                            typeserver_cache.insert(server_key, loaded.clone());
                             *map = loaded.0;
                             obj_ipi_maps[obj_idx] = loaded.1;
                         }
@@ -1325,13 +1344,48 @@ pub fn remap_type_record(buf: &mut [u8], map: &[MappedTi]) -> Option<u16> {
     unknown
 }
 
+fn resolve_typeserver_key(
+    pdb_name: &str,
+    obj_path: &Path,
+    out_pdb_dir: Option<&Path>,
+    sig: [u8; 16],
+    server_ids: &mut FxHashMap<([u8; 16], std::path::PathBuf), usize>,
+    guid_counts: &mut FxHashMap<[u8; 16], usize>,
+) -> ([u8; 16], usize) {
+    let fname = Path::new(pdb_name).file_name().map(Path::new);
+    let mut cands = Vec::with_capacity(3);
+    cands.push(Path::new(pdb_name).to_path_buf());
+    if let (Some(dir), Some(f)) = (obj_path.parent(), fname) {
+        cands.push(dir.join(f));
+    }
+    if let (Some(dir), Some(f)) = (out_pdb_dir, fname) {
+        cands.push(dir.join(f));
+    }
+    let key_path = cands
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .unwrap_or_else(|| cands[0].clone());
+    // Use (sig, canonicalized candidate path) so identical-GUID PDBs stay separate.
+    let norm = std::path::absolute(&key_path).unwrap_or(key_path);
+    let idx = *server_ids.entry((sig, norm)).or_insert_with(|| {
+        let count = guid_counts.entry(sig).or_insert(0);
+        let id = *count;
+        *count += 1;
+        id
+    });
+    (sig, idx)
+}
+
 /// Loads `/Zi` Type Server `.pdb` TPI (Stream 2) and IPI (Stream 4) into the merged builders.
 #[allow(clippy::too_many_arguments)]
 fn load_typeserver_pdb_inner(
     pdb_name: &str,
     obj_path: &Path,
+    out_pdb_dir: Option<&Path>,
+    server_key: ([u8; 16], usize),
     expected_sig: [u8; 16],
-    _expected_age: u32,
+    expected_age: u32,
     tpi: &mut TypeStreamBuilder,
     ipi: &mut TypeStreamBuilder,
     func_id_to_type: &mut FxHashMap<u32, u32>,
@@ -1339,32 +1393,47 @@ fn load_typeserver_pdb_inner(
     seen_udts: &mut UdtIndexTable,
     defer_hash: bool,
 ) -> (Vec<MappedTi>, Vec<MappedTi>) {
-    let candidate = if Path::new(pdb_name).is_absolute() {
-        Path::new(pdb_name).to_path_buf()
-    } else if let Some(dir) = obj_path.parent() {
-        dir.join(pdb_name)
-    } else {
-        Path::new(pdb_name).to_path_buf()
+    let mut cands = Vec::with_capacity(4);
+    if let Some(rp) = crate::repro::type_server_path(server_key) {
+        cands.push(rp);
+    }
+    let fname = Path::new(pdb_name).file_name().map(Path::new);
+    cands.push(Path::new(pdb_name).to_path_buf());
+    if let (Some(dir), Some(f)) = (obj_path.parent(), fname) {
+        cands.push(dir.join(f));
+    }
+    if let (Some(dir), Some(f)) = (out_pdb_dir, fname) {
+        cands.push(dir.join(f));
+    }
+    let mut bytes_opt = None;
+    let mut last_bytes = None;
+    for cand in &cands {
+        let Ok(b) = std::fs::read(cand) else {
+            continue;
+        };
+        if let Ok(msf) = MsfFile::parse(&b)
+            && let Some(info) = msf.read_stream(1)
+            && info.len() >= 28
+        {
+            let guid: [u8; 16] = info[12..28].try_into().unwrap();
+            let age = read_ul32(&info[8..12]);
+            if guid == expected_sig && age >= expected_age {
+                crate::repro::record_type_server(server_key, &b);
+                bytes_opt = Some(b);
+                break;
+            }
+        }
+        last_bytes = Some(b);
+    }
+    let Some(bytes) = bytes_opt else {
+        if let Some(b) = last_bytes {
+            crate::repro::record_type_server(server_key, &b);
+        }
+        return (Vec::new(), Vec::new());
     };
-    let (bytes, chosen_path) = match std::fs::read(&candidate) {
-        Ok(b) => (b, candidate),
-        Err(_) => match std::fs::read(pdb_name) {
-            Ok(b) => (b, Path::new(pdb_name).to_path_buf()),
-            Err(_) => return (Vec::new(), Vec::new()),
-        },
-    };
-    crate::repro::record(&chosen_path, &bytes);
     let Ok(msf) = MsfFile::parse(&bytes) else {
         return (Vec::new(), Vec::new());
     };
-    if let Some(info) = msf.read_stream(1)
-        && info.len() >= 28
-    {
-        let guid: [u8; 16] = info[12..28].try_into().unwrap();
-        if guid != expected_sig {
-            return (Vec::new(), Vec::new());
-        }
-    }
 
     let mut tpi_map = Vec::new();
     if let Some(tpi_stream) = msf.read_stream(2)
