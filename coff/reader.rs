@@ -775,7 +775,15 @@ fn select_entry_symbol<E: Target>(ctx: &mut Context<E>) -> Option<SymbolId> {
             ctx.args.subsystem = if ctx.args.dll {
                 Subsystem::Windows
             } else {
-                Subsystem::Console
+                let console_mains = [b"main".as_slice(), b"wmain", b"mainCRTStartup", b"wmainCRTStartup", b"_main", b"_wmain"];
+                let gui_mains = [b"WinMain".as_slice(), b"wWinMain", b"WinMainCRTStartup", b"wWinMainCRTStartup", b"_WinMain@16", b"_wWinMain@16"];
+                if console_mains.iter().any(|n| is_defined(n)) {
+                    Subsystem::Console
+                } else if gui_mains.iter().any(|n| is_defined(n)) {
+                    Subsystem::Windows
+                } else {
+                    Subsystem::Console
+                }
             };
         }
         if E::IS_64 || is_defined(entry.as_bytes()) || in_archive(entry.as_bytes()) {
@@ -871,10 +879,13 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
         if def.is_dll {
             ctx.args.dll = true;
         }
-        if ctx.args.output.is_none()
-            && let Some(out_name) = def.output_name
-        {
-            ctx.args.output = Some(PathBuf::from(out_name));
+        if ctx.args.output.is_none() {
+            if let Some(out_name) = def.output_name {
+                ctx.args.output = Some(PathBuf::from(out_name));
+            } else if let Some(stem) = def_path.file_stem() {
+                let ext = if ctx.args.dll { "dll" } else { "exe" };
+                ctx.args.output = Some(PathBuf::from(stem).with_extension(ext));
+            }
         }
         if ctx.args.image_base.is_none()
             && let Some(base) = def.base_address
@@ -991,18 +1002,35 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                     || ctx.args.whole_archive_libs.contains(&normalize_lib_name(&fname_lower));
                 if is_whole {
                     let members = ar.member_offsets();
+                    let mut kept_lazy = false;
                     for (off, member_name) in members {
                         if member_name.ends_with(b".rmeta") {
                             continue;
                         }
                         if let Some((full_name, member_bytes)) = ar.read_member(off) {
+                            let parsed_member = parse_member_bytes::<E>(full_name, member_bytes);
+                            let is_import_member = match &parsed_member {
+                                ParsedInput::Import(_) => true,
+                                ParsedInput::Obj(obj) => {
+                                    !obj.sections.is_empty()
+                                        && obj.sections.iter().all(|s| s.base_name == b".idata")
+                                }
+                                _ => false,
+                            };
+                            if is_import_member {
+                                kept_lazy = true;
+                                continue;
+                            }
                             consume_parsed_non_container(
                                 ctx,
                                 &mut state,
-                                parse_member_bytes::<E>(full_name, member_bytes),
+                                parsed_member,
                                 false,
                             );
                         }
+                    }
+                    if kept_lazy {
+                        ctx.archives.push(ar);
                     }
                 } else {
                     ctx.archives.push(ar);

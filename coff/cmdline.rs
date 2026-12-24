@@ -344,7 +344,9 @@ pub(crate) fn parse_subsystem(s: &str) -> (Subsystem, Option<(u16, u16)>) {
         Some((n, v)) => (n, Some(v)),
         None => (s, None),
     };
-    let sub = if name.eq_ignore_ascii_case("console") {
+    let sub = if name.eq_ignore_ascii_case("default") {
+        Subsystem::Unknown
+    } else if name.eq_ignore_ascii_case("console") {
         Subsystem::Console
     } else if name.eq_ignore_ascii_case("windows") {
         Subsystem::Windows
@@ -451,7 +453,7 @@ fn apply_flag(
             && let Some(prev) = fail_if_mismatch.insert(k.to_owned(), expected.to_owned())
             && prev != expected
         {
-            fatal!("/failifmismatch: mismatch detected for '{k}': '{prev}' vs '{expected}'");
+            fatal!("/failifmismatch: mismatch detected for {k}: '{prev}' vs '{expected}'");
         }
     } else if !from_directive {
         if key.eq_ignore_ascii_case("version") && val.is_none() {
@@ -774,6 +776,8 @@ fn apply_flag(
         } else if key.eq_ignore_ascii_case("swaprun")
             || key.eq_ignore_ascii_case("mapinfo")
             || key.eq_ignore_ascii_case("errorlimit")
+            || key.eq_ignore_ascii_case("osversion")
+            || key.eq_ignore_ascii_case("stats")
             || key.eq_ignore_ascii_case("incremental")
             || key.eq_ignore_ascii_case("errorreport")
             || key.eq_ignore_ascii_case("tlbid")
