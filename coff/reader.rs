@@ -73,6 +73,10 @@ struct ResolutionState {
     private_weaks: Vec<(SymbolId, SymbolId, SymbolId, u32)>,
     /// `(sym_id, is_private)` for weak externals whose tag index pointed to an aux record.
     invalid_weak_aux: Vec<(SymbolId, bool)>,
+    /// `(archive_idx, member_offset)` of the member currently being loaded.
+    pending_archive_pos: Option<(usize, usize)>,
+    /// Archive order `(archive_idx, member_offset)` per loaded `obj_idx`.
+    archive_pos: FxHashMap<u32, (usize, usize)>,
     /// Strong non-weak non-comdat definitions emitted from previous LTO rounds.
     retired_lto_strong: FxHashSet<&'static [u8]>,
     /// Symbol names that must be preserved on LTO retry.
@@ -94,6 +98,8 @@ impl ResolutionState {
             weak_externals: Vec::new(),
             private_weaks: Vec::new(),
             invalid_weak_aux: Vec::new(),
+            pending_archive_pos: None,
+            archive_pos: FxHashMap::default(),
             retired_lto_strong: FxHashSet::default(),
             lto_extra_preserve: FxHashSet::default(),
             lto_retry_needed: false,
@@ -224,6 +230,9 @@ fn add_object<E: Target>(
     mut obj: ObjectFile,
 ) {
     let obj_idx = ctx.objs.len() as u32;
+    if let Some(pos) = state.pending_archive_pos.take() {
+        state.archive_pos.insert(obj_idx, pos);
+    }
 
     if ctx.args.strip_debug {
         for sec in &mut obj.sections {
@@ -534,11 +543,6 @@ fn add_object<E: Target>(
                             tgid,
                             ext.weak_characteristics,
                         ));
-                        if ext.weak_characteristics == IMAGE_WEAK_EXTERN_SEARCH_LIBRARY
-                            && !ctx.symbols.syms[pub_gid as usize].is_defined()
-                        {
-                            state.undef_queue.push_back(pub_gid);
-                        }
                     } else {
                         let sym = &mut ctx.symbols.syms[gid as usize];
                         if matches!(sym.kind, SymbolKind::Undefined) {
@@ -948,12 +952,14 @@ fn pull_archives<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) -
                                 String::from_utf8_lossy(sym_name)
                             );
                         }
+                        state.pending_archive_pos = Some((ar_idx, off));
                         consume_parsed_non_container(
                             ctx,
                             state,
                             parse_member_bytes::<E>(member_name, member_bytes),
                             true,
                         );
+                        state.pending_archive_pos = None;
                         loaded_any = true;
                         loaded_this_pass = true;
                         loaded_from_ar = true;
@@ -1390,6 +1396,43 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                 }
             }
 
+            // Let SEARCH_LIBRARY private weak references probe archives directly
+            // without turning the public name into an ordinary reference for /alternatename:.
+            let mut priv_lib_pulled = false;
+            for i in 0..state.private_weaks.len() {
+                let (priv_id, pub_gid, _, chars) = state.private_weaks[i];
+                if chars == IMAGE_WEAK_EXTERN_SEARCH_LIBRARY
+                    && ctx.symbols.syms[priv_id as usize].kind == SymbolKind::WeakExternal
+                    && !ctx.symbols.syms[pub_gid as usize].is_defined()
+                {
+                    let sym_name = ctx.symbols.syms[pub_gid as usize].name;
+                    for ar_idx in 0..ctx.archives.len() {
+                        if let Some(off) = ctx.archives[ar_idx].lookup(sym_name)
+                            && !ctx.archives[ar_idx].loaded_offsets.contains(&off)
+                        {
+                            ctx.archives[ar_idx].loaded_offsets.insert(off);
+                            if let Some((member_name, member_bytes)) =
+                                ctx.archives[ar_idx].read_member(off)
+                            {
+                                state.pending_archive_pos = Some((ar_idx, off));
+                                consume_parsed_non_container(
+                                    ctx,
+                                    state,
+                                    parse_member_bytes::<E>(member_name, member_bytes),
+                                    true,
+                                );
+                                state.pending_archive_pos = None;
+                                priv_lib_pulled = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if priv_lib_pulled {
+                continue;
+            }
+
             let mut weak_activated = false;
             for &(sym_id, target_id, chars) in &state.weak_externals {
                 if ctx.symbols.syms[sym_id as usize].kind == SymbolKind::WeakExternal {
@@ -1424,9 +1467,12 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
             let mut alias_activated = false;
             for &(from_id, to_id) in &state.alternates {
                 if !ctx.symbols.syms[from_id as usize].is_defined() {
+                    let is_ref = state.unresolved_refs.contains(&from_id)
+                        || ctx.forced_roots.contains(&from_id)
+                        || ctx.entry_sym == Some(from_id);
                     ctx.symbols.syms[from_id as usize].kind = SymbolKind::Alias(to_id);
                     if ctx.symbols.resolve_alias(to_id) != from_id {
-                        if !ctx.symbols.syms[to_id as usize].is_defined() {
+                        if is_ref && !ctx.symbols.syms[to_id as usize].is_defined() {
                             state.undef_queue.push_back(to_id);
                         }
                         alias_activated = true;
@@ -1482,12 +1528,14 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                                 String::from_utf8_lossy(sym_name)
                             );
                         }
+                        state.pending_archive_pos = Some((ar_idx, off));
                         consume_parsed_non_container(
                             ctx,
                             state,
                             parse_member_bytes::<E>(member_name, member_bytes),
                             true,
                         );
+                        state.pending_archive_pos = None;
                         cxx_export_pulled = true;
                         break;
                     }
@@ -1706,7 +1754,13 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
         omitted: usize,
     }
     let mut undef_entries: Vec<UndefEntry> = Vec::new();
-    for (obj_idx, obj) in ctx.objs.iter().enumerate() {
+    let mut diag_obj_order: Vec<usize> = (0..ctx.objs.len()).collect();
+    diag_obj_order.sort_by_key(|&oi| match state.archive_pos.get(&(oi as u32)) {
+        Some(&(ar_idx, off)) => (1usize, ar_idx, off),
+        None => (0usize, oi, 0usize),
+    });
+    for obj_idx in diag_obj_order {
+        let obj = &ctx.objs[obj_idx];
         for (sec_idx, sec) in obj.sections.iter().enumerate() {
             if !sec.live {
                 continue;
