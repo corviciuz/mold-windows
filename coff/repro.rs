@@ -210,7 +210,11 @@ fn response(
         };
         let key = key.to_ascii_lowercase();
         match (key.as_slice(), value) {
-            (b"repro" | b"repro-root" | b"libpath" | b"lldignoreenv" | b"lldltocache", _) => {}
+            (
+                b"repro" | b"repro-root" | b"linkrepro" | b"libpath" | b"lldignoreenv"
+                | b"lldltocache",
+                _,
+            ) => {}
             (b"out", _) if !import_only => {}
             (b"implib", _) if import_only => {}
             (b"wholearchive", Some(_)) => {
@@ -243,9 +247,15 @@ impl Archive {
 
 pub fn start(args: &Args, output: &Path, files: impl Iterator<Item = Input>) {
     let Some(argv) = &args.repro else { return };
-    let mut path = output.as_os_str().to_owned();
-    path.push(".repro.tar");
-    let path = PathBuf::from(path);
+    let path = if let Some(dir) = &args.linkrepro_dir {
+        std::fs::create_dir_all(dir)
+            .unwrap_or_else(|e| fatal!("cannot create {}: {e}", dir.display()));
+        dir.join("repro.tar")
+    } else {
+        let mut path = output.as_os_str().to_owned();
+        path.push(".repro.tar");
+        PathBuf::from(path)
+    };
     let base = path.file_stem().unwrap();
     let tar = TarWriter::open(&path, base)
         .unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()));

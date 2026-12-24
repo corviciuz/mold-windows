@@ -163,6 +163,14 @@ impl InputFile {
     }
 
     pub fn parse_headers(input: Input, whole_archive: bool) -> Result<Option<Self>, String> {
+        Self::parse_headers_with_fat_lto(input, whole_archive, false)
+    }
+
+    pub fn parse_headers_with_fat_lto(
+        mut input: Input,
+        whole_archive: bool,
+        fat_lto_objects: bool,
+    ) -> Result<Option<Self>, String> {
         let mut directives: &[u8] = &[];
         let kind = match get_file_type(input.data) {
             FileType::Object => {
@@ -177,6 +185,13 @@ impl InputFile {
                 {
                     obj.symbols.check_aux_records()?;
                     FileKind::ResourceObject(obj)
+                } else if fat_lto_objects
+                    && let Some(bc_hdr) = obj.sections.iter().find(|s| &s.name == b".llvmbc\0")
+                    && let Ok(bc_data) = obj.section_data(bc_hdr)
+                    && matches!(get_file_type(bc_data), FileType::Bitcode)
+                {
+                    input.data = bc_data;
+                    FileKind::Bitcode(&[])
                 } else {
                     for hdr in obj.sections {
                         if &hdr.name == b".drectve" {
@@ -425,5 +440,38 @@ impl InputFile {
     pub fn is_delayed(&self, args: &Args) -> bool {
         let FileKind::Import(imp) = self.kind else { return false };
         args.delay_loads.iter().any(|name| imp.dll.eq_ignore_ascii_case(name.as_bytes()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fat_lto_extracts_llvmbc_section() {
+        let bc = b"BC\xc0\xde\x00\x00\x00\x00";
+        let hdr = FileHeader {
+            machine: U16::new(IMAGE_FILE_MACHINE_AMD64),
+            num_sections: U16::new(1),
+            ..Default::default()
+        };
+        let sec = SectionHeader {
+            name: *b".llvmbc\0",
+            size: U32::new(bc.len() as u32),
+            data_offset: U32::new((size_of::<FileHeader>() + size_of::<SectionHeader>()) as u32),
+            ..Default::default()
+        };
+        let mut buf = Vec::new();
+        buf.extend_from_slice(hdr.as_bytes());
+        buf.extend_from_slice(sec.as_bytes());
+        buf.extend_from_slice(bc);
+        let input = Input { name: b"fat.obj", archive: None, data: leak_bytes(buf) };
+
+        let native = InputFile::parse_headers_with_fat_lto(input, false, false).unwrap().unwrap();
+        assert!(matches!(native.kind, FileKind::Object(_)));
+
+        let fat = InputFile::parse_headers_with_fat_lto(input, false, true).unwrap().unwrap();
+        assert!(matches!(fat.kind, FileKind::Bitcode(_)));
+        assert_eq!(fat.input.data, bc);
     }
 }

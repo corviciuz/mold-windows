@@ -1385,7 +1385,9 @@ fn parse(argv: &[OsString], use_env: bool) -> Result<Args> {
         }
     }
     if opts.repro_root.is_none()
-        && (opts.repro || std::env::var_os("MOLD_REPRO").is_some_and(|v| !v.is_empty()))
+        && (opts.repro
+            || args.linkrepro_dir.is_some()
+            || std::env::var_os("MOLD_REPRO").is_some_and(|v| !v.is_empty()))
     {
         args.repro = Some(argv);
     }
@@ -1432,6 +1434,21 @@ mod tests {
         assert_eq!(a.pdb.as_deref(), Some(Path::new(r"C:\Temp Dir\mold.pdb")));
         assert_eq!(a.pdb_alt_path.as_deref(), Some("mold.pdb"));
         assert_eq!(a.natvis, [Path::new("libcore.natvis")]);
+    }
+
+    #[test]
+    fn extended_port_flags() {
+        let a = options(&[
+            "/force:multiple",
+            "/fat-lto-objects",
+            "/linkrepro:repro_out",
+            "a.obj",
+        ])
+        .unwrap();
+        assert!(a.force_multiple);
+        assert!(a.fat_lto_objects);
+        assert_eq!(a.linkrepro_dir.as_deref(), Some(Path::new("repro_out")));
+        assert!(a.repro.is_some());
     }
 
     #[test]

@@ -407,7 +407,16 @@ fn check_duplicate_symbols<E: Target>(ctx: &Context<E>) {
             fatal!("{}: weak external refers to an auxiliary record", file.input);
         }
         let sym = &ctx.symbols[id];
-        sym.report_duplicate(&ctx.files[sym.owner().unwrap().file.index()], file);
+        if ctx.args.force_multiple {
+            mold_common::warn!(
+                "duplicate symbol: {}\n>>> defined in {}\n>>> defined in {}",
+                sym,
+                ctx.files[sym.owner().unwrap().file.index()].input,
+                file.input
+            );
+        } else {
+            sym.report_duplicate(&ctx.files[sym.owner().unwrap().file.index()], file);
+        }
     }
 }
 

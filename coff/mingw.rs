@@ -22,7 +22,7 @@ pub fn has_pe_emulation(args: &[OsString]) -> bool {
     if args.len() <= 1 {
         return false;
     }
-    let items = mold_common::response_file::expand_response_files(args[1..].to_vec(), false);
+    let items = mold_common::response_file::expand_response_files(args[1..].to_vec(), true);
     let mut i = 0;
     while i < items.len() {
         let s = items[i].to_string_lossy();
@@ -583,5 +583,22 @@ mod tests {
         assert!(args.gc && args.icf && args.icf_safe && args.kill_at);
         assert_eq!(args.subsystem, Some(IMAGE_SUBSYSTEM_WINDOWS_GUI));
         assert_eq!(args.subsystem_version, Some((6, 1)));
+    }
+
+    #[test]
+    fn detects_pe_emulation_in_quoted_rsp_and_ignores_macho_rpath() {
+        assert!(!has_pe_emulation(&[
+            OsString::from("mold"),
+            OsString::from("@rpath/libfoo.dylib"),
+            OsString::from("main.o"),
+        ]));
+        let rsp = std::env::temp_dir().join(format!("mold_pe_emu_{}.rsp", std::process::id()));
+        std::fs::write(&rsp, "\"-m\" \"i386pep\" main.o\n").unwrap();
+        let found = has_pe_emulation(&[
+            OsString::from("mold"),
+            OsString::from(format!("@{}", rsp.display())),
+        ]);
+        let _ = std::fs::remove_file(&rsp);
+        assert!(found);
     }
 }

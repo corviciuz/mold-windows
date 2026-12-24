@@ -242,10 +242,12 @@ pub fn parse_inputs<E: Target>(
     jobs: impl ParallelIterator<Item = (Input, bool)>,
 ) {
     let first = ctx.files.len();
+    let fat_lto = ctx.args.fat_lto_objects;
     // Give each file a stable slot in input order before borrowing the
     // destinations for its symbol IDs.
     ctx.files.par_extend(jobs.filter_map(|(input, whole)| {
-        InputFile::parse_headers(input, whole).unwrap_or_else(|err| fatal!("{input}: {err}"))
+        InputFile::parse_headers_with_fat_lto(input, whole, fat_lto)
+            .unwrap_or_else(|err| fatal!("{input}: {err}"))
     }));
     if first == ctx.files.len() {
         return;
