@@ -435,12 +435,15 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
                     0
                 }
             };
+            let a_tls_rank = u8::from(sa.base_name != b".tls");
+            let b_tls_rank = u8::from(sb.base_name != b".tls");
             let a_other = sa.base_name != osec.name.as_slice();
             let b_other = sb.base_name != osec.name.as_slice();
             let (ag, ar) = if is_idata { idata_groups[ao as usize] } else { (0, 0) };
             let (bg, br) = if is_idata { idata_groups[bo as usize] } else { (0, 0) };
             (sa.is_bss() && sa.base_name != b".tls")
                 .cmp(&(sb.is_bss() && sb.base_name != b".tls"))
+                .then(a_tls_rank.cmp(&b_tls_rank))
                 .then(group_rank(sa.base_name).cmp(&group_rank(sb.base_name)))
                 .then(a_other.cmp(&b_other))
                 .then(sa.base_name.cmp(sb.base_name))
@@ -769,7 +772,7 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         let mut bss_cursor = init_off;
         for &(obj_idx, sec_idx) in &osec.members {
             let sec = &mut ctx.objs[obj_idx as usize].sections[sec_idx as usize];
-            if !sec.is_bss() {
+            if !sec.is_bss() || sec.base_name == b".tls" {
                 continue;
             }
             has_bss = true;
@@ -1379,7 +1382,8 @@ fn build_guard_tables<E: Target>(ctx: &mut Context<E>) {
     let (safeseh_rva, safeseh_count) = push_table(&safeseh);
     bytes.resize(reserved_bytes, 0);
 
-    let mut flags = if ctx.args.guard_cf { IMAGE_GUARD_CF_INSTRUMENTED } else { 0 };
+    let any_cf_feat = ctx.objs.iter().any(|o| o.feat_00.is_some_and(|f| (f & 0x800) != 0));
+    let mut flags = if ctx.args.guard_cf || any_cf_feat { IMAGE_GUARD_CF_INSTRUMENTED } else { 0 };
     if fids_count > 0 {
         flags |= IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT;
     }
@@ -1398,11 +1402,15 @@ fn build_guard_tables<E: Target>(ctx: &mut Context<E>) {
     ctx.guard.rdata_bytes = bytes;
 
     let mut set_abs = |name: &[u8], val: u64| {
-        if let Some(id) = ctx.symbols.lookup(name)
-            && ctx.symbols.syms[id as usize].file == Some(FileId::Internal)
-        {
-            ctx.symbols.syms[id as usize].value = val;
-            ctx.symbols.syms[id as usize].rva = val;
+        if let Some(id) = ctx.symbols.lookup(name) {
+            let sym = &mut ctx.symbols.syms[id as usize];
+            // Both implicit and explicit-zero guard symbols are linker placeholders (44114c1c4).
+            if sym.file == Some(FileId::Internal)
+                || (sym.kind == SymbolKind::DefinedAbsolute && sym.value == 0)
+            {
+                sym.value = val;
+                sym.rva = val;
+            }
         }
     };
     set_abs(b"__guard_fids_count", fids_count);

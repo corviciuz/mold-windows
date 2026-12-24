@@ -214,7 +214,13 @@ fn fixed_target<E: Target>(
                         FixedEdgeTarget::GlobalSym(resolved)
                     }
                 }
-                SymbolKind::DefinedAbsolute => FixedEdgeTarget::Abs(sym.value),
+                SymbolKind::DefinedAbsolute => {
+                    if sym.name.starts_with(b"__guard_") || sym.name.starts_with(b"___guard_") {
+                        FixedEdgeTarget::GlobalSym(resolved)
+                    } else {
+                        FixedEdgeTarget::Abs(sym.value)
+                    }
+                }
                 _ => FixedEdgeTarget::GlobalSym(resolved),
             }
         }
@@ -385,12 +391,29 @@ pub fn fold_sections<E: Target>(ctx: &mut Context<E>) {
         compute_addrsig(ctx);
     }
 
+    // Even under /opt:icf (All), protect sections referenced via local __imp_ imports
+    // and non-vtable read-only data from folding when their addresses are compared.
+    let mut protected_local_imp: crate::fxhash::FxHashSet<(u32, u32)> =
+        crate::fxhash::FxHashSet::default();
+    for &(_, target_id) in &ctx.local_imports {
+        let resolved = ctx.symbols.resolve_alias(target_id);
+        let sym = &ctx.symbols.syms[resolved as usize];
+        if sym.kind == SymbolKind::DefinedSection
+            && let Some(FileId::Obj(oi)) = sym.file
+        {
+            protected_local_imp.insert((oi, sym.index));
+        }
+    }
+
     let mut cands: Vec<(u32, u32)> = Vec::new();
     let mut cand_map: Vec<Vec<usize>> =
         ctx.objs.iter().map(|o| vec![usize::MAX; o.sections.len()]).collect();
     for (oi, obj) in ctx.objs.iter().enumerate() {
         for (si, sec) in obj.sections.iter().enumerate() {
-            if is_icf_candidate(sec) && !(ctx.args.opt_icf == IcfMode::Safe && sec.addrsig) {
+            if is_icf_candidate(sec)
+                && !protected_local_imp.contains(&(oi as u32, si as u32))
+                && !(ctx.args.opt_icf == IcfMode::Safe && sec.addrsig)
+            {
                 let id = cands.len();
                 cands.push((oi as u32, si as u32));
                 cand_map[oi][si] = id;

@@ -808,7 +808,7 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
     // First pass: collect any `.debug$P` (PCH) sections if present so objects referencing LF_PRECOMP find them
     for obj in &ctx.objs {
         for sec in &obj.sections {
-            if sec.name == b".debug$P"
+            if (sec.name == b".debug$P" || sec.name == b".debug$T")
                 && sec.data.len() >= 4
                 && read_ul32(&sec.data[0..4]) == CV_SIGNATURE_C13
             {

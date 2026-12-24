@@ -449,7 +449,15 @@ fn add_object<E: Target>(
             }
         } else if ext.sec_num == IMAGE_SYM_ABSOLUTE {
             let sym = &mut ctx.symbols.syms[gid as usize];
-            if !sym.is_strong() || sym.file == Some(FileId::Internal) {
+            let is_guard = sym.file == Some(FileId::Internal)
+                && (sym.name.starts_with(b"__guard_") || sym.name.starts_with(b"___guard_"));
+            if is_guard && ext.value != 0 {
+                error!(
+                    "duplicate symbol: {}\n>>> defined in {}\n>>> defined by the linker",
+                    String::from_utf8_lossy(sym.name),
+                    obj.name.display()
+                );
+            } else if !sym.is_strong() || sym.file == Some(FileId::Internal) {
                 sym.kind = SymbolKind::DefinedAbsolute;
                 sym.file = Some(FileId::Obj(obj_idx));
                 sym.value = u64::from(ext.value);
@@ -916,13 +924,13 @@ fn select_entry_symbol<E: Target>(ctx: &mut Context<E>) -> Option<SymbolId> {
         } else {
             (b"_mainCRTStartup", Subsystem::Console)
         }
-    } else if is_defined(b"main") || is_defined(b"mainCRTStartup") {
+    } else if is_defined(b"main") {
         (b"mainCRTStartup", Subsystem::Console)
-    } else if is_defined(b"wmain") || is_defined(b"wmainCRTStartup") {
+    } else if is_defined(b"wmain") {
         (b"wmainCRTStartup", Subsystem::Console)
-    } else if is_defined(b"WinMain") || is_defined(b"WinMainCRTStartup") {
+    } else if is_defined(b"WinMain") {
         (b"WinMainCRTStartup", Subsystem::Windows)
-    } else if is_defined(b"wWinMain") || is_defined(b"wWinMainCRTStartup") {
+    } else if is_defined(b"wWinMain") {
         (b"wWinMainCRTStartup", Subsystem::Windows)
     } else if in_archive(b"main") {
         (b"mainCRTStartup", Subsystem::Console)
@@ -931,6 +939,14 @@ fn select_entry_symbol<E: Target>(ctx: &mut Context<E>) -> Option<SymbolId> {
     } else if in_archive(b"WinMain") {
         (b"WinMainCRTStartup", Subsystem::Windows)
     } else if in_archive(b"wWinMain") {
+        (b"wWinMainCRTStartup", Subsystem::Windows)
+    } else if is_defined(b"mainCRTStartup") {
+        (b"mainCRTStartup", Subsystem::Console)
+    } else if is_defined(b"wmainCRTStartup") {
+        (b"wmainCRTStartup", Subsystem::Console)
+    } else if is_defined(b"WinMainCRTStartup") {
+        (b"WinMainCRTStartup", Subsystem::Windows)
+    } else if is_defined(b"wWinMainCRTStartup") {
         (b"wWinMainCRTStartup", Subsystem::Windows)
     } else {
         (b"mainCRTStartup", Subsystem::Console)
