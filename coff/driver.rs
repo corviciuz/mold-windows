@@ -25,10 +25,53 @@ fn thread_count(args: &Args) -> usize {
     }
 }
 
+use crate::coff::{
+    CoffObject, FileType, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
+    IMAGE_FILE_MACHINE_I386, ImportObject, get_file_type,
+};
+
+fn infer_machine(args: &Args) -> &'static str {
+    if let Some(m) = args.machine {
+        return m;
+    }
+    for path in &args.inputs {
+        let Ok(data) = std::fs::read(path) else { continue };
+        let machine = match get_file_type(&data) {
+            FileType::Object => CoffObject::parse_headers(&data).ok().map(|o| o.machine),
+            FileType::Import => ImportObject::parse(&data).ok().map(|i| i.machine),
+            _ => None,
+        };
+        match machine {
+            Some(IMAGE_FILE_MACHINE_I386) => return "i386",
+            Some(IMAGE_FILE_MACHINE_ARM64) => return "arm64",
+            Some(IMAGE_FILE_MACHINE_AMD64) => return "x86_64",
+            _ => continue,
+        }
+    }
+    "x86_64"
+}
+
+pub fn main(argv: Vec<OsString>, dispatch: impl FnOnce(&str, Args)) {
+    let args = cmdline::parse_args(&argv);
+    error::checkpoint();
+    let machine = infer_machine(&args);
+    dispatch(machine, args);
+}
+
+pub fn main_mingw(argv: Vec<OsString>, dispatch: impl FnOnce(&str, Args)) {
+    let args = crate::mingw::parse_args(&argv);
+    error::checkpoint();
+    let machine = infer_machine(&args);
+    dispatch(machine, args);
+}
+
 pub fn link<E: Target>(argv: Vec<OsString>) {
     let args = cmdline::parse_args(&argv);
-    // /wx can turn an option warning into an error even for /lib.
     error::checkpoint();
+    link_args::<E>(args);
+}
+
+pub fn link_args<E: Target>(args: Args) {
     let mut ctx = Context::<E>::new(args);
     let t_all = ctx.timer("all");
     mold_common::subprocess::install_signal_handler();

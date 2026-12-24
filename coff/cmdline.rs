@@ -192,6 +192,24 @@ pub struct Args {
 
     pub gc: bool,
     pub icf: bool,
+    pub icf_safe: bool,
+    pub machine: Option<&'static str>,
+    pub mingw: bool,
+    pub export_all_symbols: bool,
+    pub exclude_all_symbols: bool,
+    pub exclude_symbols: HashSet<String>,
+    pub exclude_libs: HashSet<String>,
+    pub kill_at: bool,
+    pub output_def: Option<PathBuf>,
+    pub pdb_stripped: Option<PathBuf>,
+    pub debug_dwarf: bool,
+    pub brepro: bool,
+    pub force_unresolved: bool,
+    pub force_multiple: bool,
+    pub fat_lto_objects: bool,
+    pub lto_library: Option<PathBuf>,
+    pub lto_cache_policy: Option<String>,
+    pub linkrepro_dir: Option<PathBuf>,
     pub lto_opt_level: u8,
     pub lto_jobs: usize,
     pub mllvm: Vec<String>,
@@ -881,6 +899,18 @@ impl Overrides {
                 "noref" => self.gc = Some(false),
                 "icf" => self.icf = Some(true),
                 "noicf" => self.icf = Some(false),
+                "icf=safe" => {
+                    self.icf = Some(true);
+                    args.icf_safe = true;
+                }
+                "icf=all" => {
+                    self.icf = Some(true);
+                    args.icf_safe = false;
+                }
+                "icf=none" => {
+                    self.icf = Some(false);
+                    args.icf_safe = false;
+                }
                 "lbr" | "nolbr" | "nolldtailmerge" => (),
                 "lldltojobs=all" => args.lto_jobs = 0,
                 _ if opt.starts_with("lldltojobs=") => {
@@ -927,7 +957,7 @@ impl Overrides {
 }
 
 impl Args {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             stack: (1024 * 1024, 4096),
             heap: (1024 * 1024, 4096),
@@ -977,9 +1007,12 @@ impl Args {
             "manifestfile" => self.manifest_file = Some(path()?),
             "manifestinput" => self.manifest_inputs.push(path()?),
             "pdb" => self.pdb = Some(path()?),
+            "pdbstripped" => self.pdb_stripped = Some(path()?),
             "pdbsourcepath" => self.pdb_source_path = Some(path()?),
             "natvis" => self.natvis.push(path()?),
+            "lto-library" => self.lto_library = Some(path()?),
             "lldltocache" => self.thin_lto_cache = Some(path()?),
+            "linkrepro" => self.linkrepro_dir = Some(path()?),
             "map" => self.map = Some(if raw.is_none() { PathBuf::new() } else { path()? }),
             _ => {
                 let value = raw
@@ -1003,9 +1036,12 @@ impl Args {
             "osversion" => self.os_version = Some(version(required(value)?)?),
             "machine" => {
                 let machine = required(value)?;
-                if !matches!(machine.to_ascii_lowercase().as_str(), "x64" | "amd64") {
-                    return Err(format!("unsupported machine: {machine}"));
-                }
+                self.machine = Some(match machine.to_ascii_lowercase().as_str() {
+                    "x64" | "amd64" => "x86_64",
+                    "x86" | "i386" => "i386",
+                    "arm64" | "aarch64" => "arm64",
+                    _ => return Err(format!("unsupported machine: {machine}")),
+                });
             }
             "dll" if value.is_none() => self.dll = true,
             "lib" if value.is_none() => opts.lib = true,
@@ -1024,7 +1060,10 @@ impl Args {
             "base" => self.image_base = Some(sizes(required(value)?)?.0),
             "heap" => self.heap = sizes(required(value)?)?,
             "timestamp" => self.timestamp = sized_number(required(value)?)?,
-            "brepro" => self.timestamp = 0,
+            "brepro" => {
+                self.timestamp = 0;
+                self.brepro = true;
+            }
             "repro" if value.is_none() => opts.repro = true,
             "fixed" => self.fixed = boolean(value)?,
             "dynamicbase" => opts.dynamic_base = Some(boolean(value)?),
@@ -1040,13 +1079,18 @@ impl Args {
             "debug" => {
                 for kind in value.unwrap_or("full").to_ascii_lowercase().split(',') {
                     match kind {
-                        "none" => self.debug = false,
+                        "none" => {
+                            self.debug = false;
+                            self.debug_dwarf = false;
+                        }
                         "full" | "ghash" | "noghash" => self.debug = true,
+                        "dwarf" => self.debug_dwarf = true,
+                        "nopdb" => self.debug = false,
                         "fastlink" => {
                             opts.warnings.push("using /debug:full for /debug:fastlink".into());
                             self.debug = true;
                         }
-                        "nosymtab" | "nodwarf" => (),
+                        "nosymtab" | "nodwarf" => self.debug_dwarf = false,
                         _ => return Err(format!("unsupported debug option: {kind}")),
                     }
                 }
@@ -1095,7 +1139,24 @@ impl Args {
             // Accepted compiler compatibility flags.
             "ignore" | "errorreport" | "safeseh" | "pdbcompress" | "novcfeature" | "tlbid"
             | "tlbout" => (),
-            "errorlimit" | "functionpadmin" | "lldltocachepolicy" | "mapinfo" | "swaprun" => {
+            "force" => match value.unwrap_or("").to_ascii_lowercase().as_str() {
+                "" => {
+                    self.force_unresolved = true;
+                    self.force_multiple = true;
+                }
+                "unresolved" => self.force_unresolved = true,
+                "multiple" => self.force_multiple = true,
+                "unify" | "no" => {}
+                s => return Err(format!("unsupported /force option: {s}")),
+            },
+            "fat-lto-objects" if value.is_none() => self.fat_lto_objects = true,
+            "no-fat-lto-objects" if value.is_none() => self.fat_lto_objects = false,
+            "kill-at" if value.is_none() => self.kill_at = true,
+            "lldltocachepolicy" => {
+                self.lto_cache_policy = Some(required(value)?.to_owned());
+                opts.warnings.push(format!("ignoring unsupported /{key}"));
+            }
+            "errorlimit" | "functionpadmin" | "mapinfo" | "swaprun" => {
                 opts.warnings.push(format!("ignoring unsupported /{key}"));
             }
             "guard" => {

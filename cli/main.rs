@@ -22,7 +22,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 type LinkFn = fn(Cmdline) -> Option<&'static str>;
 type MachoLinkFn = fn(mold_macho::driver::ParsedArgs);
-type CoffLinkFn = fn(mold_coff::driver::ParsedArgs);
+type CoffLinkFn = fn(mold_coff::cmdline::Args);
 
 // Each target has its own monomorphized link function. The ELF linker
 // starts with the first enabled target and switches to the matching
@@ -81,9 +81,12 @@ const MACHO_TARGETS: &[(&str, MachoLinkFn)] = &[
 ];
 
 const COFF_TARGETS: &[(&str, CoffLinkFn)] = &[
-    ("x86_64", mold_coff::driver::link::<mold_coff::x86_64::X86_64>),
-    ("i386", mold_coff::driver::link::<mold_coff::i386::I386>),
-    ("arm64", mold_coff::driver::link::<mold_coff::arm64::Arm64>),
+    #[cfg(feature = "coff-x86_64")]
+    ("x86_64", mold_coff_x86_64::link_args),
+    #[cfg(feature = "coff-i386")]
+    ("i386", mold_coff_i386::link_args),
+    #[cfg(feature = "coff-arm64")]
+    ("arm64", mold_coff_arm64::link_args),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
