@@ -248,6 +248,49 @@ fn target_matches_triple<E: Target>(triple: &str) -> bool {
     }
 }
 
+/// Extracts defined external symbol names from an LLVM bitcode buffer (used by `mold-lib`).
+pub fn bitcode_defined_symbols(name: &Path, data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let plugin = load_plugin(None);
+    let c_name = CString::new(path_bytes(name)).unwrap_or_default();
+    let module = unsafe {
+        (plugin.module_create_from_memory_with_path)(
+            data.as_ptr().cast::<c_void>(),
+            data.len(),
+            c_name.as_ptr(),
+        )
+    };
+    if module.is_null() {
+        return Err(format!(
+            "{}: lto_module_create_from_memory failed: {}",
+            name.display(),
+            plugin.error_message()
+        ));
+    }
+    let num_syms = unsafe { (plugin.module_get_num_symbols)(module) };
+    let mut out = Vec::new();
+    unsafe {
+        for i in 0..num_syms {
+            let name_ptr = (plugin.module_get_symbol_name)(module, i);
+            let attr = (plugin.module_get_symbol_attribute)(module, i);
+            let def = attr & LTO_SYMBOL_DEFINITION_MASK;
+            let scope = attr & LTO_SYMBOL_SCOPE_MASK;
+            if scope == LTO_SYMBOL_SCOPE_INTERNAL || name_ptr.is_null() {
+                continue;
+            }
+            if matches!(
+                def,
+                LTO_SYMBOL_DEFINITION_REGULAR
+                    | LTO_SYMBOL_DEFINITION_TENTATIVE
+                    | LTO_SYMBOL_DEFINITION_WEAK
+            ) {
+                out.push(CStr::from_ptr(name_ptr).to_bytes().to_vec());
+            }
+        }
+        (plugin.module_dispose)(module);
+    }
+    Ok(out)
+}
+
 pub fn parse_bitcode_module<E: Target>(
     plugin: LtoPlugin,
     name: PathBuf,

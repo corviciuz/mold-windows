@@ -13,6 +13,7 @@ use mold_common::fatal;
 use mold_common::mapped_file::MappedFile;
 
 const AR_MAGIC: &[u8] = b"!<arch>\n";
+const AR_THIN_MAGIC: &[u8] = b"!<thin>\n";
 const HEADER_SIZE: usize = 60;
 
 #[derive(Debug)]
@@ -42,6 +43,7 @@ fn parse_decimal(bytes: &[u8]) -> usize {
 
 pub struct ArchiveFile {
     pub mf: &'static MappedFile,
+    pub is_thin: bool,
     /// Map from exported symbol name to the byte offset of the member header inside `mf`.
     pub sym_to_offset: FxHashMap<&'static [u8], usize>,
     pub longnames: &'static [u8],
@@ -52,9 +54,13 @@ pub struct ArchiveFile {
 impl ArchiveFile {
     pub fn parse(mf: &'static MappedFile) -> Self {
         let data = mf.data();
-        if !data.starts_with(AR_MAGIC) {
+        let is_thin = if data.starts_with(AR_THIN_MAGIC) {
+            true
+        } else if data.starts_with(AR_MAGIC) {
+            false
+        } else {
             fatal!("{}: not a valid COFF archive", mf.name.display());
-        }
+        };
 
         let mut pos = AR_MAGIC.len();
         let mut first_linker_member: Option<&'static [u8]> = None;
@@ -108,6 +114,7 @@ impl ArchiveFile {
 
         Self {
             mf,
+            is_thin,
             sym_to_offset,
             longnames,
             loaded_offsets: FxHashSet::default(),
@@ -120,7 +127,7 @@ impl ArchiveFile {
         let mut pos = self.first_member_offset;
         let mut out = Vec::new();
         while pos + HEADER_SIZE <= data.len() {
-            if pos % 2 != 0 {
+            if !self.is_thin && pos % 2 != 0 {
                 pos += 1;
             }
             if pos + HEADER_SIZE > data.len() {
@@ -130,7 +137,11 @@ impl ArchiveFile {
                 break;
             };
             let body_start = pos + HEADER_SIZE;
-            let body_end = body_start.saturating_add(hdr.size).min(data.len());
+            let body_end = if self.is_thin {
+                body_start
+            } else {
+                body_start.saturating_add(hdr.size).min(data.len())
+            };
             if !hdr.raw_name.starts_with(b"/ ")
                 && !hdr.raw_name.starts_with(b"// ")
                 && !hdr.raw_name.starts_with(b"/SYM64/")
@@ -151,10 +162,22 @@ impl ArchiveFile {
     pub fn read_member(&self, offset: usize) -> Option<(PathBuf, &'static [u8])> {
         let data = self.mf.data();
         let hdr = ArchiveMemberHeader::parse(data.get(offset..)?)?;
+        let member_name = resolve_member_name(hdr.raw_name, self.longnames);
+        if self.is_thin {
+            let rel = PathBuf::from(mold_common::bytes::os_str(member_name));
+            let resolved = if rel.is_absolute() {
+                rel
+            } else if let Some(dir) = self.mf.name.parent() {
+                dir.join(rel)
+            } else {
+                rel
+            };
+            let mf = MappedFile::must_open(&resolved);
+            return Some((resolved, mf.data()));
+        }
         let body_start = offset + HEADER_SIZE;
         let body_end = body_start.saturating_add(hdr.size).min(data.len());
         let body = &data[body_start..body_end];
-        let member_name = resolve_member_name(hdr.raw_name, self.longnames);
         let mut full = self.mf.name.as_os_str().to_os_string();
         full.push("(");
         full.push(mold_common::bytes::os_str(member_name));
@@ -167,7 +190,15 @@ fn resolve_member_name<'a>(raw: &'a [u8], longnames: &'a [u8]) -> &'a [u8] {
     if let Some(rest) = raw.strip_prefix(b"/") {
         let off = parse_decimal(rest);
         let slice = longnames.get(off..).unwrap_or(&[]);
-        let end = slice.iter().position(|&b| b == 0 || b == b'/').unwrap_or(slice.len());
+        // Thin/GNU longnames may contain `/` path separators and end with `/\n` (or `\0` in COFF).
+        let mut end = slice.len();
+        for (i, &b) in slice.iter().enumerate() {
+            if b == 0 || b == b'\n' || (b == b'/' && matches!(slice.get(i + 1), None | Some(&b'\n')))
+            {
+                end = i;
+                break;
+            }
+        }
         return &slice[..end];
     }
     let end = raw.iter().position(|&b| b == b'/').unwrap_or(raw.len());

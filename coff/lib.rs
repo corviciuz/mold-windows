@@ -15,6 +15,7 @@ pub mod i386;
 pub mod icf;
 pub mod implib;
 pub mod input_files;
+pub mod lib_tool;
 pub mod lto;
 pub mod mingw;
 pub mod msf;
