@@ -649,7 +649,7 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
             init_off = align_to(init_off, align);
             sec.out_offset = init_off;
             let member_len = if sec.is_bss() { u64::from(sec.raw_size) } else { sec.data.len() as u64 };
-            if sec.base_name == b".pdata" && member_len > 0 {
+            if (sec.base_name == b".pdata" || sec.base_name.starts_with(b".pdata.")) && member_len > 0 {
                 let start = init_off as u32;
                 let end = (init_off + member_len) as u32;
                 pdata_range = Some(match pdata_range {

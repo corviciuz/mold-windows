@@ -104,8 +104,8 @@ grep -q "UNUSED_ONLY.dll" "$t/noref.ro"
 "$readobj" --sections --coff-imports "$t/ref_noicf.exe" > "$t/ref_noicf.ro"
 not grep -q "UNUSED_ONLY.dll" "$t/ref_noicf.ro"
 
-# C) /OPT:REF /OPT:ICF (Safe ICF) folds helper_1..4, preserves addr_fn_a != addr_fn_b
-"$LLD_LINK_MOLD" /nologo /subsystem:console /opt:ref,icf \
+# C) /OPT:REF /OPT:ICF=safe (Safe ICF) folds helper_1..4, preserves addr_fn_a != addr_fn_b
+"$LLD_LINK_MOLD" /nologo /subsystem:console /opt:ref,icf=safe \
   "$t/gc_icf.obj" "$t/unused.lib" "$t/k32.lib" "/out:$t/ref_icf.exe"
 "$t/ref_icf.exe"
 
