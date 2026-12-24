@@ -250,6 +250,9 @@ fn target_matches_triple<E: Target>(triple: &str) -> bool {
 
 /// Extracts defined external symbol names from an LLVM bitcode buffer (used by `mold-lib`).
 pub fn bitcode_defined_symbols(name: &Path, data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    // libLTO module creation is not guaranteed thread-safe across parallel archive workers.
+    static LTO_PARSE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LTO_PARSE_LOCK.lock().unwrap();
     let plugin = load_plugin(None);
     let c_name = CString::new(path_bytes(name)).unwrap_or_default();
     let module = unsafe {

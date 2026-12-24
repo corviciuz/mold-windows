@@ -459,7 +459,7 @@ fn add_object<E: Target>(
                 let align = 1u32 << (63 - size.leading_zeros()).min(5);
                 let sym = &mut ctx.symbols.syms[gid as usize];
                 match sym.kind {
-                    SymbolKind::Undefined | SymbolKind::WeakExternal => {
+                    SymbolKind::Undefined | SymbolKind::WeakExternal | SymbolKind::DefinedImageBase => {
                         sym.kind = SymbolKind::DefinedCommon;
                         sym.file = Some(FileId::Obj(obj_idx));
                         sym.value = size;
@@ -947,6 +947,19 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
         })
         .collect();
 
+    // Deduplicate repeated CLI input paths while preserving `/wholearchive` flags.
+    let mut seen_inputs: FxHashSet<String> = FxHashSet::default();
+    let mut unique_inputs: Vec<(usize, PathBuf)> = Vec::with_capacity(input_paths.len());
+    for (idx, p) in input_paths.into_iter().enumerate() {
+        let cleaned = mold_common::path::clean_path(&p);
+        let key = cleaned.to_string_lossy().to_ascii_lowercase();
+        if seen_inputs.insert(key) {
+            unique_inputs.push((idx, p));
+        }
+    }
+    let input_indices: Vec<usize> = unique_inputs.iter().map(|(i, _)| *i).collect();
+    let input_paths: Vec<PathBuf> = unique_inputs.into_iter().map(|(_, p)| p).collect();
+
     for p in &input_paths {
         let norm = normalize_lib_name(&p.file_name().unwrap_or_default().to_string_lossy());
         state.visited_libs.insert(norm);
@@ -962,11 +975,12 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
     }
     let parsed: Vec<ParsedInput> = mapped.par_iter().map(|mf| parse_mapped_input::<E>(mf)).collect();
 
-    for (idx, item) in parsed.into_iter().enumerate() {
+    for (pos, item) in parsed.into_iter().enumerate() {
+        let idx = input_indices[pos];
         match item {
             ParsedInput::Res(res) => ctx.resources.extend(res),
             ParsedInput::Archive(ar) => {
-                let fname_lower = input_paths[idx]
+                let fname_lower = input_paths[pos]
                     .file_name()
                     .and_then(|s| s.to_str())
                     .map(|s| s.to_ascii_lowercase())
@@ -2220,6 +2234,18 @@ fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
                     cross_set.insert(sym.name);
                     if all_thin {
                         preserve_set.insert(sym.name);
+                    }
+                } else if !entry.name.starts_with(b"__imp_") {
+                    let mut imp = Vec::with_capacity(6 + entry.name.len());
+                    imp.extend_from_slice(b"__imp_");
+                    imp.extend_from_slice(entry.name);
+                    if let Some(imp_id) = ctx.symbols.lookup(&imp) {
+                        let imp_res = ctx.symbols.resolve_alias(imp_id);
+                        let imp_sym = &ctx.symbols.syms[imp_res as usize];
+                        if imp_sym.kind == SymbolKind::DefinedLto {
+                            cross_set.insert(imp_sym.name);
+                            preserve_set.insert(imp_sym.name);
+                        }
                     }
                 }
             } else if sym.file != Some(FileId::Lto(mod_idx as u32))

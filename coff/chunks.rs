@@ -475,6 +475,10 @@ pub fn write_pe_headers<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
         ..Default::default()
     };
     dos.write(&mut buf[0..size_of::<DosHeader>()]);
+    let tag = format!("mold {}", env!("CARGO_PKG_VERSION"));
+    let tag_bytes = tag.as_bytes();
+    let tag_len = tag_bytes.len().min(20);
+    buf[40..40 + tag_len].copy_from_slice(&tag_bytes[..tag_len]);
     buf[size_of::<DosHeader>()..PE_HEADER_OFFSET].copy_from_slice(&DOS_STUB);
 
     let pe_off = PE_HEADER_OFFSET;
