@@ -205,8 +205,11 @@ pub struct Context<E: Target> {
     pub load_config_size: u32,
     pub tls_rva: u32,
     pub tls_size: u32,
+    pub tls_align: u32,
     pub exception_rva: u32,
     pub exception_size: u32,
+    pub exception_sec_idx: Option<usize>,
+    pub exception_sec_off: u32,
     pub timers: Timers,
     _marker: PhantomData<E>,
 }
@@ -253,8 +256,11 @@ impl<E: Target> Context<E> {
             load_config_size: 0,
             tls_rva: 0,
             tls_size: 0,
+            tls_align: 1,
             exception_rva: 0,
             exception_size: 0,
+            exception_sec_idx: None,
+            exception_sec_off: 0,
             timers,
             _marker: PhantomData,
         }

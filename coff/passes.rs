@@ -592,10 +592,14 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         let mut classic_iat_end: u32 = 0;
 
         let slot_sz = if E::IS_64 { 8u64 } else { 4u64 };
+        let mut pdata_range: Option<(u32, u32)> = None;
         for (m_pos, &(obj_idx, sec_idx)) in osec.members.iter().enumerate() {
             let sec = &mut ctx.objs[obj_idx as usize].sections[sec_idx as usize];
             if sec.is_bss() && sec.base_name != b".tls" {
                 continue;
+            }
+            if sec.base_name == b".tls" {
+                ctx.tls_align = ctx.tls_align.max(sec.align);
             }
             if is_classic_idata {
                 if !idt_inserted && sec.suffix != b"2" {
@@ -643,11 +647,25 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
             sec.out_sec_idx = osec_idx as u32;
             init_off = align_to(init_off, align);
             sec.out_offset = init_off;
-            init_off += if sec.is_bss() { u64::from(sec.raw_size) } else { sec.data.len() as u64 };
+            let member_len = if sec.is_bss() { u64::from(sec.raw_size) } else { sec.data.len() as u64 };
+            if sec.base_name == b".pdata" && member_len > 0 {
+                let start = init_off as u32;
+                let end = (init_off + member_len) as u32;
+                pdata_range = Some(match pdata_range {
+                    Some((prev_s, _)) => (prev_s, end),
+                    None => (start, end),
+                });
+            }
+            init_off += member_len;
             if is_classic_idata && sec.suffix == b"5" {
                 classic_iat_end = init_off as u32;
             }
             let _ = m_pos;
+        }
+        if let Some((start, end)) = pdata_range {
+            ctx.exception_sec_idx = Some(osec_idx);
+            ctx.exception_sec_off = start;
+            ctx.exception_size = end - start;
         }
 
         if is_classic_idata {
@@ -1099,9 +1117,8 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         ctx.tls_rva = ctx.symbols.syms[tls_id as usize].rva as u32;
         ctx.tls_size = if E::IS_64 { 40 } else { 24 };
     }
-    if let Some(pdata) = ctx.output_sections.iter().find(|o| o.name == b".pdata") {
-        ctx.exception_rva = pdata.rva;
-        ctx.exception_size = pdata.vsize;
+    if let Some(ei) = ctx.exception_sec_idx {
+        ctx.exception_rva = ctx.output_sections[ei].rva + ctx.exception_sec_off;
     }
 }
 
@@ -2013,18 +2030,22 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
         }
 
         // Sort `.pdata` entries by `begin_address` (12B for x86_64, 8B for ARM64).
-        if osec.name == b".pdata" && E::PDATA_ENTRY_SIZE > 0 && osec.vsize >= E::PDATA_ENTRY_SIZE as u32 {
-            let count = (osec.vsize as usize) / E::PDATA_ENTRY_SIZE;
-            if E::PDATA_ENTRY_SIZE == size_of::<RuntimeFunction>() {
-                let entries = records_from_bytes_mut::<RuntimeFunction>(
-                    &mut sec_buf[..count * size_of::<RuntimeFunction>()],
-                );
-                entries.sort_unstable_by_key(|rf| rf.begin_address.get());
-            } else if E::PDATA_ENTRY_SIZE == size_of::<RuntimeFunctionArm64>() {
-                let entries = records_from_bytes_mut::<RuntimeFunctionArm64>(
-                    &mut sec_buf[..count * size_of::<RuntimeFunctionArm64>()],
-                );
-                entries.sort_unstable_by_key(|rf| rf.begin_address.get());
+        if ctx.exception_sec_idx == Some(osec_idx)
+            && E::PDATA_ENTRY_SIZE > 0
+            && ctx.exception_size >= E::PDATA_ENTRY_SIZE as u32
+        {
+            let start = ctx.exception_sec_off as usize;
+            let count = (ctx.exception_size as usize) / E::PDATA_ENTRY_SIZE;
+            let end = start + count * E::PDATA_ENTRY_SIZE;
+            if end <= sec_buf.len() {
+                if E::PDATA_ENTRY_SIZE == size_of::<RuntimeFunction>() {
+                    let entries = records_from_bytes_mut::<RuntimeFunction>(&mut sec_buf[start..end]);
+                    entries.sort_unstable_by_key(|rf| rf.begin_address.get());
+                } else if E::PDATA_ENTRY_SIZE == size_of::<RuntimeFunctionArm64>() {
+                    let entries =
+                        records_from_bytes_mut::<RuntimeFunctionArm64>(&mut sec_buf[start..end]);
+                    entries.sort_unstable_by_key(|rf| rf.begin_address.get());
+                }
             }
         }
 
@@ -2094,6 +2115,19 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
 
     if let Some(err) = reloc_err.into_inner().unwrap() {
         fatal!("{err}");
+    }
+
+    if ctx.tls_rva != 0 && ctx.tls_align > 1 && ctx.tls_align.is_power_of_two() && ctx.tls_align <= 8192 {
+        let chars_rel = if E::IS_64 { 36u32 } else { 20u32 };
+        if let Some(osec) = ctx.output_sections.iter().find(|o| {
+            ctx.tls_rva >= o.rva && ctx.tls_rva - o.rva + chars_rel + 4 <= o.raw_size
+        }) {
+            let off = (osec.file_off + (ctx.tls_rva - osec.rva) + chars_rel) as usize;
+            let align_bits = (ctx.tls_align.trailing_zeros() + 1) << 20;
+            let cur = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            let next = (cur & !IMAGE_SCN_ALIGN_MASK) | align_bits;
+            buf[off..off + 4].copy_from_slice(&next.to_le_bytes());
+        }
     }
 
     check_load_config(ctx, buf);
