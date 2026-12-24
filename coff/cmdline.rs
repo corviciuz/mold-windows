@@ -589,8 +589,9 @@ fn apply_flag(
                 None => parsed.whole_archive_all = true,
                 Some(v) if v.is_empty() => parsed.whole_archive_all = true,
                 Some(v) => {
-                    parsed.whole_archive_libs.insert(normalize_lib_name(v));
-                    parsed.whole_archive_libs.insert(v.to_ascii_lowercase());
+                    let idx = parsed.inputs.len();
+                    parsed.inputs.push(PathBuf::from(v));
+                    parsed.whole_archive_indices.insert(idx);
                 }
             }
         } else if key.eq_ignore_ascii_case("force") {
@@ -733,6 +734,25 @@ fn apply_flag(
             let v = val.unwrap_or_else(|| fatal!("missing value for /linkrepro:"));
             parsed.repro = true;
             parsed.linkrepro_dir = Some(PathBuf::from(v));
+        } else if key.eq_ignore_ascii_case("threads") || key.eq_ignore_ascii_case("thread-count") {
+            let v = val.unwrap_or_else(|| fatal!("missing value for /{key}:"));
+            if parse_u64("/threads", v) == 0 {
+                fatal!("/threads: value must be positive");
+            }
+        } else if key.eq_ignore_ascii_case("no-threads") {
+            // Accepted for compatibility with mold-coff CLI.
+        } else if key.eq_ignore_ascii_case("wx") {
+            match val.map(|v| v.to_ascii_lowercase()).as_deref() {
+                Some("no") => mold_common::error::set_fatal_warnings(false),
+                None => mold_common::error::set_fatal_warnings(true),
+                Some(v) => fatal!("invalid /wx: value: {v}"),
+            }
+        } else if key.eq_ignore_ascii_case("ignore") {
+            if let Some(v) = val {
+                for tok in v.split(',') {
+                    let _ = parse_u64("/ignore", tok);
+                }
+            }
         } else if key.eq_ignore_ascii_case("incremental")
             || key.eq_ignore_ascii_case("errorreport")
             || key.eq_ignore_ascii_case("tlbid")

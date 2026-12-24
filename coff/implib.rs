@@ -63,17 +63,17 @@ pub fn build_implib_bytes<E: Target>(ctx: &Context<E>) -> Vec<u8> {
             .sym_id
             .map(|id| String::from_utf8_lossy(ctx.symbols.syms[id as usize].name).into_owned());
         let (sym_name, name_type, alias_name) = if exp.noname {
-            let s = exp.import_symbol.clone().or(def_sym_name).unwrap_or_else(|| {
-                if !E::IS_64
-                    && !exp.name.starts_with('_')
-                    && !exp.name.starts_with('@')
-                    && !exp.name.starts_with('?')
-                {
-                    format!("_{}", exp.name)
-                } else {
-                    exp.name.clone()
-                }
-            });
+            // Public exported name (not internal DLL symbol `exp.sym_id`).
+            let base = exp.import_symbol.clone().unwrap_or_else(|| exp.name.clone());
+            let s = if !E::IS_64
+                && !base.starts_with('_')
+                && !base.starts_with('@')
+                && !base.starts_with('?')
+            {
+                format!("_{base}")
+            } else {
+                base
+            };
             (s, IMPORT_ORDINAL, None)
         } else if exp.undecorate && let Some(imp) = &exp.import_symbol {
             (imp.clone(), IMPORT_NAME_UNDECORATE, None)

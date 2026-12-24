@@ -86,7 +86,7 @@ fn infer_machine(parsed: &ParsedArgs) -> &'static str {
 /// Runs the PE/COFF linker with the given command line.
 pub fn main(argv: Vec<OsString>, link_for_target: impl Fn(&str, ParsedArgs)) {
     let cmdline = mold_common::response_file::expand_windows_response_files(argv);
-    if cmdline.get(1).is_some_and(|a| {
+    if cmdline.iter().skip(1).any(|a| {
         let s = a.to_string_lossy();
         s.eq_ignore_ascii_case("/lib")
             || s.eq_ignore_ascii_case("-lib")

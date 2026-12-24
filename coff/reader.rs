@@ -665,7 +665,7 @@ fn open_default_libs<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionStat
             continue;
         };
         let canonical = path.to_string_lossy().to_ascii_lowercase();
-        if !state.visited_libs.insert(canonical) {
+        if canonical != lib_name && !state.visited_libs.insert(canonical) {
             continue;
         }
         if ctx.args.verbose {
@@ -699,7 +699,10 @@ fn open_default_libs<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionStat
                 added_archive = true;
             }
             ParsedInput::Res(res) => ctx.resources.extend(res),
-            other => consume_parsed_non_container(ctx, state, other, true),
+            other => {
+                consume_parsed_non_container(ctx, state, other, true);
+                added_archive = true;
+            }
         }
     }
     added_archive

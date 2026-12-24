@@ -1767,8 +1767,6 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
                     s_is_abs = false;
                 }
 
-                // For ADDR32NB of an absolute symbol, treat value relative to 0 (not image_base).
-                let adj_image_base = if s_is_abs { 0 } else { ctx.image_base };
                 let width = E::reloc_width(rty);
                 if off + width > dst.len() {
                     *reloc_err.lock().unwrap() = Some(format!(
@@ -1778,6 +1776,8 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
                     ));
                     return;
                 }
+                // On PE/COFF, ADDR32NB (@IMGREL) is always relative to image_base, even for absolute symbols.
+                let _ = s_is_abs;
                 if let Err(e) = E::apply_reloc(
                     rty,
                     &mut dst[off..off + width],
@@ -1785,7 +1785,7 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
                     s_va,
                     s_sec_va,
                     s_sec_idx,
-                    adj_image_base,
+                    ctx.image_base,
                 ) {
                     *reloc_err.lock().unwrap() = Some(format!("{}: {e}", obj.name.display()));
                     return;
