@@ -33,3 +33,21 @@ jobs:
         name: ${{ matrix.target }}
         path: dist/mold-*.tar.gz
         compression-level: 0
+
+  build-macos:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+
+    - name: Build and test the macOS tarball
+      run: ./.github/workflows/build-macos.sh
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: macos
+        path: dist/mold-*.tar.gz
+        compression-level: 0

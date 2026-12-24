@@ -50,7 +50,7 @@ use crate::input_files::{FileId, LocalSymbol};
 use crate::input_sections::{InputSection, Reloc, RelocTarget};
 use crate::macho::*;
 use crate::output_file;
-use crate::symbol::SymbolId;
+use crate::symbol::{SymbolId, references_in_order, symbols_in_file_order};
 
 /// N_NO_DEAD_STRIP for a symbol from this input section: ld-prime
 /// marks every symbol of a no_dead_strip section, local or global, so
@@ -80,8 +80,8 @@ fn optimization_hints<E: Target>(ctx: &Context<E>) -> Option<Vec<u8>> {
     // The subsection's new and input addresses, and the hint.
     let mut hints = Vec::new();
     for obj in ctx.objs.iter().filter(|o| o.is_reachable) {
-        for hint in &obj.loh {
-            let Some(id) = obj.hint_subsec(&ctx.isecs, &hint.1) else {
+        for hint in obj.optimization_hints() {
+            let Some(id) = obj.hint_subsec(&ctx.isecs, hint.addrs()) else {
                 continue;
             };
             let isec = &ctx.isecs[id];
@@ -96,10 +96,10 @@ fn optimization_hints<E: Target>(ctx: &Context<E>) -> Option<Vec<u8>> {
 
     hints.sort_by_key(|h| h.0);
     let mut buf = Vec::new();
-    for (addr, input_addr, (kind, addrs)) in hints {
-        encode_uleb(&mut buf, *kind as u64);
-        encode_uleb(&mut buf, addrs.len() as u64);
-        for a in addrs {
+    for (addr, input_addr, hint) in hints {
+        encode_uleb(&mut buf, hint.kind as u64);
+        encode_uleb(&mut buf, hint.addrs().len() as u64);
+        for a in hint.addrs() {
             encode_uleb(&mut buf, addr + a - input_addr);
         }
     }
@@ -194,7 +194,7 @@ pub fn combine_objects<E: Target>(ctx: &mut Context<E>) -> u64 {
     }
     mold_common::error::checkpoint();
     let t = ctx.timer("r-write");
-    output_file::write(&ctx.args.output, &buf);
+    output_file::OutputFile::open(&ctx.args.output, 0o644, buf.len()).write(&buf);
     drop(t);
     buf.len() as u64
 }
@@ -722,18 +722,17 @@ fn push_reloc<E: Target>(
     out: &mut Vec<MachRel>,
 ) {
     let ctx = targets.ctx;
-    let offset = (isec.offset as u64 + rel.offset as u64) as u32;
+    let offset = (isec.offset() as u64 + rel.offset as u64) as u32;
     let (idx, is_extern) = match targets.out_target(isec, rel) {
         OutTarget::Sym(idx) => {
             // An explicit addend record precedes relocations whose
             // instruction can't hold one.
-            if rel.addend != 0 && E::relocatable_needs_addend(rel.ty) {
+            let addend = rel.addend(&ctx.objs[isec.file as usize]);
+            if addend != 0 && E::relocatable_needs_addend(rel.ty) {
                 out.push(MachRel {
                     offset: U32::new(offset),
                     bits: U32::new(
-                        (rel.addend as u32 & 0xff_ffff)
-                            | (2 << 25)
-                            | ((E::RELOC_ADDEND as u32) << 28),
+                        (addend as u32 & 0xff_ffff) | (2 << 25) | ((E::RELOC_ADDEND as u32) << 28),
                     ),
                 });
             }
@@ -744,7 +743,7 @@ fn push_reloc<E: Target>(
     out.push(MachRel {
         offset: U32::new(offset),
         bits: U32::new(
-            idx | ((rel.is_pcrel as u32) << 24)
+            idx | ((rel.is_pcrel() as u32) << 24)
                 | (rel.size.trailing_zeros() << 25)
                 | ((is_extern as u32) << 27)
                 | ((rel.ty as u32) << 28),
@@ -777,9 +776,10 @@ impl<'a, E: Target> RelocTargets<'a, E> {
     /// How the output refers to a relocation's target.
     fn out_target(&self, isec: &InputSection, rel: &Reloc) -> OutTarget {
         let ctx = self.ctx;
+        let file = &ctx.objs[isec.file as usize];
         match rel.target() {
             RelocTarget::Sym(idx) => {
-                let sym_id = ctx.objs[isec.file as usize].symbols[idx as usize];
+                let sym_id = file.symbols[idx as usize];
                 if let Some(i) = self.symtab.index_of(sym_id) {
                     return OutTarget::Sym(i);
                 }
@@ -787,10 +787,13 @@ impl<'a, E: Target> RelocTargets<'a, E> {
                 let Some(t) = sym.input_section() else {
                     fatal!("-r: cannot re-emit relocation against {}", display(sym.name()));
                 };
-                OutTarget::Section(ctx.isecs.resolve(t as usize), sym.value as i64 + rel.addend)
+                OutTarget::Section(
+                    ctx.isecs.resolve(t as usize),
+                    sym.value as i64 + rel.addend(file),
+                )
             }
             RelocTarget::Section(t) => {
-                OutTarget::Section(ctx.isecs.resolve(t as usize), rel.addend)
+                OutTarget::Section(ctx.isecs.resolve(t as usize), rel.addend(file))
             }
         }
     }
@@ -996,7 +999,7 @@ fn copy_section_contents<E: Target>(
     let ranges: Vec<std::ops::Range<u64>> = jobs
         .iter()
         .map(|&(hdr, isec)| {
-            let start = hdr.fileoff + isec.offset as u64;
+            let start = hdr.fileoff + isec.offset() as u64;
             start..start + isec.contents().len() as u64
         })
         .collect();
@@ -1004,7 +1007,7 @@ fn copy_section_contents<E: Target>(
     jobs.into_par_iter().zip(slices).for_each(|((hdr, isec), out)| {
         out.copy_from_slice(isec.contents());
         for rel in isec.rels(&ctx.objs[isec.file as usize]) {
-            let here = hdr.addr + isec.offset as u64 + rel.offset as u64;
+            let here = hdr.addr + isec.offset() as u64 + rel.offset as u64;
             rewrite_field(targets, isec, rel, here, &mut out[rel.offset as usize..]);
         }
     });
@@ -1027,13 +1030,13 @@ fn rewrite_field<E: Target>(
     };
     // The addend is negative for a target before its section's start.
     let target_addr = ctx.isecs[target].addr(ctx).wrapping_add_signed(addend);
-    if rel.ty == E::RELOC_UNSIGNED && !rel.is_pcrel {
+    if rel.ty == E::RELOC_UNSIGNED && !rel.is_pcrel() {
         match rel.size {
             8 => field[..8].copy_from_slice(&target_addr.to_le_bytes()),
             4 => field[..4].copy_from_slice(&(target_addr as u32).to_le_bytes()),
             _ => {}
         }
-    } else if rel.is_pcrel {
+    } else if rel.is_pcrel() {
         // Pcrel non-external fields embed target - (P + 4).
         let val =
             target_addr.wrapping_sub(here + 4).wrapping_sub(E::reloc_bias(rel.ty) as u64) as u32;
@@ -1141,16 +1144,11 @@ fn create_output_symtab<E: Target>(ctx: &Context<E>) -> RSymtab {
     });
     table.strx_of = strx_of.into_iter().map(AtomicU32::into_inner).collect();
     table.set_stabs(ctx, stabs, stabs_start, strtab_end);
+    let index_of_sym: Vec<u32> = index_of_sym.into_iter().map(AtomicU32::into_inner).collect();
+    crate::chunks::symtab::make_indirect_aliases(ctx, &mut table, &index_of_sym);
     drop(t);
 
-    RSymtab { table, index_of_sym: index_of_sym.into_iter().map(AtomicU32::into_inner).collect() }
-}
-
-/// The symbols `pred` takes, in symbol order, found on all cores. The
-/// order is the inputs': nothing reads an object's symbol order (a -r
-/// output has no LC_DYSYMTAB to sort externals by name for).
-fn symbols_where<E: Target>(ctx: &Context<E>, pred: impl Fn(usize) -> bool + Sync) -> Vec<usize> {
-    (0..ctx.symbols.syms.len()).into_par_iter().filter(|&i| pred(i)).collect()
+    RSymtab { table, index_of_sym }
 }
 
 /// A -r output's defined externals, with their entries.
@@ -1178,7 +1176,7 @@ fn defined_externals<E: Target>(ctx: &Context<E>) -> Vec<(MachSym, SymbolId)> {
     });
 
     let keep_pext = ctx.args.keep_private_externs;
-    let globals = symbols_where(ctx, |i| {
+    let globals = symbols_in_file_order(ctx, |i| {
         let sym = &ctx.symbols[i];
         sym.is_extern()
             && (keep_pext || !sym.is_private_extern())
@@ -1200,14 +1198,14 @@ fn defined_externals<E: Target>(ctx: &Context<E>) -> Vec<(MachSym, SymbolId)> {
                     value: U64::new(sym.value),
                     ..MachSym::default()
                 };
-                return (ent, i as u32);
+                return (ent, i);
             };
             let n_type = N_SECT | N_EXT | pext;
             let sect = ctx.isecs[ctx.isecs.resolve(input as usize)].sect_idx(ctx);
             // N_WEAK_REF on a definition is .weak_def_can_be_hidden: with
             // N_WEAK_DEF it lets a final link auto-hide the symbol, which
             // the -r output must leave it free to do.
-            let mut desc = desc_of[i].load(Ordering::Relaxed)
+            let mut desc = desc_of[i as usize].load(Ordering::Relaxed)
                 & (N_WEAK_DEF
                     | N_WEAK_REF
                     | N_ALT_ENTRY
@@ -1219,7 +1217,7 @@ fn defined_externals<E: Target>(ctx: &Context<E>) -> Vec<(MachSym, SymbolId)> {
                 desc |= N_WEAK_DEF;
             }
             desc |= section_desc(ctx, input as usize);
-            let value = sym_addr(ctx, i as u32);
+            let value = sym_addr(ctx, i);
             (
                 MachSym {
                     stroff: U32::new(0),
@@ -1228,7 +1226,7 @@ fn defined_externals<E: Target>(ctx: &Context<E>) -> Vec<(MachSym, SymbolId)> {
                     desc: U16::new(desc),
                     value: U64::new(value),
                 },
-                i as u32,
+                i,
             )
         })
         .collect()
@@ -1242,7 +1240,7 @@ fn defined_externals<E: Target>(ctx: &Context<E>) -> Vec<(MachSym, SymbolId)> {
 /// one (N_PEXT), -keep_private_externs or not: a -r link allocates no
 /// commons, and so has none to demote.
 fn undefined_symbols<E: Target>(ctx: &Context<E>) -> Vec<(MachSym, SymbolId)> {
-    let undefs = symbols_where(ctx, |i| {
+    let undefs = references_in_order(ctx, |i| {
         let sym = &ctx.symbols[i];
         sym.is_used() && (sym.is_common() || !sym.is_defined())
     });
@@ -1270,7 +1268,7 @@ fn undefined_symbols<E: Target>(ctx: &Context<E>) -> Vec<(MachSym, SymbolId)> {
                     desc: U16::new(desc),
                     value: U64::new(value),
                 },
-                i as u32,
+                i,
             )
         })
         .collect()

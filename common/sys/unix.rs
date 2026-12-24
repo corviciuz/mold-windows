@@ -45,6 +45,13 @@ pub fn map_file_copy(file: &File, len: usize) -> io::Result<FileMapping> {
     Ok(FileMapping::ReadWrite(map))
 }
 
+pub fn map_file_read_only(file: &File, len: usize) -> io::Result<&'static [u8]> {
+    let map = unsafe { MmapOptions::new().len(len).map(file)? };
+    #[cfg(target_os = "macos")]
+    let _ = map.advise(memmap2::Advice::Random);
+    Ok(crate::mem::leak(map))
+}
+
 pub fn map_file_rw(file: &File, len: usize) -> io::Result<FileMapping> {
     let map = unsafe { MmapOptions::new().len(len).map_mut(file)? };
     Ok(FileMapping::ReadWrite(map))

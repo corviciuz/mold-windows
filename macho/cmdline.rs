@@ -14,12 +14,75 @@ use mold_common::bytes::{is_space, lines, os_str, trim_space};
 use mold_common::error::strerror;
 use mold_common::glob::{Glob, GlobBuilder};
 use mold_common::path::path_bytes;
-use mold_common::{fatal, warn};
+use mold_common::{fatal, notice, out, warn};
 
 use crate::arch::Target;
 use crate::context::Context;
 use crate::macho::*;
 use crate::reader::under_root;
+
+const HELP: &str = "Usage: ld64.mold [options] file...
+
+Target and output
+  -arch ARCH                  Set the target architecture
+  -platform_version OS MIN SDK
+                              Set the platform, minimum OS and SDK versions
+  -syslibroot DIR             Search for libraries and frameworks under DIR
+  -o FILE                     Set the output file name (default a.out)
+  -execute                    Create an executable (default)
+  -dylib                      Create a dynamic library
+  -bundle                     Create a loadable bundle
+  -r                          Combine inputs into a relocatable object
+  -e SYMBOL                   Set the entry point
+  -install_name NAME          Set the install name of a dynamic library
+  -rpath DIR                  Add a runtime search path
+  -adhoc_codesign             Sign the output with an ad hoc signature
+
+Inputs and libraries
+  @FILE                       Read command line arguments from FILE
+  -filelist FILE[,DIR]        Read input paths from FILE, one per line
+  -L DIR                      Add a library search path
+  -lNAME                      Link the library named NAME
+  -F DIR                      Add a framework search path
+  -framework NAME             Link a framework
+  -all_load                   Load every member of each archive
+  -force_load FILE            Load every member of one archive
+  -ObjC                       Load archive members defining Objective-C classes
+                              or categories
+  -lto_library FILE           Load libLTO from FILE
+  -object_path_lto PATH       Keep compiled LTO objects at PATH
+  -cache_path_lto DIR         Cache ThinLTO objects in DIR
+
+Symbols and layout
+  -u SYMBOL                   Require a definition of SYMBOL
+  -alias SYMBOL NAME          Add NAME as an alias of SYMBOL
+  -exported_symbols_list FILE Export only the symbols listed in FILE
+  -unexported_symbols_list FILE
+                              Hide the symbols listed in FILE
+  -dead_strip                 Remove unreachable code and data
+  -dead_strip_dylibs          Remove unused dynamic library dependencies
+  -no_deduplicate             Disable identical function folding
+  -order_file FILE            Lay out symbols in the order given by FILE
+  -S                          Strip debug information
+  -x                          Strip local symbols
+
+Diagnostics and linker options
+  -help, --help               Show this help and exit
+  --version                   Print the mold version and exit
+  -v                          Print the version and supported architectures
+  -version_details            Print version information as JSON
+  -fatal_warnings             Treat warnings as errors
+  -t                          List input files
+  -map FILE                   Write a link map
+  -why_load                   Explain why archive members were loaded
+  -why_live SYMBOL            Explain why -dead_strip kept SYMBOL
+  --repro                     Save link inputs in <output>.repro.tar
+  --print-dependencies        List symbol references between files
+  -print_statistics, --perf   Report pass timings, input counts and output size
+  --thread-count N, --threads=N
+                              Use N linker workers
+  --threads, --no-threads     Use the default worker count or a single worker
+  --fork, --no-fork           Run the link in a child or the current process";
 
 /// The Apple ld64 version whose command line this linker implements,
 /// reported by -version_details. Xcode passes flags according to this
@@ -37,18 +100,19 @@ pub static VERSION_BANNER: LazyLock<String> = LazyLock::new(|| {
     }
 });
 
-/// Prints the -v banner on stderr, where ld-prime prints its own: the
-/// version, then the supported targets, as ld-prime lists them.
-pub fn print_version() {
-    eprintln!("{}", *VERSION_BANNER);
-    eprintln!("configured to support archs: arm64 x86_64");
-}
-
-/// Prints the -version_details JSON on stdout, as ld-prime does.
-pub fn print_version_details() {
-    println!(
-        "{{\n\t\"version\": \"{LD64_COMPAT_VERSION}\",\n\t\"architectures\": [\n\t\t\"arm64\",\n\t\t\"x86_64\"\n\t]\n}}"
-    );
+/// Build systems probe the linker with -v or -version_details. With
+/// no inputs -v takes precedence, otherwise print both if requested.
+fn print_version(args: &Args, archs: &[&str]) {
+    if args.verbose {
+        notice!("{}\nconfigured to support archs: {}", *VERSION_BANNER, archs.join(" "));
+    }
+    if args.version_details && (!args.verbose || !args.inputs.is_empty()) {
+        let details = serde_json::json!({
+            "version": LD64_COMPAT_VERSION,
+            "architectures": archs,
+        });
+        out!("{details:#}");
+    }
 }
 
 /// An input in command line order. Paths keep the bytes they were given
@@ -662,9 +726,15 @@ pub struct Args {
     /// -ignore_optimization_hints: skip LC_LINKER_OPTIMIZATION_HINT
     /// processing.
     pub ignore_optimization_hints: bool,
+    /// Run the linker in a child process to hide exit latency.
+    pub fork: bool,
+    /// Number of linker workers, or zero for Rayon's default.
+    pub thread_count: usize,
     /// -print_statistics: report pass timings and sizes to stderr;
     /// mold's --perf.
     pub perf: bool,
+    /// The response file to include in the --repro archive.
+    pub repro: Option<Vec<u8>>,
     /// -warn_duplicate_libraries (default): warn when one library is
     /// named more than once.
     pub warn_duplicate_libraries: bool,
@@ -1250,8 +1320,8 @@ fn add_patterns(glob: &mut GlobBuilder, entries: impl IntoIterator<Item: AsRef<[
 
 /// Reads a symbol list file, its names bytes, as ld-prime takes them.
 fn read_symbol_list(opt: &str, path: &Path) -> Vec<Vec<u8>> {
-    match std::fs::read(path) {
-        Ok(text) => symbol_list(&text),
+    match crate::mapped_file::read(path) {
+        Ok(text) => symbol_list(text),
         Err(e) => fatal!("cannot open {opt} file {}: {}", path.display(), strerror(&e)),
     }
 }
@@ -1345,7 +1415,7 @@ fn read_filelist(arg: &OsStr) -> (PathBuf, Vec<PathBuf>) {
         }
         None => (Path::new(arg), None),
     };
-    let text = std::fs::read(path).unwrap_or_else(|e| {
+    let text = crate::mapped_file::read(path).unwrap_or_else(|e| {
         fatal!("cannot open -filelist file {}: {}", path.display(), strerror(&e))
     });
     let files = text
@@ -1467,6 +1537,7 @@ struct SymbolLists {
 struct ArgCursor<'a> {
     args: &'a [Cow<'a, OsStr>],
     index: usize,
+    outputs: Vec<usize>,
 }
 
 impl<'a> ArgCursor<'a> {
@@ -1496,6 +1567,13 @@ impl<'a> ArgCursor<'a> {
 
     fn next_path(&mut self, opt: &str) -> PathBuf {
         PathBuf::from(self.next_arg(opt))
+    }
+
+    /// Remember which arguments write files so that a replay leaves
+    /// the original build's outputs alone.
+    fn next_output(&mut self, opt: &str) -> PathBuf {
+        self.outputs.push(self.index + 1);
+        self.next_path(opt)
     }
 
     fn next_bytes(&mut self, opt: &str) -> Vec<u8> {
@@ -1740,14 +1818,14 @@ fn parse_common_align(arg: &str) -> u8 {
 /// on each line, '#' starting a comment. ld64 links on without the
 /// aliases of a file it can't read, with a warning.
 fn read_alias_list(list: &Path, aliases: &mut Vec<(Vec<u8>, Vec<u8>)>) {
-    let contents = match std::fs::read(list) {
+    let contents = match crate::mapped_file::read(list) {
         Ok(contents) => contents,
         Err(e) => {
             warn!("cannot open -alias_list file {}: {}", list.display(), strerror(&e));
-            Vec::new()
+            &[]
         }
     };
-    for line in symbol_list(&contents) {
+    for line in symbol_list(contents) {
         let mut it = line.split(|&c| is_space(c)).filter(|w| !w.is_empty());
         match (it.next(), it.next()) {
             (Some(existing), Some(new)) => aliases.push((existing.to_vec(), new.to_vec())),
@@ -1764,8 +1842,9 @@ fn read_api_list(path: &Path) -> ApiList {
     let fail = |what: &dyn std::fmt::Display| -> ! {
         fatal!("-sdk_imports_api_list invalid list at {}: {what}", path.display());
     };
-    let data = std::fs::read(path).unwrap_or_else(|e| fail(&mold_common::error::strerror(&e)));
-    let root: Value = serde_json::from_slice(&data).unwrap_or_else(|e| fail(&e));
+    let data =
+        crate::mapped_file::read(path).unwrap_or_else(|e| fail(&mold_common::error::strerror(&e)));
+    let root: Value = serde_json::from_slice(data).unwrap_or_else(|e| fail(&e));
     let version = match &root["version"] {
         Value::Number(n) => n.as_i64(),
         Value::String(s) => s.parse().ok(),
@@ -1787,8 +1866,8 @@ fn read_api_list(path: &Path) -> ApiList {
 
 /// An option no other arm of parse_args names: one with its argument
 /// joined to its name (-lfoo, -weak-lfoo, -L<dir>, -F<dir>),
-/// -debug_snapshot with its mode, an optimization level, or an unknown
-/// one.
+/// -debug_snapshot with its mode, a thread count, an optimization
+/// level, or an unknown one.
 fn read_joined_option(cur: &mut ArgCursor, args: &mut Args, raw: &[u8]) {
     if let Some(&(prefix, kind)) =
         JOINED_LIBRARY_OPTIONS.iter().find(|(prefix, _)| raw.starts_with(prefix.as_bytes()))
@@ -1812,6 +1891,13 @@ fn read_joined_option(cur: &mut ArgCursor, args: &mut Args, raw: &[u8]) {
         if !matches!(mode, b"" | b"minimal") {
             fatal!("unknown debug snapshot mode: {}", display(mode));
         }
+    } else if let Some((opt, n)) = mold_common::bytes::split_once(raw, b'=')
+        && matches!(opt, b"-threads" | b"--threads" | b"-thread-count" | b"--thread-count")
+    {
+        args.thread_count = display(n)
+            .parse::<usize>()
+            .unwrap_or_else(|_| fatal!("invalid argument for {}", display(opt)))
+            .max(1);
     } else if raw.starts_with(b"-O") {
         // An optimization level, which clang passes on from its own
         // command line (-O2, -Ofast, -Og, ...). ld-prime takes -O
@@ -1855,6 +1941,7 @@ fn initial_args() -> Args {
         warn_reduced_section_align: true,
         merged_libraries_hook: true,
 
+        fork: env("MOLD_NO_FORK").is_none(),
         zero_ar_date: env("ZERO_AR_DATE").is_some(),
         warn_commons: env("LD_WARN_COMMONS").is_some(),
         warn_swift_abi_mismatches: env("LD_WARN_ON_SWIFT_ABI_VERSION_MISMATCHES").is_some(),
@@ -1877,7 +1964,10 @@ fn initial_args() -> Args {
 /// symbols, segments and sections are bytes, UTF-8 or not, as the
 /// inputs' are. Arguments that are text by nature (versions, numbers,
 /// the -undefined treatment) must be UTF-8.
-pub fn parse_args(cmdline: &[Cow<'_, OsStr>]) -> ParsedArgs {
+pub fn parse_args(
+    cmdline: &[Cow<'_, OsStr>],
+    archs: impl Iterator<Item = &'static str>,
+) -> ParsedArgs {
     let mut args = initial_args();
     let mut st = ParseState::default();
 
@@ -1889,7 +1979,8 @@ pub fn parse_args(cmdline: &[Cow<'_, OsStr>]) -> ParsedArgs {
     );
     mold_common::error::set_suppress_warnings(false);
 
-    let mut cur = ArgCursor { args: cmdline, index: 0 };
+    let mut repro = Vec::new();
+    let mut cur = ArgCursor { args: cmdline, index: 0, outputs: Vec::new() };
     while let Some(opt) = cur.advance() {
         // Every option name is ASCII; an unknown one is reported as it
         // is (see read_joined_option).
@@ -1897,7 +1988,7 @@ pub fn parse_args(cmdline: &[Cow<'_, OsStr>]) -> ParsedArgs {
         let name: &str = &name;
         match opt.as_encoded_bytes() {
             // The output, its kind, and what it says of itself.
-            b"-o" => args.output = cur.next_path(name),
+            b"-o" => args.output = cur.next_output(name),
             b"-execute" => {
                 if st.kind != OutputKind::StaticExecutable {
                     st.kind = OutputKind::DynamicExecutable;
@@ -2048,7 +2139,7 @@ pub fn parse_args(cmdline: &[Cow<'_, OsStr>]) -> ParsedArgs {
             b"-no_warn_unused_dylibs" => st.warn_unused_dylibs = Some(false),
             b"-warn_duplicate_libraries" => args.warn_duplicate_libraries = true,
             b"-no_warn_duplicate_libraries" => args.warn_duplicate_libraries = false,
-            b"-sdk_imports" => args.sdk_imports = Some(cur.next_path(name)),
+            b"-sdk_imports" => args.sdk_imports = Some(cur.next_output(name)),
             // ld-prime reads the list as it reads the option.
             b"-sdk_imports_api_list" => {
                 let list = read_api_list(&cur.next_path(name));
@@ -2452,10 +2543,10 @@ pub fn parse_args(cmdline: &[Cow<'_, OsStr>]) -> ParsedArgs {
             b"-mllvm" => args.mllvm.push(cur.next_bytes(name)),
             b"-save-temps" => args.save_temps = true,
             b"-flto-codegen-only" => args.lto_codegen_only = true,
-            b"-object_path_lto" => args.object_path_lto = Some(cur.next_path(name)),
+            b"-object_path_lto" => args.object_path_lto = Some(cur.next_output(name)),
             // The ThinLTO cache, as libLTO takes it: a pruning interval
             // of -1 never prunes.
-            b"-cache_path_lto" => args.lto_cache_dir = Some(cur.next_path(name)),
+            b"-cache_path_lto" => args.lto_cache_dir = Some(cur.next_output(name)),
             b"-prune_interval_lto" => args.lto_cache_prune_interval = Some(cur.next_decimal(name)),
             b"-prune_after_lto" => args.lto_cache_expiration = cur.next_decimal(name),
             b"-max_relative_cache_size_lto" => {
@@ -2490,12 +2581,25 @@ pub fn parse_args(cmdline: &[Cow<'_, OsStr>]) -> ParsedArgs {
             // after LTO instead.
             b"-lto_softload_runtime_symbols" | b"-no_lto_softload_runtime_symbols" => {}
 
+            // Process options, as in the ELF linker.
+            b"--fork" | b"-fork" => args.fork = true,
+            b"--no-fork" | b"-no-fork" => args.fork = false,
+            b"--threads" | b"-threads" => args.thread_count = 0,
+            b"--no-threads" | b"-no-threads" => args.thread_count = 1,
+            b"--thread-count" | b"-thread-count" => {
+                args.thread_count = cur.next_decimal::<usize>(name).max(1);
+            }
+
             // Diagnostics, reports and traces.
             b"-w" => mold_common::error::set_suppress_warnings(true),
             b"-fatal_warnings" => mold_common::error::set_fatal_warnings(true),
             b"-demangle" => args.demangle = true,
-            b"-help" => {
-                println!("Usage: ld64.mold [options] file...");
+            b"-help" | b"--help" => {
+                out!("{HELP}");
+                mold_common::error::exit_after_cleanup(0);
+            }
+            b"--version" => {
+                out!("{}", *VERSION_BANNER);
                 mold_common::error::exit_after_cleanup(0);
             }
             b"-v" => args.verbose = true,
@@ -2509,10 +2613,12 @@ pub fn parse_args(cmdline: &[Cow<'_, OsStr>]) -> ParsedArgs {
             // so that Xcode drives us exactly as it drives ld-prime.
             // With something to link, ld-prime goes on to link it.
             b"-version_details" => args.version_details = true,
-            b"-map" => args.map = Some(cur.next_path(name)),
-            b"-dependency_info" => args.dependency_info = Some(cur.next_path(name)),
+            b"-map" => args.map = Some(cur.next_output(name)),
+            b"-dependency_info" => args.dependency_info = Some(cur.next_output(name)),
+            b"--repro" | b"-repro" => repro.push(cur.index),
+            b"--repro-cwd" => crate::repro::set_cwd(cur.next_path(name)),
             b"--print-dependencies" => args.print_dependencies = true,
-            b"-print_statistics" => args.perf = true,
+            b"-print_statistics" | b"--perf" => args.perf = true,
             b"-why_load" | b"-whyload" => args.why_load = true,
             b"-why_live" => {
                 add_patterns(&mut st.lists.why_live, [cur.next_arg(name).as_encoded_bytes()])
@@ -2520,17 +2626,17 @@ pub fn parse_args(cmdline: &[Cow<'_, OsStr>]) -> ParsedArgs {
             b"-t" => args.trace = true,
             b"-trace_symbol_layout" => args.trace_symbol_layout = true,
             b"-trace_symbol_layout_file" => {
-                args.trace_symbol_layout_file = Some(cur.next_path(name))
+                args.trace_symbol_layout_file = Some(cur.next_output(name))
             }
             b"-trace_implicit_libraries" => args.trace_implicit_libraries = true,
             b"-trace_implicit_library" => {
                 args.trace_implicit_library.push(cur.next_bytes(name));
             }
-            b"-trace_file" => args.trace_file = Some(cur.next_path(name)),
+            b"-trace_file" => args.trace_file = Some(cur.next_output(name)),
             b"-trace_file_shared_cache" => {
-                args.trace_file_shared_cache = Some(cur.next_path(name));
+                args.trace_file_shared_cache = Some(cur.next_output(name));
             }
-            b"-trace_symbols_file" => args.trace_symbols_file = Some(cur.next_path(name)),
+            b"-trace_symbols_file" => args.trace_symbols_file = Some(cur.next_output(name)),
             // ld-prime's reports on its own workings that mold does not
             // give: the branch islands it inserts, a snapshot of the link to
             // replay it from (in /tmp unless -snapshot_dir says; a
@@ -2628,11 +2734,21 @@ pub fn parse_args(cmdline: &[Cow<'_, OsStr>]) -> ParsedArgs {
 
     finish_options(&mut args);
     set_output_kind(&mut args, st.kind);
+    if !crate::repro::is_replay()
+        && (!repro.is_empty() || std::env::var_os("MOLD_REPRO").is_some_and(|v| !v.is_empty()))
+    {
+        args.repro = Some(crate::repro::response_file(&args, cmdline, &repro, &cur.outputs));
+    }
     if let Some(triple) = &st.target_triple {
         apply_target_triple(&mut args, triple);
     }
-    if args.inputs.is_empty() {
-        exit_without_inputs(&args);
+    if args.verbose || args.version_details {
+        print_version(&args, &archs.collect::<Vec<_>>());
+        if args.inputs.is_empty() {
+            std::process::exit(0);
+        }
+    } else if args.inputs.is_empty() {
+        fatal!("no object files specified");
     }
     // Without -arch, the first object file names the architecture;
     // without -platform_version (or the like), the objects name the
@@ -2728,22 +2844,6 @@ fn apply_target_triple(args: &mut Args, triple: &str) {
     args.platform_minos = minos;
     args.platform_sdk = encode_version(0, 0, 0);
     args.arch = Some(triple_arch(arch, triple));
-}
-
-/// `ld -v` with nothing to link just reports the version; build
-/// systems and configure scripts probe the linker that way. mold
-/// does the same for -v/--version with no inputs. So does
-/// -version_details, unless -v comes with it.
-fn exit_without_inputs(args: &Args) -> ! {
-    if args.verbose {
-        print_version();
-        std::process::exit(0);
-    }
-    if args.version_details {
-        print_version_details();
-        std::process::exit(0);
-    }
-    fatal!("no object files specified");
 }
 
 /// Refuses an iOS deployment target older than 4.3, the first iOS to
@@ -3898,17 +3998,10 @@ const STANDARD_FRAMEWORK_DIRS: &[&str] = &["/Library/Frameworks", "/System/Libra
 
 /// Settles the library and framework search paths, once the options
 /// are checked, as ld-prime does: the -L (-F) directories, then, unless
-/// -Z, the default ones (see search_dirs). -v prints the banner here and
-/// -version_details its JSON; then either prints the paths on stderr,
-/// as ld-prime does.
+/// -Z, the default ones (see search_dirs). Both -v and -version_details
+/// print the paths on stderr, as ld-prime does.
 pub fn set_search_paths<E: Target>(ctx: &mut Context<E>) {
     let args = &mut ctx.args;
-    if args.verbose {
-        crate::cmdline::print_version();
-    }
-    if args.version_details {
-        crate::cmdline::print_version_details();
-    }
     args.library_paths = search_dirs(args, &args.library_paths, STANDARD_LIBRARY_DIRS);
     args.framework_paths = search_dirs(args, &args.framework_paths, STANDARD_FRAMEWORK_DIRS);
     if args.verbose || args.version_details {
@@ -3967,18 +4060,19 @@ fn search_dirs(args: &Args, dirs: &[PathBuf], standard: &[&str]) -> Vec<PathBuf>
 /// and so does /usr/local/lib, spelled just so, which clang gives every
 /// link.
 fn push_search_dir(syslibroot: &[PathBuf], dirs: &mut Vec<PathBuf>, dir: &Path, given: bool) {
-    let quiet = !given || dir.as_os_str() == "/usr/local/lib";
+    // An archive omits search directories from which no file was used.
+    let quiet = !given || dir.as_os_str() == "/usr/local/lib" || crate::repro::is_replay();
     let mut dir = dir.to_path_buf();
     if dir.is_absolute() {
         if memchr::memmem::find(path_bytes(&dir), b"/..").is_some()
-            && let Ok(real) = std::fs::canonicalize(&dir)
+            && let Ok(real) = crate::repro::canonicalize(&dir)
         {
             dir = real;
         }
         let len = dirs.len();
         for root in syslibroot {
             let path = under_root(root, &dir);
-            match std::fs::metadata(&path) {
+            match std::fs::metadata(crate::repro::input_path(&path)) {
                 Ok(md) if md.is_dir() => dirs.push(path),
                 Ok(_) => warn!(
                     "-syslibroot and combined search path '{}' is not a directory",
@@ -3991,7 +4085,7 @@ fn push_search_dir(syslibroot: &[PathBuf], dirs: &mut Vec<PathBuf>, dir: &Path, 
             return;
         }
     }
-    match std::fs::metadata(&dir) {
+    match std::fs::metadata(crate::repro::input_path(&dir)) {
         Ok(md) if md.is_dir() => dirs.push(dir),
         Ok(_) => warn!("search path '{}' is not a directory", dir.display()),
         Err(_) if !quiet => warn!("search path '{}' not found", dir.display()),

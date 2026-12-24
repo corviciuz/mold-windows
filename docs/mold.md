@@ -528,6 +528,26 @@ point symbol in a script.
 * `--no-build-id`:
   Synonym for `--build-id=none`.
 
+* `--compact-debug`:
+  Reduce the size of DWARF 4 and 5 debug information at the cost of
+  extra link time. mold uses shorter encodings and removes debug records
+  for discarded code. It shares identical macro definitions and coalesces
+  adjacent ranges in DWARF 4 range lists.
+  For DWARF 5, mold also shares a string offset table
+  across compilation units and folds duplicate addresses and identical
+  location and range lists.
+  With `--separate-debug-file`, mold performs compaction when writing
+  the separate file. The result is standard DWARF and can be compressed with
+  `--compress-debug-sections`. This option treats address zero as a marker
+  for discarded code. Use it only if your program has no code at address zero.
+
+  Compaction supports DWARF32 and DWARF64 compilation units smaller
+  than 4 GiB. Each unit retains its DWARF version and offset width.
+  mold can leave some or all of the debug information unchanged if it
+  encounters unsupported input or if compaction would increase its size.
+  If mold skips an object file, references from that file to debug
+  information moved in other object files can become invalid.
+
 * `--compress-debug-sections`=[ `zlib` | `zlib-gabi` | `zlib:`_N_ | `zstd` | `zstd:`_N_ | `none` ]:
   Compress DWARF debug info (`.debug_*` sections) using the zlib or zstd
   compression algorithm. `zlib-gabi` is an alias for `zlib`. `zlib:`_N_
@@ -616,6 +636,14 @@ point symbol in a script.
 
 * `--export-dynamic-symbol-list`=_file_:
   Read a list of dynamic symbols from _file_.
+
+* `--fat-lto-objects`, `--no-fat-lto-objects`:
+  An object file that Clang creates with `-ffat-lto-objects` contains both
+  LLVM bitcode and machine code. `--fat-lto-objects` tells `mold` to use the
+  bitcode for link-time optimization, and `--no-fat-lto-objects` to use the
+  machine code. By default, `mold` uses the bitcode if LLVM's LTO plugin is
+  given by `--plugin`, as GNU ld does. These options have no effect on FAT LTO
+  objects created by GCC.
 
 * `--fatal-warnings`, `--no-fatal-warnings`:
   Treat warnings as errors.

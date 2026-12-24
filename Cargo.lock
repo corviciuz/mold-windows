@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "mold"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-coff",
  "mold-elf",
@@ -294,18 +294,20 @@ dependencies = [
 
 [[package]]
 name = "mold-coff"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-common",
 ]
 
 [[package]]
 name = "mold-common"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bstr",
  "cpp_demangle",
  "flate2",
+ "getrandom",
+ "hashbrown",
  "libc",
  "libz-rs-sys",
  "memchr",
@@ -320,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "mold-elf"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "blake3",
  "bstr",
@@ -339,152 +341,151 @@ dependencies = [
 
 [[package]]
 name = "mold-elf-arm32"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-arm32be"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-arm64"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-arm64be"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-i386"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-loongarch32"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-loongarch64"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-m68k"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-ppc32"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-ppc64v1"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-ppc64v2"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-riscv32"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-riscv32be"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-riscv64"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-riscv64be"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-s390x"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-sh4"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-sh4be"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-sparc64"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-x86_64"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-macho"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "hashbrown",
  "libc",
  "memchr",
- "memmap2",
  "mold-common",
  "portable-atomic",
  "rayon",
@@ -497,39 +498,41 @@ dependencies = [
 
 [[package]]
 name = "mold-macho-arm64"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-macho",
 ]
 
 [[package]]
 name = "mold-macho-x86_64"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-macho",
 ]
 
 [[package]]
 name = "mold-mimalloc"
-version = "0.1.52"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b7efd1b6c74e7a09c1d296af4875b79118a5ea32d70736601a8323ddcbcb4c2"
+checksum = "845ae0ffbbb0cb92c43a7012ed9302281efa6785f6d6f051c4f7b55c9dad5fe2"
 dependencies = [
  "mold-mimalloc-sys",
+ "rustversion",
 ]
 
 [[package]]
 name = "mold-mimalloc-sys"
-version = "0.1.49"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66a79c372cdbf45bf4548fd4aa40a0b2805ef2ee8e25e5185e11bf2b5c5de366"
+checksum = "32605ea2597af92030b16b4fff288fb341f0a7ce3fc75c2a66c667a062683911"
 dependencies = [
  "cc",
+ "rustversion",
 ]
 
 [[package]]
 name = "mold-tests"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -602,6 +605,12 @@ name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
+
+[[package]]
+name = "rustversion"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "serde"

@@ -23,6 +23,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 
 use mold_common::bytes::display;
+use mold_common::mem::leak_bytes;
 use mold_common::path::path_bytes;
 use mold_common::{fatal, warn};
 use rayon::prelude::*;
@@ -31,9 +32,9 @@ use crate::arch::Target;
 use crate::context::Context;
 use crate::dead_strip::keeps_export;
 use crate::filetype::without_fat_arch;
-use crate::input_files::{FileId, ObjectFile, PlatformVersion, ignore_foreign_file};
+use crate::input_files::{FileId, ObjectFile, ObjectOrigin, PlatformVersion, ignore_foreign_file};
 use crate::macho::*;
-use crate::mapped_file::MappedFile;
+use crate::mapped_file::{MappedFile, modification_time};
 use crate::symbol::{Symbol, SymbolId};
 
 // Symbol attribute bits from llvm-c/lto.h
@@ -52,6 +53,8 @@ pub const LTO_CODEGEN_PIC_MODEL_DYNAMIC: u32 = 1;
 #[derive(Clone, Copy)]
 pub struct Plugin {
     pub get_error_message: unsafe extern "C" fn() -> *const c_char,
+    pub module_create_in_local_context:
+        unsafe extern "C" fn(*const c_void, usize, *const c_char) -> *mut c_void,
     pub module_create_from_memory_with_path:
         unsafe extern "C" fn(*const c_void, usize, *const c_char) -> *mut c_void,
     pub module_dispose: unsafe extern "C" fn(*mut c_void),
@@ -59,6 +62,7 @@ pub struct Plugin {
     pub module_get_symbol_name: unsafe extern "C" fn(*mut c_void, u32) -> *const c_char,
     pub module_get_symbol_attribute: unsafe extern "C" fn(*mut c_void, u32) -> u32,
     pub module_get_target_triple: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    pub module_has_objc_category: unsafe extern "C" fn(*const c_void, usize) -> bool,
     pub codegen_create: unsafe extern "C" fn() -> *mut c_void,
     pub codegen_add_module: unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool,
     pub codegen_set_pic_model: unsafe extern "C" fn(*mut c_void, u32) -> bool,
@@ -183,6 +187,7 @@ pub fn load_plugin(path: Option<&Path>) -> Plugin {
 
         Plugin {
             get_error_message: dlsym(handle, c"lto_get_error_message"),
+            module_create_in_local_context: dlsym(handle, c"lto_module_create_in_local_context"),
             module_create_from_memory_with_path: dlsym(
                 handle,
                 c"lto_module_create_from_memory_with_path",
@@ -192,6 +197,7 @@ pub fn load_plugin(path: Option<&Path>) -> Plugin {
             module_get_symbol_name: dlsym(handle, c"lto_module_get_symbol_name"),
             module_get_symbol_attribute: dlsym(handle, c"lto_module_get_symbol_attribute"),
             module_get_target_triple: dlsym(handle, c"lto_module_get_target_triple"),
+            module_has_objc_category: dlsym(handle, c"lto_module_has_objc_category"),
             codegen_create: dlsym(handle, c"lto_codegen_create"),
             codegen_add_module: dlsym(handle, c"lto_codegen_add_module"),
             codegen_set_pic_model: dlsym(handle, c"lto_codegen_set_pic_model"),
@@ -289,8 +295,9 @@ pub struct CodegenOptions<'a> {
 ///
 /// # Safety
 ///
-/// `cg` must be a live code generator of the plugin's library.
-pub unsafe fn compile(plugin: &Plugin, cg: *mut c_void, opts: &CodegenOptions) -> Vec<u8> {
+/// `cg` must be a live code generator of the plugin's library. It owns
+/// the returned buffer and must never be reused or disposed of.
+unsafe fn compile(plugin: &Plugin, cg: *mut c_void, opts: &CodegenOptions) -> &'static [u8] {
     let temp_path = |suffix: &str| Some(temp_path(opts.save_temps?, suffix));
     // SAFETY: the generator is live per the caller, and the strings
     // passed are NUL-terminated.
@@ -318,10 +325,10 @@ pub unsafe fn compile(plugin: &Plugin, cg: *mut c_void, opts: &CodegenOptions) -
         if ptr.is_null() {
             fatal!("lto_codegen_compile_optimized failed: {}", plugin.error_message());
         }
-        let data = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
+        let data = std::slice::from_raw_parts(ptr.cast::<u8>(), size);
         // ld64 keeps the object if it can, saying nothing otherwise.
         if let Some(path) = temp_path(".lto.o") {
-            let _ = std::fs::write(path, &data);
+            let _ = std::fs::write(path, data);
         }
         data
     }
@@ -428,13 +435,6 @@ unsafe fn set_cache(plugin: &Plugin, cg: *mut c_void, cache: &CacheOptions) {
     }
 }
 
-/// An object ThinLTO compiled a module to: in memory, or written to a
-/// file in the -object_path_lto directory, which libLTO names.
-pub struct ThinObject {
-    pub path: Option<std::path::PathBuf>,
-    pub data: Vec<u8>,
-}
-
 /// Compiles bitcode modules with ThinLTO, which optimizes each on its
 /// own with what a summary of all of them says (importing functions
 /// across modules to inline), into an object per module, as ld-prime
@@ -450,7 +450,7 @@ pub unsafe fn compile_thin(
     preserve: &[&[u8]],
     cross: &[&[u8]],
     opts: &ThinOptions,
-) -> Vec<ThinObject> {
+) -> Vec<&'static MappedFile> {
     let c = |s: &[u8]| CString::new(s).unwrap_or_default();
     // SAFETY: libLTO calls on a code generator created here, with
     // NUL-terminated strings and buffers that outlive the calls.
@@ -512,6 +512,8 @@ pub unsafe fn compile_thin(
 
         let objects = match objects_dir {
             Some(_) => thin_object_files(plugin, cg),
+            // Keep the generator alive with its output buffers, as
+            // with a memory-mapped input file.
             None => thin_object_buffers(plugin, cg),
         };
         if objects.is_empty() {
@@ -550,10 +552,10 @@ fn make_save_temps_dir(output: &Path) {
 
 /// Keeps the objects ThinLTO compiled beside the output, for
 /// -save-temps, as <output>.<index>.thinlto.o.
-fn save_thin_objects(output: &Path, objects: &[ThinObject]) {
+fn save_thin_objects(output: &Path, objects: &[&MappedFile]) {
     for (i, obj) in objects.iter().enumerate() {
         let path = temp_path(output, &format!(".{i}.thinlto.o"));
-        if std::fs::write(&path, &obj.data).is_err() {
+        if std::fs::write(&path, obj.data()).is_err() {
             warn!("unable to write temporary ThinLTO output: {}", path.display());
         }
     }
@@ -563,8 +565,9 @@ fn save_thin_objects(output: &Path, objects: &[ThinObject]) {
 ///
 /// # Safety
 ///
-/// `cg` must be a ThinLTO code generator that has run.
-unsafe fn thin_object_buffers(plugin: &Plugin, cg: *mut c_void) -> Vec<ThinObject> {
+/// `cg` must be a ThinLTO code generator that has run and will never
+/// be reused or disposed of.
+unsafe fn thin_object_buffers(plugin: &Plugin, cg: *mut c_void) -> Vec<&'static MappedFile> {
     let mut objects = Vec::new();
     // SAFETY: the indices are in range, and each buffer lives as long
     // as the generator.
@@ -575,8 +578,8 @@ unsafe fn thin_object_buffers(plugin: &Plugin, cg: *mut c_void) -> Vec<ThinObjec
                 warn!("Ignoring empty buffer generated by ThinLTO");
                 continue;
             }
-            let data = std::slice::from_raw_parts(buf.buffer.cast::<u8>(), buf.size).to_vec();
-            objects.push(ThinObject { path: None, data });
+            let data = std::slice::from_raw_parts(buf.buffer.cast::<u8>(), buf.size);
+            objects.push(MappedFile::from_bytes(PathBuf::new(), data, 0));
         }
     }
     objects
@@ -589,19 +592,16 @@ unsafe fn thin_object_buffers(plugin: &Plugin, cg: *mut c_void) -> Vec<ThinObjec
 ///
 /// `cg` must be a ThinLTO code generator that has run with a directory
 /// for its objects.
-unsafe fn thin_object_files(plugin: &Plugin, cg: *mut c_void) -> Vec<ThinObject> {
-    let mut objects = Vec::new();
+unsafe fn thin_object_files(plugin: &Plugin, cg: *mut c_void) -> Vec<&'static MappedFile> {
+    let mut paths = Vec::new();
     // SAFETY: the indices are in range, and each path is NUL-terminated.
     unsafe {
         for i in 0..(plugin.thinlto_module_get_num_object_files)(cg) {
             let path = CStr::from_ptr((plugin.thinlto_module_get_object_file)(cg, i));
-            let path = std::path::PathBuf::from(mold_common::bytes::os_str(path.to_bytes()));
-            let data = std::fs::read(&path)
-                .unwrap_or_else(|e| fatal!("cannot read ThinLTO object {}: {}", path.display(), e));
-            objects.push(ThinObject { path: Some(path), data });
+            paths.push(PathBuf::from(mold_common::bytes::os_str(path.to_bytes())));
         }
     }
-    objects
+    paths.into_par_iter().map(MappedFile::must_open).collect()
 }
 
 /// A bitcode file registered for LTO.
@@ -609,10 +609,9 @@ pub struct BitcodeModule {
     /// The placeholder object that claims the module's symbols until
     /// LTO compiles it.
     pub obj: usize,
-    /// libLTO's lto_module_t.
-    pub handle: usize,
-    /// The names the module defines, internal ones included (which the
-    /// placeholder doesn't claim).
+    /// An already materialized module for the merged code generator.
+    loaded: Option<Module>,
+    /// For -order_file, the names the module defines, including locals.
     pub defined: Vec<&'static [u8]>,
     /// Whether clang built the module for ThinLTO (-flto=thin).
     pub is_thin: bool,
@@ -623,10 +622,10 @@ pub struct BitcodeModule {
 pub struct LtoInput {
     /// The placeholder object.
     pub obj: usize,
-    /// The names the module defined, internal ones included.
+    /// For -order_file, the names the module defined, including locals.
     pub defined: Vec<&'static [u8]>,
-    /// The external symbols resolution gave the file's definitions.
-    pub won: Vec<&'static [u8]>,
+    /// For -order_file or a hidden input, the external definitions that won.
+    pub won: Vec<SymbolId>,
 }
 
 /// The bitcode file each symbol of the objects LTO compiled comes from,
@@ -635,9 +634,9 @@ pub struct LtoInput {
 /// and another name to the one file whose module defined it. A name
 /// that two did (static functions alike), or none (literals, or a
 /// static LTO renamed to keep it apart), stays the compiled object's.
-pub fn origins(inputs: &[LtoInput]) -> hashbrown::HashMap<&'static [u8], Option<usize>> {
+pub fn origins<E: Target>(ctx: &Context<E>) -> hashbrown::HashMap<&'static [u8], Option<usize>> {
     let mut map = hashbrown::HashMap::new();
-    for input in inputs {
+    for input in &ctx.lto_inputs {
         for &name in &input.defined {
             map.entry(name)
                 .and_modify(|origin: &mut Option<usize>| {
@@ -648,105 +647,78 @@ pub fn origins(inputs: &[LtoInput]) -> hashbrown::HashMap<&'static [u8], Option<
                 .or_insert(Some(input.obj));
         }
     }
-    for input in inputs {
-        for &name in &input.won {
-            map.insert(name, Some(input.obj));
+    for input in &ctx.lto_inputs {
+        for &id in &input.won {
+            map.insert(ctx.symbols[id].name(), Some(input.obj));
         }
     }
     map
 }
 
-/// A parsed bitcode module's symbol, in linker terms. libLTO gives its
-/// name as a C string: bytes, UTF-8 or not.
-pub struct LtoSymbol {
-    pub name: &'static [u8],
-    pub is_defined: bool,
-    pub is_weak_def: bool,
-    pub is_extern: bool,
-    pub is_private_extern: bool,
-    /// A weak definition no one can tell the copy of (linkonce_odr
-    /// with unnamed_addr), as .weak_def_can_be_hidden marks one.
-    pub can_be_hidden: bool,
+/// A libLTO module. Only the reader and code generator use the
+/// handle, on the main thread.
+struct Module {
+    handle: usize,
+    dispose: unsafe extern "C" fn(*mut c_void),
 }
 
-/// Creates a module from a bitcode buffer.
-fn create_module(plugin: &Plugin, data: &[u8], name: &Path) -> *mut c_void {
-    let cname = CString::new(mold_common::path::path_bytes(name)).unwrap_or_default();
-    // SAFETY: the buffer is valid for the call's duration; libLTO copies
-    // what it needs.
-    let module = unsafe {
-        (plugin.module_create_from_memory_with_path)(
-            data.as_ptr().cast::<c_void>(),
-            data.len(),
-            cname.as_ptr(),
-        )
-    };
-    if module.is_null() {
-        fatal!("{}: lto_module_create failed: {}", name.display(), plugin.error_message());
+impl Module {
+    fn new(plugin: &Plugin, mf: &'static MappedFile, lazy: bool) -> Self {
+        let path = CString::new(path_bytes(&mf.name)).unwrap_or_default();
+        let data = mf.data();
+        // In a local context libLTO reads symbols without materializing
+        // function bodies. Only a module in the global context can be
+        // added to the merged code generator.
+        let create = if lazy {
+            plugin.module_create_in_local_context
+        } else {
+            plugin.module_create_from_memory_with_path
+        };
+        // SAFETY: the buffer outlives the module and the path is NUL-terminated.
+        let handle = unsafe { create(data.as_ptr().cast(), data.len(), path.as_ptr()) };
+        if handle.is_null() {
+            fatal!("{}: lto_module_create failed: {}", mf.name.display(), plugin.error_message());
+        }
+        Self { handle: handle as usize, dispose: plugin.module_dispose }
     }
-    module
+
+    fn triple(&self, plugin: &Plugin) -> String {
+        // SAFETY: the triple is a NUL-terminated string the module owns.
+        unsafe {
+            let triple = (plugin.module_get_target_triple)(self.handle as *mut _);
+            CStr::from_ptr(triple).to_string_lossy().into_owned()
+        }
+    }
+
+    fn is_thin(&self, plugin: &Plugin) -> bool {
+        // SAFETY: the module is live.
+        unsafe { (plugin.module_is_thinlto)(self.handle as *mut _) }
+    }
+
+    fn symbols<'a>(&'a self, plugin: &'a Plugin) -> impl Iterator<Item = (&'a [u8], MachSym)> {
+        let handle = self.handle as *mut c_void;
+        // SAFETY: the module is live and each index is in range.
+        // The strings are owned by the module and borrowed from it.
+        let n = unsafe { (plugin.module_get_num_symbols)(handle) };
+        (0..n).map(move |i| unsafe {
+            let name = CStr::from_ptr((plugin.module_get_symbol_name)(handle, i));
+            let attr = (plugin.module_get_symbol_attribute)(handle, i);
+            (name.to_bytes(), bitcode_msym(attr))
+        })
+    }
+}
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        // SAFETY: this module owns the handle and releases it once.
+        unsafe { (self.dispose)(self.handle as *mut _) };
+    }
 }
 
 /// The target triple a bitcode file was compiled for, such as
 /// arm64-apple-macosx13.0.0.
-pub fn target_triple(plugin: &Plugin, data: &[u8], name: &Path) -> String {
-    let module = create_module(plugin, data, name);
-    let triple = module_triple(plugin, module as usize);
-    // SAFETY: the module handle is valid and no longer used.
-    unsafe { (plugin.module_dispose)(module) };
-    triple
-}
-
-/// Frees a module parse_module created that the link doesn't take.
-pub fn dispose_module(plugin: &Plugin, module: usize) {
-    // SAFETY: the module handle is valid and no longer used.
-    unsafe { (plugin.module_dispose)(module as *mut c_void) };
-}
-
-/// The target triple of a module parse_module created.
-pub fn module_triple(plugin: &Plugin, module: usize) -> String {
-    // SAFETY: the module handle is valid, and the triple is a
-    // NUL-terminated string it owns.
-    unsafe {
-        let triple = CStr::from_ptr((plugin.module_get_target_triple)(module as *mut c_void));
-        triple.to_string_lossy().into_owned()
-    }
-}
-
-/// Whether clang built a module parse_module created for ThinLTO.
-pub fn module_is_thin(plugin: &Plugin, module: usize) -> bool {
-    // SAFETY: the module handle is valid.
-    unsafe { (plugin.module_is_thinlto)(module as *mut c_void) }
-}
-
-/// Creates a module from a bitcode buffer and lists its symbols.
-pub fn parse_module(plugin: &Plugin, data: &[u8], name: &Path) -> (usize, Vec<LtoSymbol>) {
-    let module = create_module(plugin, data, name);
-    let mut syms = Vec::new();
-    // SAFETY: the module handle is valid; indices are in range.
-    unsafe {
-        let n = (plugin.module_get_num_symbols)(module);
-        for i in 0..n {
-            let cstr = CStr::from_ptr((plugin.module_get_symbol_name)(module, i));
-            let attr = (plugin.module_get_symbol_attribute)(module, i);
-            let def = attr & LTO_SYMBOL_DEFINITION_MASK;
-            let scope = attr & LTO_SYMBOL_SCOPE_MASK;
-            syms.push(LtoSymbol {
-                name: mold_common::mem::leak_bytes(cstr.to_bytes().to_vec()),
-                is_defined: matches!(
-                    def,
-                    LTO_SYMBOL_DEFINITION_REGULAR
-                        | LTO_SYMBOL_DEFINITION_TENTATIVE
-                        | LTO_SYMBOL_DEFINITION_WEAK
-                ),
-                is_weak_def: def == LTO_SYMBOL_DEFINITION_WEAK,
-                is_extern: scope != LTO_SYMBOL_SCOPE_INTERNAL && scope != 0,
-                is_private_extern: scope == LTO_SYMBOL_SCOPE_HIDDEN,
-                can_be_hidden: scope == LTO_SYMBOL_SCOPE_DEFAULT_CAN_BE_HIDDEN,
-            });
-        }
-    }
-    (module as usize, syms)
+pub fn target_triple(plugin: &Plugin, mf: &'static MappedFile) -> String {
+    Module::new(plugin, mf, true).triple(plugin)
 }
 
 /// Loads the LTO plugin on first use.
@@ -766,37 +738,48 @@ pub fn read_lto_object<E: Target>(
     ctx: &mut Context<E>,
     mf: &'static MappedFile,
     alive: bool,
+    hidden: bool,
 ) -> Option<usize> {
     let plugin = ensure_lto_plugin(ctx);
-    let (module, lsyms) = parse_module(&plugin, mf.data(), &mf.name);
-    if let Some(arch) = foreign_bitcode_arch::<E>(&plugin, module) {
+    // Archive members may never be used and ThinLTO takes the original
+    // buffer. For live inputs, predict the LTO mode from the preceding
+    // module so full LTO normally needs only one parse. A wrong guess
+    // only changes when the function bodies are read.
+    let lazy =
+        !alive || ctx.args.lto_codegen_only || ctx.lto_modules.last().is_some_and(|m| m.is_thin);
+    let module = Module::new(&plugin, mf, lazy);
+    let triple = module.triple(&plugin);
+    if let Some(arch) = foreign_bitcode_arch::<E>(&triple) {
         if ctx.args.allow_sub_type_mismatches && is_bitcode_subtype_mismatch::<E>(&arch) {
             let name = without_fat_arch(mold_common::path::path_bytes(&mf.name));
             warn!("linking {arch} file '{}' into {} link", display(&name), E::NAME);
         } else {
             let why = format!("found architecture '{arch}', required architecture '{}'", E::NAME);
             ignore_foreign_file(ctx, mf, &why);
-            dispose_module(&plugin, module);
             return None;
         }
     }
     // ld-prime checks the target triple's OS and version as it checks
     // a Mach-O object's platform load command.
-    let triple = module_triple(&plugin, module);
     let platform_versions = PlatformVersion::of_triple(&triple).into_iter().collect();
 
-    // The module's symbols become MachSyms, so that resolution handles
-    // bitcode like any object; its internal definitions are left out.
+    // Only an order file needs the names of local definitions. The
+    // placeholder claims external definitions and references alone.
+    let order_file = !ctx.args.order_files.is_empty() && ctx.args.lto_filenames_in_order_file;
     let mut defined = Vec::new();
     let mut mach_syms = Vec::new();
     let mut syms = Vec::new();
-    for ls in lsyms {
-        if ls.is_defined {
-            defined.push(ls.name);
+    for (name, msym) in module.symbols(&plugin) {
+        if !msym.is_extern() && !order_file {
+            continue;
         }
-        if ls.is_extern || !ls.is_defined {
-            syms.push(ctx.symbols.intern(ls.name));
-            mach_syms.push(bitcode_msym(&ls));
+        let name = leak_bytes(name.to_vec());
+        if order_file && (msym.ty() != N_UNDF || msym.is_common()) {
+            defined.push(name);
+        }
+        if msym.is_extern() {
+            syms.push(ctx.symbols.intern(name));
+            mach_syms.push(msym);
         }
     }
 
@@ -804,33 +787,65 @@ pub fn read_lto_object<E: Target>(
     let priority = ctx.next_priority();
     ctx.objs.push(ObjectFile {
         is_reachable: alive,
+        hidden,
         priority,
         platform_versions,
         sym_subsecs: vec![crate::symbol::NONE; mach_syms.len()],
         mach_syms: std::borrow::Cow::Owned(mach_syms),
         symbols: syms,
-        lto_module: Some(module),
+        origin: ObjectOrigin::LtoInput,
         ..ObjectFile::new(mf)
     });
-    let is_thin = module_is_thin(&plugin, module);
-    ctx.lto_modules.push(BitcodeModule { obj: obj_idx, handle: module, defined, is_thin });
+    let is_thin = module.is_thin(&plugin);
+    let loaded = (!lazy && !is_thin).then_some(module);
+    ctx.lto_modules.push(BitcodeModule { obj: obj_idx, loaded, defined, is_thin });
     Some(obj_idx)
 }
 
-/// The MachSym an external symbol of a bitcode module stands for: an
-/// absolute definition, or an undefined reference.
-fn bitcode_msym(ls: &LtoSymbol) -> MachSym {
+/// Whether -ObjC should load this bitcode member. A class defines an
+/// external symbol, but a category need not define any. Ask libLTO to
+/// look for category metadata only if we didn't already find a class.
+pub fn has_objc<E: Target>(ctx: &Context<E>, idx: usize) -> bool {
+    let obj = &ctx.objs[idx];
+    for (msym, &id) in obj.mach_syms.iter().zip(&obj.symbols) {
+        if msym.ty() == N_ABS && ctx.symbols[id].name().starts_with(b"_OBJC_CLASS_$_") {
+            return true;
+        }
+    }
+    let data = obj.mf.data();
+    let plugin = ctx.lto_plugin.as_ref().unwrap();
+    // SAFETY: data is the bitcode buffer the plugin just parsed.
+    unsafe { (plugin.module_has_objc_category)(data.as_ptr().cast(), data.len()) }
+}
+
+/// Converts libLTO's symbol attributes to a MachSym for resolution.
+/// An IR definition has no section yet, so use an absolute symbol for
+/// a regular or weak definition, and a common for a tentative one.
+fn bitcode_msym(attr: u32) -> MachSym {
     let mut msym = MachSym::default();
-    if !ls.is_defined {
-        msym.n_type = N_UNDF | N_EXT;
-        return msym;
+    let scope = attr & LTO_SYMBOL_SCOPE_MASK;
+    msym.n_type = match attr & LTO_SYMBOL_DEFINITION_MASK {
+        LTO_SYMBOL_DEFINITION_REGULAR => N_ABS,
+        LTO_SYMBOL_DEFINITION_WEAK => {
+            // A linkonce_odr definition with unnamed_addr can be hidden
+            // like a .weak_def_can_be_hidden symbol in assembly.
+            let hide = scope == LTO_SYMBOL_SCOPE_DEFAULT_CAN_BE_HIDDEN;
+            msym.desc.set(if hide { N_WEAK_DEF | N_WEAK_REF } else { N_WEAK_DEF });
+            N_ABS
+        }
+        LTO_SYMBOL_DEFINITION_TENTATIVE => {
+            // libLTO doesn't give us the size. A nonzero value marks a
+            // common until the compiled object supplies the real size.
+            msym.value.set(1);
+            N_UNDF
+        }
+        _ => N_UNDF | N_EXT,
+    };
+    if scope != LTO_SYMBOL_SCOPE_INTERNAL && scope != 0 {
+        msym.n_type |= N_EXT;
     }
-    msym.n_type = N_ABS | N_EXT | if ls.is_private_extern { N_PEXT } else { 0 };
-    if ls.is_weak_def {
-        msym.desc.set(msym.desc.get() | N_WEAK_DEF);
-    }
-    if ls.is_weak_def && ls.can_be_hidden {
-        msym.desc.set(msym.desc.get() | N_WEAK_REF);
+    if scope == LTO_SYMBOL_SCOPE_HIDDEN {
+        msym.n_type |= N_PEXT;
     }
     msym
 }
@@ -839,8 +854,7 @@ fn bitcode_msym(ls: &LtoSymbol) -> MachSym {
 /// triple (x86_64h-apple-macosx14.0.0), if the link doesn't take it -
 /// named as for a Mach-O file, a Thumb one (thumbv7-apple-ios9.0.0) by
 /// its ARM architecture.
-fn foreign_bitcode_arch<E: Target>(plugin: &Plugin, module: usize) -> Option<String> {
-    let triple = module_triple(plugin, module);
+fn foreign_bitcode_arch<E: Target>(triple: &str) -> Option<String> {
     let arch = match triple.split('-').next().unwrap_or_default() {
         "aarch64" => "arm64".to_string(),
         arch => match arch.strip_prefix("thumb") {
@@ -887,7 +901,7 @@ pub fn write_merged_bitcode<E: Target>(ctx: &Context<E>) {
 ///
 /// # Safety
 ///
-/// The plugin must be the library the modules were created by.
+/// The plugin must be the library that created the loaded modules.
 unsafe fn create_lto_codegen<E: Target>(
     ctx: &Context<E>,
     plugin: &Plugin,
@@ -903,7 +917,15 @@ unsafe fn create_lto_codegen<E: Target>(
         (plugin.codegen_set_pic_model)(cg, LTO_CODEGEN_PIC_MODEL_DYNAMIC);
         set_debug_options(plugin, cg, &ctx.args.mllvm);
         for module in modules {
-            if (plugin.codegen_add_module)(cg, module.handle as *mut _) {
+            let loaded;
+            let m = match &module.loaded {
+                Some(m) => m,
+                None => {
+                    loaded = Module::new(plugin, ctx.objs[module.obj].mf, false);
+                    &loaded
+                }
+            };
+            if (plugin.codegen_add_module)(cg, m.handle as *mut _) {
                 fatal!("lto_codegen_add_module failed: {}", plugin.error_message());
             }
         }
@@ -954,12 +976,12 @@ fn lto_roots<E: Target>(ctx: &Context<E>) -> Vec<&[u8]> {
             if msym.is_stab() || !msym.is_extern() {
                 continue;
             }
-            let defined = matches!(msym.ty(), N_SECT | N_ABS);
+            let defined = matches!(msym.ty(), N_SECT | N_ABS | N_INDR);
             let lost = || ctx.symbols[sym_id].file() != Some(FileId::Obj(i as u32));
             let mut flag = match (msym.ty(), thin[i]) {
                 (N_UNDF, Some(true)) => THIN_REF,
                 (N_UNDF, Some(false)) => MERGED_REF,
-                (N_SECT | N_ABS, None) => NATIVE_DEF,
+                (N_SECT | N_ABS | N_INDR, None) => NATIVE_DEF,
                 (N_ABS, Some(true)) if lost() => THIN_REF,
                 (N_ABS, Some(false)) if lost() => MERGED_REF,
                 _ => 0,
@@ -969,7 +991,7 @@ fn lto_roots<E: Target>(ctx: &Context<E>) -> Vec<&[u8]> {
             } else if defined {
                 flag |= NOT_HIDABLE;
             }
-            flags[sym_id as usize].fetch_or(flag, Ordering::Relaxed);
+            mold_common::parallel::atomic_or(&flags[sym_id as usize], flag);
         }
     });
     let exported = |id: SymbolId| {
@@ -977,7 +999,12 @@ fn lto_roots<E: Target>(ctx: &Context<E>) -> Vec<&[u8]> {
         let hidable = f & (WEAK | NOT_HIDABLE) == WEAK;
         exported_before_lto(ctx, &ctx.symbols[id], hidable)
     };
-    let native_refs = crate::dead_strip::native_refs_before_lto(ctx, exported);
+    let mut native_refs = crate::dead_strip::native_refs_before_lto(ctx, exported);
+    // The linker itself references these symbols. Mark them once
+    // instead of searching the command line for every definition.
+    for id in crate::dead_strip::initial_undefines(ctx) {
+        *native_refs[id as usize].get_mut() = true;
+    }
 
     let mut roots = Vec::new();
     for (i, sym) in ctx.symbols.syms.iter().enumerate() {
@@ -987,26 +1014,28 @@ fn lto_roots<E: Target>(ctx: &Context<E>) -> Vec<&[u8]> {
             continue;
         }
         let outside = THIN_REF | if is_thin { MERGED_REF } else { 0 };
-        let name = sym.name();
         if native_refs[i].load(Ordering::Relaxed)
             || flags[i].load(Ordering::Relaxed) & outside != 0
             || exported(i as SymbolId)
-            || ctx.args.command_line_symbols().any(|named| named == name)
         {
-            roots.push(name);
+            roots.push(sym.name());
         }
     }
 
-    // A bitcode definition a native object has one of too survives, as
-    // ld64 keeps the LLVM definitions it coalesced away in favor of
-    // Mach-O ones: left to libLTO, a weak one would be inlined into the
-    // module's callers in place of the strong native definition that
-    // wins, and a strong one would vanish rather than be reported as a
-    // duplicate (ld-prime lists it in the compiled object).
+    // A common has no owner until we give it storage after LTO. Keep
+    // it external so all the compiled objects agree on its address.
+    // Also preserve bitcode definitions that compete with a native object
+    // or a command-line alias. Otherwise libLTO could inline a weak
+    // definition into its callers even when the strong definition wins,
+    // or discard a strong definition before we diagnose the duplicate.
     for module in live_bitcode_modules(ctx) {
         let obj = &ctx.objs[module.obj];
         for (msym, &id) in obj.mach_syms.iter().zip(&obj.symbols) {
-            if msym.ty() == N_ABS && flags[id as usize].load(Ordering::Relaxed) & NATIVE_DEF != 0 {
+            if msym.is_common()
+                || (msym.ty() == N_ABS
+                    && (ctx.symbols[id].is_command_line_alias()
+                        || flags[id as usize].load(Ordering::Relaxed) & NATIVE_DEF != 0))
+            {
                 roots.push(ctx.symbols[id].name());
             }
         }
@@ -1035,13 +1064,13 @@ fn exported_before_lto<E: Target>(ctx: &Context<E>, sym: &Symbol, hidable: bool)
     ctx.args.relocatable || (!sym.is_private_extern() && !hidable && keeps_export(ctx, sym.name()))
 }
 
-/// An object LTO compiled, under the name ld-prime gives it (see
-/// thin_lto and merged_lto) and the modification time its debug stab
-/// gets if not the named file's.
-pub struct LtoObject {
-    pub name: PathBuf,
-    pub mtime: Option<u64>,
-    pub data: Vec<u8>,
+/// A later round must not overwrite earlier objects that the debug
+/// map still points to. Number its outputs by the first input index.
+fn codegen_path(path: &Path, index: usize) -> PathBuf {
+    if index == 0 {
+        return path.to_path_buf();
+    }
+    temp_path(path, &format!(".{index}")).into()
 }
 
 /// Compiles the live bitcode modules to Mach-O objects as ld-prime
@@ -1049,18 +1078,30 @@ pub struct LtoObject {
 /// rest merged into one - for passes::do_lto to put in place of the
 /// bitcode files. Both compilations see the same symbols to preserve.
 /// -flto-codegen-only has ThinLTO compile every module, unoptimized.
-pub fn run_plugin<E: Target>(ctx: &Context<E>) -> Vec<LtoObject> {
+pub fn run_plugin<E: Target>(ctx: &Context<E>) -> Vec<&'static MappedFile> {
     let plugin = ctx.lto_plugin.unwrap();
 
     let mut objects = Vec::new();
     let roots = lto_roots(ctx);
+    let index = ctx.lto_inputs.len();
+    let object_path = ctx.args.object_path_lto.as_deref().map(|path| {
+        if index != 0 && path.is_dir() {
+            let dir = path.join(format!("lto.{index}"));
+            let _ = create_private_dir(&dir);
+            dir
+        } else {
+            codegen_path(path, index)
+        }
+    });
+    let save_temps = ctx.args.save_temps.then(|| codegen_path(&ctx.args.output, index));
+    let (path, temps) = (object_path.as_deref(), save_temps.as_deref());
     let (thin, merged): (Vec<_>, Vec<_>) =
         live_bitcode_modules(ctx).partition(|module| module.is_thin || ctx.args.lto_codegen_only);
     if !thin.is_empty() {
-        objects.extend(thin_lto(ctx, &plugin, &thin, &roots));
+        objects.extend(thin_lto(ctx, &plugin, &thin, &roots, path, temps));
     }
     if !merged.is_empty() {
-        objects.push(merged_lto(ctx, &plugin, &merged, &roots));
+        objects.push(merged_lto(ctx, &plugin, &merged, &roots, path, temps));
     }
     objects
 }
@@ -1077,7 +1118,9 @@ fn thin_lto<E: Target>(
     plugin: &Plugin,
     modules: &[&BitcodeModule],
     roots: &[&[u8]],
-) -> Vec<LtoObject> {
+    object_path: Option<&Path>,
+    save_temps: Option<&Path>,
+) -> Vec<&'static MappedFile> {
     let thin_modules: Vec<ThinModule> = modules
         .iter()
         .enumerate()
@@ -1104,25 +1147,18 @@ fn thin_lto<E: Target>(
     let opts = ThinOptions {
         debug_options: &ctx.args.mllvm,
         cpu: ctx.args.lto_cpu.as_deref(),
-        objects_dir: ctx.args.object_path_lto.as_deref(),
+        objects_dir: object_path,
         cache: ctx.args.lto_cache_dir.as_deref().map(|dir| CacheOptions {
             dir,
             prune_interval: ctx.args.lto_cache_prune_interval,
             expiration: ctx.args.lto_cache_expiration,
             max_size: ctx.args.lto_cache_max_size,
         }),
-        save_temps: ctx.args.save_temps.then_some(ctx.args.output.as_path()),
+        save_temps,
         codegen_only: ctx.args.lto_codegen_only,
     };
     // SAFETY: the plugin is the library that parsed the modules.
-    let objects = unsafe { compile_thin(plugin, &thin_modules, roots, &cross, &opts) };
-    objects
-        .into_iter()
-        .map(|obj| match obj.path {
-            Some(name) => LtoObject { name, mtime: None, data: obj.data },
-            None => LtoObject { name: PathBuf::new(), mtime: Some(0), data: obj.data },
-        })
-        .collect()
+    unsafe { compile_thin(plugin, &thin_modules, roots, &cross, &opts) }
 }
 
 /// Merges the other modules into one and compiles it to one object.
@@ -1138,25 +1174,31 @@ fn merged_lto<E: Target>(
     plugin: &Plugin,
     modules: &[&BitcodeModule],
     roots: &[&[u8]],
-) -> LtoObject {
+    object_path: Option<&Path>,
+    save_temps: Option<&Path>,
+) -> &'static MappedFile {
     // SAFETY: libLTO calls with handles created by the same library.
+    // Each compilation gets a fresh generator, kept alive for the
+    // rest of the process so we can read its object in place.
     let data = unsafe {
         let cg = create_lto_codegen(ctx, plugin, modules, roots);
-        let opts = CodegenOptions {
-            cpu: ctx.args.lto_cpu.as_deref(),
-            save_temps: ctx.args.save_temps.then_some(ctx.args.output.as_path()),
-        };
+        let opts = CodegenOptions { cpu: ctx.args.lto_cpu.as_deref(), save_temps };
         compile(plugin, cg, &opts)
     };
-    match &ctx.args.object_path_lto {
+    match object_path {
         Some(path) => {
             let path = lto_object_path(path);
             // ld-prime keeps the object if it can, saying nothing
             // otherwise.
-            let _ = std::fs::write(&path, &data);
-            LtoObject { name: path, mtime: None, data }
+            let mtime = std::fs::write(&path, data)
+                .and_then(|()| std::fs::metadata(&path))
+                .map_or(0, |m| modification_time(&m));
+            MappedFile::from_bytes(path, data, mtime)
         }
-        None => LtoObject { name: PathBuf::from("/tmp/lto.o"), mtime: Some(0), data },
+        None => {
+            let name = codegen_path(Path::new("/tmp/lto.o"), ctx.lto_inputs.len());
+            MappedFile::from_bytes(name, data, 0)
+        }
     }
 }
 

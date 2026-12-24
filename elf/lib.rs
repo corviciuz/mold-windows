@@ -3,6 +3,7 @@
 pub mod arch;
 pub(crate) mod chunks;
 pub(crate) mod cmdline;
+mod compact;
 pub(crate) mod context;
 pub mod driver;
 pub mod elf;

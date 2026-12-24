@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mold_common::bytes::display;
+use mold_common::symbol_map::Bins;
 use mold_common::{error, fatal, warn};
 use portable_atomic::AtomicU64;
 use rayon::prelude::*;
@@ -20,7 +21,7 @@ use crate::macho::*;
 use crate::mapped_file::MappedFile;
 use crate::objc::ObjcRef;
 use crate::reader::{loader_rpath, resolve_dylib_ref};
-use crate::symbol::{Symbol, SymbolId};
+use crate::symbol::{Symbol, SymbolId, SymbolTable};
 use crate::tapi;
 use crate::tapi::{LdDirectives, LdSymbols, MovedExport, interpret_ld_symbols};
 
@@ -160,6 +161,54 @@ fn lc_string(cmd: &[u8], offset: u32) -> &[u8] {
     &s[..memchr::memchr(0, s).unwrap_or(s.len())]
 }
 
+/// A bitcode input stands in for its definitions until libLTO
+/// compiles it. The resulting objects take its place in the link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectOrigin {
+    Regular,
+    LtoInput,
+    LtoOutput,
+}
+
+/// A linker optimization hint names up to three instructions in the
+/// object's address space.
+pub struct OptimizationHint {
+    pub kind: u8,
+    count: u8,
+    addrs: [u64; 3],
+}
+
+impl OptimizationHint {
+    fn read(data: &mut &[u8]) -> Option<Self> {
+        use mold_common::leb128::read_uleb;
+
+        while !data.is_empty() {
+            let kind = read_uleb(data);
+            if kind == 0 {
+                break; // Padding at the end of the command.
+            }
+            let count = read_uleb(data);
+            if count > 3 {
+                // Skip the whole record so we can read the next hint.
+                for _ in 0..count {
+                    read_uleb(data);
+                }
+                continue;
+            }
+            let mut addrs = [0; 3];
+            for addr in &mut addrs[..count as usize] {
+                *addr = read_uleb(data);
+            }
+            return Some(Self { kind: kind as u8, count: count as u8, addrs });
+        }
+        None
+    }
+
+    pub fn addrs(&self) -> &[u64] {
+        &self.addrs[..self.count as usize]
+    }
+}
+
 /// A relocatable object file.
 #[derive(Debug)]
 pub struct ObjectFile {
@@ -195,6 +244,7 @@ pub struct ObjectFile {
     /// This object's relocations, grouped by subsection; each
     /// subsection references a contiguous range (rel_offset/nrels).
     pub relocs: Vec<crate::input_sections::Reloc>,
+    pub large_addends: Vec<i64>,
     /// All of this object's subsections, sorted by input address.
     pub subsecs: Vec<crate::input_sections::InputSectionId>,
     /// The subsection each MachSym is defined in, or NONE (see
@@ -205,24 +255,20 @@ pub struct ObjectFile {
     /// True if the object carries DWARF debug info, so the output gets
     /// debug stabs pointing back at it.
     pub has_debug_info: bool,
-    /// For a bitcode input, the lto_module handle: the object is a
-    /// placeholder that only claims symbols until LTO compiles it.
-    pub lto_module: Option<usize>,
-    /// Whether LTO made the object, compiling the live bitcode modules
-    /// (mold's ObjectOrigin::LtoOutput; see is_lto_obj).
-    pub lto_output: bool,
+    pub origin: ObjectOrigin,
     pub mach_syms: std::borrow::Cow<'static, [MachSym]>,
     /// Index of the first external MachSym, if the table is partitioned
     /// locals-then-externals (see first_global_of).
     pub first_global: Option<u32>,
     /// The symbol slot for each MachSym.
     pub symbols: Vec<SymbolId>,
+    /// N_INDR definitions and the names they stand for.
+    pub aliases: Box<[(SymbolId, SymbolId)]>,
     /// LC_DATA_IN_CODE entries: (file offset in the object, length,
     /// kind).
     pub dice: Vec<(u32, u16, u16)>,
-    /// LC_LINKER_OPTIMIZATION_HINT entries: (kind, instruction
-    /// addresses in the object's address space).
-    pub loh: Vec<(u8, Vec<u64>)>,
+    /// The LC_LINKER_OPTIMIZATION_HINT payloads, still ULEB128-encoded.
+    pub loh: Vec<&'static [u8]>,
 }
 
 impl ObjectFile {
@@ -233,12 +279,7 @@ impl ObjectFile {
     /// it and no symbol table of its own; mold's
     /// ObjectFile::internal.
     pub fn internal() -> Self {
-        let mf: &'static MappedFile = Box::leak(Box::new(MappedFile {
-            name: PathBuf::from("<synthesized>"),
-            data: &[],
-            parent: None,
-            mtime: None,
-        }));
+        let mf = MappedFile::from_bytes("<synthesized>".into(), &[], 0);
         Self {
             sect_hdrs: std::borrow::Cow::Owned(Vec::new()),
             mach_syms: std::borrow::Cow::Owned(Vec::new()),
@@ -260,24 +301,34 @@ impl ObjectFile {
             subsections_via_symbols: true,
             sect_hdrs: std::borrow::Cow::Borrowed(&[]),
             relocs: Vec::new(),
+            large_addends: Vec::new(),
             subsecs: Vec::new(),
             sym_subsecs: Vec::new(),
             objc_image_info: None,
             has_debug_info: false,
-            lto_module: None,
-            lto_output: false,
+            origin: ObjectOrigin::Regular,
             mach_syms: std::borrow::Cow::Borrowed(&[]),
             first_global: None,
             symbols: Vec::new(),
+            aliases: Box::default(),
             dice: Vec::new(),
             loh: Vec::new(),
         }
     }
 
-    /// Whether the object is one LTO compiled.
     #[inline]
-    pub fn is_lto_obj(&self) -> bool {
-        self.lto_output
+    pub fn is_lto_input(&self) -> bool {
+        self.origin == ObjectOrigin::LtoInput
+    }
+
+    /// Decode hints as we apply them or copy them to a -r output.
+    /// Keeping them all decoded would cost hundreds of megabytes on
+    /// large links such as Chromium.
+    pub fn optimization_hints(&self) -> impl Iterator<Item = OptimizationHint> {
+        self.loh
+            .iter()
+            .copied()
+            .flat_map(|mut data| std::iter::from_fn(move || OptimizationHint::read(&mut data)))
     }
 
     /// The subsection holding a linker optimization hint's instructions,
@@ -302,11 +353,10 @@ impl ObjectFile {
             })
         };
         (is_code
-            && addrs.len() <= 3
             && addrs.iter().all(|a| a.is_multiple_of(4))
             && hi - lo <= 0xffff
             && hi + 4 <= isec.input_addr as u64 + isec.size as u64
-            && (self.subsections_via_symbols || !spans_symbol()))
+            && (self.subsections_via_symbols || !isec.has_offset_label() || !spans_symbol()))
         .then_some(id)
     }
 
@@ -373,8 +423,16 @@ impl ObjectFile {
                     }
                     ctx.isecs[kept].sect_idx(ctx)
                 }
-                None if msym.ty() == N_ABS => 0,
+                None if msym.ty() == N_ABS && crate::dead_strip::is_live_definition(ctx, sym) => 0,
+                None if msym.ty() == N_INDR && relocatable => 0,
                 None => continue,
+            };
+            // Resolved aliases take their target's kind. A -r link
+            // fills in unresolved N_INDR entries after string layout.
+            let n_type = if msym.ty() == N_INDR {
+                (n_type & !N_TYPE) | if sect == 0 { N_ABS } else { N_SECT }
+            } else {
+                n_type
             };
             let msym = if relocatable {
                 use crate::relocatable::{section_desc, sym_addr};
@@ -388,7 +446,7 @@ impl ObjectFile {
                     value: U64::new(sym_addr(ctx, sym_id)),
                 }
             } else {
-                MachSym { n_type: msym.ty(), ..local_msym(sect, 0) }
+                MachSym { n_type: n_type & N_TYPE, ..local_msym(sect, 0) }
             };
             let name = local_symbol_name(sym.name());
             out.push(LocalSymbol { name, msym, hidden, sym: Some(sym_id) });
@@ -486,7 +544,7 @@ pub(crate) fn add_placed_isec<E: Target>(
 ) -> u32 {
     let (file, shndx) = sect;
     ctx.isecs.push(InputSection {
-        offset: offset as u32,
+        offset: (offset as u32).into(),
         flags: InputSection::flags_placed(),
         ..InputSection::new(file, shndx, p2align, size as u32, &[])
     });
@@ -503,13 +561,13 @@ pub enum DataField {
 }
 
 /// A synthesized data record (an Objective-C one, or the table of
-/// bundle_hook), placed in the tail of the output section `sect`
-/// (mapped to its segment like an input section of that name) as the
-/// synthetic subsection `isec`.
+/// bundle_hook). The synthetic subsection `isec` takes the place of
+/// the input subsection it replaces, or goes in the tail of `sect`.
 #[derive(Debug)]
 pub struct DataBlob {
     pub sect: &'static [u8],
     pub isec: u32,
+    pub replaces: Option<u32>,
     pub fields: Vec<DataField>,
 }
 
@@ -557,13 +615,14 @@ pub fn data_blob_binds<E: Target>(ctx: &Context<E>) -> Vec<(u64, SymbolId)> {
     data_blob_fields(ctx).into_iter().filter_map(|(at, r)| Some((at, r.import(ctx)?))).collect()
 }
 
-/// Appends a synthesized record to the tail of __DATA,`sect` (a section
-/// with the given flags) and returns its subsection.
+/// Synthesizes a record in __DATA,`sect`, optionally replacing an
+/// input subsection, and returns the new subsection.
 pub(crate) fn add_data_blob<E: Target>(
     ctx: &mut Context<E>,
     sect: &'static [u8],
     flags: u32,
     fields: Vec<DataField>,
+    replaces: Option<u32>,
 ) -> u32 {
     let hdr = MachSection {
         sectname: bytes_to_name(sect),
@@ -573,8 +632,12 @@ pub(crate) fn add_data_blob<E: Target>(
         ..Default::default()
     };
     let (file, shndx) = add_synthetic_section(ctx, hdr);
-    let blob = DataBlob { sect, isec: 0, fields };
+    let blob = DataBlob { sect, isec: 0, replaces, fields };
     let isec = add_placed_isec(ctx, (file, shndx), 3, blob.size(), 0);
+    if let Some(old) = replaces {
+        ctx.isecs[old].kill();
+        ctx.isecs[old].replacement = isec;
+    }
     ctx.data_blobs.push(DataBlob { isec, ..blob });
     isec
 }
@@ -597,7 +660,7 @@ pub fn add_data_word<E: Target>(ctx: &mut Context<E>, size: u32) -> u32 {
     });
     let isec = (ctx.isecs.len() - 1) as u32;
     let fields = vec![DataField::Bytes(vec![0; size as usize])];
-    ctx.data_blobs.push(DataBlob { sect: b"__data", isec, fields });
+    ctx.data_blobs.push(DataBlob { sect: b"__data", isec, replaces: None, fields });
     isec
 }
 
@@ -751,29 +814,22 @@ macro_rules! subsec_lookups {
         ) -> Option<(usize, u64)> {
             let subsecs = &self.subsecs;
             let end = subsecs.partition_point(|&id| isecs[id as usize].input_addr as u64 <= addr);
-            symbol_subsec_before(isecs, &subsecs[..end], sect, addr)
+            let shndx = u32::from(sect).wrapping_sub(1);
+            // Skip empty sections that start at the same address.
+            let &id = subsecs[..end].iter().rev().find(|&&id| isecs[id as usize].shndx == shndx)?;
+            let id = id as usize;
+            Some((id, symbol_offset(&isecs[id], addr)?))
         }
     };
 }
 
-/// find_symbol_subsec's answer from `before`, the object's subsections
-/// that start at or before `addr`.
-fn symbol_subsec_before(
-    isecs: &[InputSection],
-    before: &[crate::input_sections::InputSectionId],
-    sect: u8,
-    addr: u64,
-) -> Option<(usize, u64)> {
-    let shndx = u32::from(sect).wrapping_sub(1);
-    // The nearest subsection of the section starting at or before
-    // `addr`; any in between belong to empty sections at that address.
-    let id = before.iter().rev().map(|&id| id as usize).find(|&id| isecs[id].shndx == shndx)?;
-    let isec = &isecs[id];
-    // A label may sit at a section's end, except in one of fixed-size
-    // records, where it names no record: ld-prime ignores it, and a
-    // relocation to it fails as one to an undefined symbol.
-    let end = isec.input_addr as u64 + isec.size as u64;
-    (addr < end || (addr == end && !isec.is_record())).then(|| (id, addr - isec.input_addr as u64))
+/// A label may sit at a section's end, except in one of fixed-size
+/// records, where it names no record and a relocation to it fails as
+/// one to an undefined symbol.
+fn symbol_offset(isec: &InputSection, addr: u64) -> Option<u64> {
+    let offset = addr - isec.input_addr as u64;
+    let size = isec.size as u64;
+    (offset < size || (offset == size && !isec.is_record())).then_some(offset)
 }
 
 /// A dynamic library, from a .tbd stub or a dylib binary.
@@ -1233,7 +1289,7 @@ pub(crate) fn standard_section_flags(segname: &[u8], sectname: &[u8]) -> Option<
 
 /// An object file parsed in isolation: all cross-references are local
 /// indices, so staging runs in parallel across files with no shared
-/// state; `integrate_object` rebases them into the global arenas.
+/// state. `integrate_objects` rebases them into the global arenas.
 /// `stage_object` builds it; the fields mean what ObjectFile's do.
 pub struct StagedObject {
     pub mf: &'static MappedFile,
@@ -1251,6 +1307,7 @@ pub struct StagedObject {
     /// here.
     pub isecs: Vec<InputSection>,
     pub relocs: Vec<crate::input_sections::Reloc>,
+    pub large_addends: Vec<i64>,
     /// Indices into `isecs`, sorted by input address.
     pub subsecs: Vec<crate::input_sections::InputSectionId>,
     /// Each MachSym's subsection, an index into `isecs`, or NONE (see
@@ -1260,11 +1317,15 @@ pub struct StagedObject {
     /// Index of the first external MachSym, if the table is partitioned
     /// locals-then-externals (see first_global_of).
     pub first_global: Option<u32>,
-    /// Each MachSym's name, interned at integration.
-    pub sym_names: Vec<&'static [u8]>,
-    /// xxh3 of each extern non-stab name (0 otherwise), computed here
-    /// so the serial intern path never hashes.
-    pub sym_hashes: Vec<u64>,
+    /// Number of slots to reserve for local symbols, including stabs.
+    num_locals: usize,
+    /// The symbol table's strings, borrowed until we read the names.
+    strtab: &'static [u8],
+    /// One slot per MachSym, filled directly by gather and rebase.
+    symbols: Vec<SymbolId>,
+    /// Each N_INDR's symbol index and target name. Its n_value is a
+    /// string table offset, not an index into the object's symbols.
+    aliases: Vec<(usize, &'static [u8])>,
     /// The object's unwind info: a record per function (from
     /// __compact_unwind, or made for a function that has only an FDE),
     /// and the CIEs and FDEs of its __eh_frame.
@@ -1276,29 +1337,24 @@ pub struct StagedObject {
     /// LC_DATA_IN_CODE entries: (file offset in the object, length,
     /// kind).
     pub dice: Vec<(u32, u16, u16)>,
-    /// LC_LINKER_OPTIMIZATION_HINT entries: (kind, instruction
-    /// addresses in the object's address space).
-    pub loh: Vec<(u8, Vec<u64>)>,
+    pub loh: Vec<&'static [u8]>,
 }
 
 /// The MachSym index ranges of an object's local (with stab) and external
 /// (defined and undefined) symbols. With a partitioned table these are
 /// the two halves; without one, both are the whole table and callers'
 /// per-entry filters still decide.
-macro_rules! symbol_ranges {
-    () => {
-        #[inline]
-        pub fn local_range(&self) -> std::ops::Range<usize> {
-            0..self.first_global.map_or(self.mach_syms.len(), |g| g as usize)
-        }
-        #[inline]
-        pub fn global_range(&self) -> std::ops::Range<usize> {
-            self.first_global.map_or(0, |g| g as usize)..self.mach_syms.len()
-        }
-    };
-}
 impl ObjectFile {
-    symbol_ranges!();
+    #[inline]
+    pub fn local_range(&self) -> std::ops::Range<usize> {
+        0..self.first_global.map_or(self.mach_syms.len(), |g| g as usize)
+    }
+
+    #[inline]
+    pub fn global_range(&self) -> std::ops::Range<usize> {
+        self.first_global.map_or(0, |g| g as usize)..self.mach_syms.len()
+    }
+
     subsec_lookups!();
 
     /// The subsection MachSym `i` is defined in, and its offset there,
@@ -1314,7 +1370,6 @@ impl ObjectFile {
     }
 }
 impl StagedObject {
-    symbol_ranges!();
     subsec_lookups!();
 }
 
@@ -1324,11 +1379,11 @@ impl StagedObject {
 /// An object's LC_DYSYMTAB names the local, external-defined and
 /// undefined runs; when they tile the table in that order (as ld64 and
 /// clang always lay it out) the split is free, and the passes that
-/// only want externals - resolution, weak-def coalescing, the intern
-/// batch - or only locals - the anonymous symbol slots, the local
-/// symtab - walk their half instead of testing every entry: mold's
-/// first_global. Without a usable LC_DYSYMTAB the table is scanned once
-/// and the split is used only if it really is partitioned.
+/// only want externals - resolution, weak-def coalescing - or only
+/// locals - the local symtab - walk their half instead of testing
+/// every entry, as in ELF's first_global. Without a usable LC_DYSYMTAB
+/// the table is scanned once and the split is used only if it really
+/// is partitioned.
 fn first_global_of(mach_syms: &[MachSym], dysym: Option<&DysymtabCommand>) -> Option<u32> {
     let n = mach_syms.len() as u32;
     if let Some(d) = dysym
@@ -1381,7 +1436,7 @@ struct LoadCommands {
     linker_options: Vec<Vec<Vec<u8>>>,
     platform_versions: Vec<PlatformVersion>,
     dice: Vec<(u32, u16, u16)>,
-    loh: Vec<(u8, Vec<u64>)>,
+    loh: Vec<&'static [u8]>,
 }
 
 impl LoadCommands {
@@ -1437,21 +1492,9 @@ impl LoadCommands {
                     }
                 }
                 LC_LINKER_OPTIMIZATION_HINT => {
-                    // A stream of ULEB128 triples-and-more: kind, argument
-                    // count, then that many instruction addresses.
                     let cmd = LinkEditDataCommand::parse(bytes);
-                    use mold_common::leb128::read_uleb;
-                    let mut payload = &data[cmd.dataoff.get() as usize
-                        ..(cmd.dataoff.get() + cmd.datasize.get()) as usize];
-                    while !payload.is_empty() {
-                        let kind = read_uleb(&mut payload);
-                        if kind == 0 {
-                            break;
-                        }
-                        let count = read_uleb(&mut payload);
-                        let addrs = (0..count).map(|_| read_uleb(&mut payload)).collect();
-                        cmds.loh.push((kind as u8, addrs));
-                    }
+                    let off = cmd.dataoff.get() as usize;
+                    cmds.loh.push(&data[off..off + cmd.datasize.get() as usize]);
                 }
                 _ => {}
             }
@@ -1503,16 +1546,14 @@ impl KeptFdes {
     }
 }
 
-/// Parses one object file without touching any linker state.
-/// `relocatable` is set for a -r link.
+/// Parses one object without touching linker state. The reader assigns
+/// priorities in input order after the workers have joined.
 pub fn stage_object<E: Target>(
     mf: &'static MappedFile,
-    alive: bool,
-    hidden: bool,
-    priority: u32,
-    relocatable: bool,
-    kept_fdes: KeptFdes,
+    args: &crate::cmdline::Args,
 ) -> StagedObject {
+    let relocatable = args.relocatable;
+    let kept_fdes = KeptFdes::of(args);
     let data = mf.data();
     let hdr = MachHeader::parse(data);
 
@@ -1550,21 +1591,24 @@ pub fn stage_object<E: Target>(
 
     let mut obj = StagedObject {
         mf,
-        alive,
-        hidden,
-        priority,
+        alive: true,
+        hidden: false,
+        priority: 0,
         sect_hdrs,
         linker_options: cmds.linker_options,
         platform_versions: cmds.platform_versions,
         subsections_via_symbols: hdr.flags.get() & MH_SUBSECTIONS_VIA_SYMBOLS != 0,
         isecs: Vec::new(),
         relocs: Vec::new(),
+        large_addends: Vec::new(),
         subsecs: Vec::new(),
         sym_subsecs: Vec::new(),
         mach_syms,
         first_global,
-        sym_names: Vec::new(),
-        sym_hashes: Vec::new(),
+        num_locals: 0,
+        strtab,
+        symbols: Vec::new(),
+        aliases: Vec::new(),
         unwind: Vec::new(),
         cies: Vec::new(),
         fdes: Vec::new(),
@@ -1578,11 +1622,10 @@ pub fn stage_object<E: Target>(
     obj.demote_unnamed_subsec_names();
     obj.demote_thread_local_zerofill_names();
     let sect_isecs = obj.initialize_sections(&bare, relocatable);
-    obj.read_symbol_names(strtab);
     obj.read_relocations::<E>(&bare, &sect_isecs);
     obj.check_init_pointers();
     obj.parse_unwind_info::<E>(kept_fdes);
-    obj.find_symbol_subsecs();
+    obj.find_symbol_subsecs(&sect_isecs);
     obj
 }
 
@@ -1764,11 +1807,19 @@ impl StagedObject {
         bare: &[bool],
         sect_isecs: &[std::ops::Range<usize>],
     ) {
-        let sect_hdrs = self.sect_hdrs;
-        for (i, sect) in sect_hdrs.iter().enumerate() {
-            if sect_isecs[i].is_empty() || sect.nreloc.get() == 0 {
-                continue;
-            }
+        let sections = self
+            .sect_hdrs
+            .iter()
+            .enumerate()
+            .filter(|(i, sect)| !sect_isecs[*i].is_empty() && sect.nreloc.get() != 0);
+
+        // Reserve once for the whole object. The input count is an
+        // upper bound because arm64 folds ADDEND into the next record.
+        let data = self.mf.data();
+        let n = sections.clone().map(|(_, sect)| sect.relocs(data).len()).sum();
+        self.relocs.reserve_exact(n);
+
+        for (i, sect) in sections {
             let mut rels = self.read_section_relocs::<E>(i);
             for rel in &rels {
                 self.check_reloc_target(rel, bare);
@@ -1782,9 +1833,10 @@ impl StagedObject {
 
             for rel in &mut rels {
                 if let RelocTarget::Section(sect_pos) = rel.target() {
-                    let (isec, offset) = self.section_target(sect_pos, rel.addend, sect_isecs);
+                    let addend = rel.addend_from(&self.large_addends);
+                    let (isec, offset) = self.section_target(sect_pos, addend, sect_isecs);
                     rel.set_target(RelocTarget::Section(isec as u32));
-                    rel.addend = offset as i64;
+                    rel.set_addend(offset as i64, &mut self.large_addends);
                 }
             }
 
@@ -1806,11 +1858,18 @@ impl StagedObject {
     }
 
     /// Reads the relocations of section `i`.
-    fn read_section_relocs<E: Target>(&self, i: usize) -> Vec<crate::input_sections::Reloc> {
+    fn read_section_relocs<E: Target>(&mut self, i: usize) -> Vec<crate::input_sections::Reloc> {
         let sect = &self.sect_hdrs[i];
         let data = self.mf.data();
         let contents = &data[sect.offset.get() as usize..][..sect.size.get() as usize];
-        E::read_relocs(&self.mf.name, self.sect_hdrs, sect, contents, sect.relocs(data))
+        E::read_relocs(
+            &self.mf.name,
+            self.sect_hdrs,
+            sect,
+            contents,
+            sect.relocs(data),
+            &mut self.large_addends,
+        )
     }
 
     /// Fails the link on a relocation to a section the link drops for
@@ -1865,44 +1924,55 @@ impl StagedObject {
     /// mold's resolve_symbol takes it), but a Mach-O symbol names a
     /// section that symbols split into subsections, and its own one
     /// takes a search (see find_symbol_subsec).
-    fn find_symbol_subsecs(&mut self) {
-        // The subsections' addresses in a row of their own, which the
-        // searches go through rather than the subsections themselves.
-        let addrs: Vec<u32> =
-            self.subsecs.iter().map(|&id| self.isecs[id as usize].input_addr).collect();
-        self.sym_subsecs = (self.mach_syms.iter())
-            .map(|msym| {
-                if msym.is_stab() || msym.ty() != N_SECT {
-                    return crate::symbol::NONE;
-                }
-                let end = addrs.partition_point(|&a| a as u64 <= msym.value.get());
-                let before = &self.subsecs[..end];
-                symbol_subsec_before(&self.isecs, before, msym.sect, msym.value.get())
-                    .map_or(crate::symbol::NONE, |(id, _)| id as u32)
-            })
-            .collect();
+    fn find_symbol_subsecs(&mut self, sect_isecs: &[std::ops::Range<usize>]) {
+        // Search only within the symbol's section. In particular, a
+        // discarded section has an empty range, so each of its labels
+        // takes constant time even in an object with many subsections.
+        let addrs: Vec<u32> = self.isecs.iter().map(|s| s.input_addr).collect();
+        let mut find = |msym: &MachSym| -> Option<u32> {
+            if msym.is_stab() || msym.ty() != N_SECT {
+                return None;
+            }
+            let range = sect_isecs.get(usize::from(msym.sect).wrapping_sub(1))?;
+            let addr = msym.value.get();
+            let n = addrs[range.clone()].partition_point(|&a| a as u64 <= addr);
+            let id = range.start + n.checked_sub(1)?;
+            if symbol_offset(&self.isecs[id], addr)? != 0 {
+                self.isecs[id].mark_offset_label();
+            }
+            Some(id as u32)
+        };
+        self.sym_subsecs =
+            self.mach_syms.iter().map(|s| find(s).unwrap_or(crate::symbol::NONE)).collect();
     }
 
-    /// Records each symbol's name, and for an external symbol the hash
-    /// its name is interned by; the interning itself happens at
-    /// integration, in one batch for all objects.
-    fn read_symbol_names(&mut self, strtab: &'static [u8]) {
-        self.sym_names = self.mach_syms.iter().map(|msym| symbol_name(strtab, msym)).collect();
-        self.sym_hashes = self
-            .mach_syms
-            .iter()
-            .zip(&self.sym_names)
-            .map(|(msym, name)| {
-                if !msym.is_stab() && msym.is_extern() { crate::symbol::hash_key(name) } else { 0 }
-            })
-            .collect();
+    /// Record global names in the index. Read the local names when
+    /// initializing their symbols, once the file has a range of IDs.
+    pub fn register_global_symbols<'a>(&'a mut self, bins: &mut Bins<&'a mut SymbolId>) -> usize {
+        self.symbols = vec![crate::symbol::NONE; self.mach_syms.len()];
+        for (i, (msym, slot)) in self.mach_syms.iter().zip(&mut self.symbols).enumerate() {
+            if msym.is_stab() || !msym.is_extern() {
+                self.num_locals += 1;
+            } else {
+                bins.record(symbol_name(self.strtab, msym), slot);
+            }
+            if msym.ty() == N_INDR && !msym.is_stab() {
+                let target = string_at(self.strtab, msym.value.get() as usize);
+                if target.is_empty() {
+                    let name = symbol_name(self.strtab, msym);
+                    fatal!("{}: invalid target of alias {}", self.mf.name.display(), display(name));
+                }
+                self.aliases.push((i, target));
+            }
+        }
+        self.num_locals
     }
 
     /// ld-prime warns of some sections of every object it parses -
     /// archive members the link doesn't use included: it drops each
     /// __LD section it doesn't know, and aligns the constants of a
     /// __DATA,__cfstring to a pointer whatever the section says.
-    /// Staging runs in parallel, so reader::load_pending asks each
+    /// Staging runs in parallel, so reader::load_objects asks each
     /// object for the diagnostics after it, in input order.
     pub fn warn_about_sections(&self) {
         for (i, hdr) in self.sect_hdrs.iter().enumerate() {
@@ -2038,18 +2108,19 @@ fn literal_split_points(sect: &MachSection, data: &[u8]) -> Vec<u64> {
 }
 
 impl StagedObject {
-    /// Rebases the object's local indices to the global arenas, where
-    /// it is object `obj_idx` and its subsections, CIEs and FDEs start at
-    /// the given bases. `syms` maps its MachSyms to symbols, for the
-    /// personality functions its unwind info names by MachSym index.
-    fn rebase(
-        &mut self,
-        obj_idx: usize,
-        isec_base: usize,
-        cie_base: usize,
-        fde_base: usize,
-        syms: &[crate::symbol::SymbolId],
-    ) {
+    /// Rebases the object's local indices to the global arenas. Gather
+    /// filled the global slots. Assign the remaining slots consecutive
+    /// IDs in the object's range of local symbols, including stabs.
+    fn rebase(&mut self, obj_idx: usize, base: &ArenaBases, locals: &mut [MaybeUninit<Symbol>]) {
+        let ArenaBases { isec: isec_base, cie: cie_base, fde: fde_base, .. } = *base;
+        let mut ids =
+            self.symbols.iter_mut().enumerate().filter(|(_, id)| **id == crate::symbol::NONE);
+        for (i, slot) in locals.iter_mut().enumerate() {
+            let (idx, id) = ids.next().unwrap();
+            *id = (base.locals + i) as SymbolId;
+            slot.write(Symbol::new(symbol_name(self.strtab, &self.mach_syms[idx])));
+        }
+        let syms = &self.symbols;
         for isec in &mut self.isecs {
             isec.file = obj_idx as u32;
         }
@@ -2098,7 +2169,10 @@ impl StagedObject {
     /// The object file a rebased staged object becomes, once its
     /// subsections, unwind records, CIEs and FDEs have moved to the
     /// global arenas.
-    fn into_object_file(self, symbols: Vec<crate::symbol::SymbolId>) -> ObjectFile {
+    fn into_object_file(self, table: &mut SymbolTable) -> ObjectFile {
+        let symbols = self.symbols;
+        let aliases =
+            self.aliases.into_iter().map(|(i, name)| (symbols[i], table.intern(name))).collect();
         ObjectFile {
             mf: self.mf,
             is_reachable: self.alive,
@@ -2110,6 +2184,7 @@ impl StagedObject {
             subsections_via_symbols: self.subsections_via_symbols,
             sect_hdrs: std::borrow::Cow::Borrowed(self.sect_hdrs),
             relocs: self.relocs,
+            large_addends: self.large_addends,
             subsecs: self.subsecs,
             sym_subsecs: self.sym_subsecs,
             objc_image_info: self.objc_image_info,
@@ -2117,19 +2192,15 @@ impl StagedObject {
             mach_syms: self.mach_syms,
             first_global: self.first_global,
             symbols,
-            lto_module: None,
-            lto_output: false,
+            aliases,
+            origin: ObjectOrigin::Regular,
             dice: self.dice,
             loh: self.loh,
         }
     }
 }
 
-/// Where a staged object of a batch goes in the global arenas: the
-/// first of its subsections, CIEs, FDEs, unwind records and local
-/// symbols there, and the first of its globals' ids among those
-/// interned for the batch. Prefix sums over the batch (see
-/// integrate_objects).
+/// Each staged object's starting positions in the global arenas.
 #[derive(Clone, Copy)]
 struct ArenaBases {
     isec: usize,
@@ -2137,36 +2208,9 @@ struct ArenaBases {
     fde: usize,
     unwind: usize,
     locals: usize,
-    ids: usize,
 }
 
 impl StagedObject {
-    /// How many local symbols (stabs included) the object has.
-    fn num_locals(&self) -> usize {
-        self.first_global.map_or_else(
-            || self.mach_syms.iter().filter(|n| n.is_stab() || !n.is_extern()).count(),
-            |g| g as usize,
-        )
-    }
-
-    /// The symbol of each of the object's MachSyms: its locals' are the
-    /// slots from `first_local` on, its globals' the `ids` interned for
-    /// them, in order.
-    fn symbol_ids(&self, first_local: usize, ids: &[SymbolId]) -> Vec<SymbolId> {
-        let mut syms = Vec::with_capacity(self.mach_syms.len());
-        let mut next_local = first_local as u32;
-        let mut ids = ids.iter();
-        for msym in self.mach_syms.iter() {
-            if msym.is_stab() || !msym.is_extern() {
-                syms.push(next_local);
-                next_local += 1;
-            } else {
-                syms.push(*ids.next().unwrap());
-            }
-        }
-        syms
-    }
-
     /// Hands each subsection its run of the unwind records (see
     /// group_unwind_records), which start at `base` in the global arena.
     fn set_unwind_ranges(&mut self, base: usize) {
@@ -2248,32 +2292,23 @@ pub(crate) fn redirect_symbols_to_replacements<E: Target>(ctx: &mut Context<E>) 
     });
 }
 
-/// Each staged object's place in the global arenas, after what they
-/// hold already, for objects with `num_locals` local symbols and
-/// `counts` globals each.
-fn arena_bases<E: Target>(
-    ctx: &Context<E>,
-    staged: &[StagedObject],
-    num_locals: &[usize],
-    counts: &[usize],
-) -> Vec<ArenaBases> {
+/// Each staged object's place in the global arenas.
+fn arena_bases<E: Target>(ctx: &Context<E>, staged: &[StagedObject]) -> Vec<ArenaBases> {
     let mut next = ArenaBases {
         isec: ctx.isecs.len(),
         cie: ctx.cies.len(),
         fde: ctx.fdes.len(),
         unwind: ctx.unwind_records.len(),
         locals: ctx.symbols.syms.len(),
-        ids: 0,
     };
     let mut bases = Vec::with_capacity(staged.len());
-    for ((st, &nlocals), &nids) in staged.iter().zip(num_locals).zip(counts) {
+    for st in staged {
         bases.push(next);
         next.isec += st.isecs.len();
         next.cie += st.cies.len();
         next.fde += st.fdes.len();
         next.unwind += st.unwind.len();
-        next.locals += nlocals;
-        next.ids += nids;
+        next.locals += st.num_locals;
     }
     bases
 }
@@ -2282,53 +2317,21 @@ fn arena_bases<E: Target>(
 /// object's arena positions come from prefix sums over the batch (see
 /// arena_bases), so the rebasing of indices - the actual work - runs on
 /// all cores, and so does moving the rebased vectors into the global
-/// arenas. `ids` are the symbols interned for the batch's globals,
-/// `counts[i]` of them object i's. Subsections, unwind records, CIEs
-/// and FDEs end up where integrate_object, one object at a time, would
-/// put them.
-pub fn integrate_objects<E: Target>(
-    ctx: &mut Context<E>,
-    mut staged: Vec<StagedObject>,
-    ids: Vec<SymbolId>,
-    counts: Vec<usize>,
-) {
-    // Counting an object's locals scans its MachSyms, so on a debug link
-    // (millions of MachSyms) it runs in parallel; the prefix sums
-    // themselves are a cheap serial walk.
-    let num_locals: Vec<usize> = staged.par_iter().map(StagedObject::num_locals).collect();
-    let bases = arena_bases(ctx, &staged, &num_locals, &counts);
+/// arenas.
+pub fn integrate_objects<E: Target>(ctx: &mut Context<E>, mut staged: Vec<StagedObject>) {
+    let bases = arena_bases(ctx, &staged);
     let obj_base = ctx.objs.len();
-
-    // The rebasing, in parallel. Each object's MachSyms map to symbols
-    // first: its locals to the slots its prefix sum reserved (they are
-    // initialized below), its globals to the ids interned for the batch.
-    let syms_of: Vec<Vec<SymbolId>> = (staged.par_iter_mut().zip(&bases).enumerate())
-        .map(|(i, (st, base))| {
-            let syms = st.symbol_ids(base.locals, &ids[base.ids..]);
-            st.set_unwind_ranges(base.unwind);
-            st.rebase(obj_base + i, base.isec, base.cie, base.fde, &syms);
-            syms
-        })
-        .collect();
-
-    // Local symbols initialize in parallel into pre-reserved disjoint
-    // ranges - mold's ParallelSymbolAllocator contract: the arena is
-    // sized up front, each object owns the exclusive range its prefix
-    // sum assigned, and init writes every slot in it.
     let syms = &mut ctx.symbols.syms;
     let old_len = syms.len();
-    let slots = spare_ranges(syms, &num_locals);
-    staged.par_iter().zip(slots).for_each(|(st, slots)| {
-        let r = st.local_range();
-        let locals = (st.mach_syms[r.clone()].iter().zip(&st.sym_names[r]))
-            .filter(|(msym, _)| msym.is_stab() || !msym.is_extern());
-        for (slot, (_, name)) in slots.iter_mut().zip(locals) {
-            slot.write(crate::symbol::Symbol::new(name));
-        }
+    let counts: Vec<_> = staged.iter().map(|st| st.num_locals).collect();
+    let locals = spare_ranges(syms, &counts);
+    (&mut staged, &bases, locals).into_par_iter().enumerate().for_each(|(i, (st, base, slots))| {
+        st.set_unwind_ranges(base.unwind);
+        st.rebase(obj_base + i, base, slots);
     });
-    // SAFETY: the loop above initialized every slot spare_ranges handed
-    // out, each object its own range.
-    unsafe { syms.set_len(old_len + num_locals.iter().sum::<usize>()) };
+    // SAFETY: rebase initializes every slot in the disjoint range
+    // assigned to each object. All the workers have joined.
+    unsafe { syms.set_len(old_len + counts.iter().sum::<usize>()) };
 
     // Each object's staged vectors move into the arenas at the ranges
     // the prefix sums assigned, the same way, so hundreds of megabytes
@@ -2341,8 +2344,8 @@ pub fn integrate_objects<E: Target>(
     append_in_parallel(&mut ctx.cies, staged.iter_mut().map(|st| std::mem::take(&mut st.cies)));
     append_in_parallel(&mut ctx.fdes, staged.iter_mut().map(|st| std::mem::take(&mut st.fdes)));
 
-    for (st, syms) in staged.into_iter().zip(syms_of) {
-        ctx.objs.push(st.into_object_file(syms));
+    for st in staged {
+        ctx.objs.push(st.into_object_file(&mut ctx.symbols));
     }
 }
 
@@ -2353,7 +2356,7 @@ pub fn integrate_objects<E: Target>(
 /// take by copying themselves whole (the 57 MB of symbols and 82 MB of
 /// subsections of ASan iTerm2, 10 ms). The room left over costs address
 /// space until it is written.
-pub fn reserve_arena<T>(v: &mut Vec<T>, additional: usize) {
+pub(crate) fn reserve_arena<T>(v: &mut Vec<T>, additional: usize) {
     if v.capacity() - v.len() < additional {
         v.reserve_exact(additional + (v.len() + additional) / 8);
     }
@@ -2362,7 +2365,10 @@ pub fn reserve_arena<T>(v: &mut Vec<T>, additional: usize) {
 /// Reserves room in an arena `v` for runs of `lens` elements after its
 /// own and returns them, uninitialized, for the caller to fill in
 /// parallel.
-fn spare_ranges<'a, T>(v: &'a mut Vec<T>, lens: &[usize]) -> Vec<&'a mut [MaybeUninit<T>]> {
+pub(crate) fn spare_ranges<'a, T>(
+    v: &'a mut Vec<T>,
+    lens: &[usize],
+) -> Vec<&'a mut [MaybeUninit<T>]> {
     reserve_arena(v, lens.iter().sum());
     let mut spare = v.spare_capacity_mut();
     let mut ranges = Vec::with_capacity(lens.len());
@@ -2375,7 +2381,7 @@ fn spare_ranges<'a, T>(v: &'a mut Vec<T>, lens: &[usize]) -> Vec<&'a mut [MaybeU
 }
 
 /// Appends `parts` to `v`, in order, moving the parts in parallel.
-fn append_in_parallel<T: Send>(v: &mut Vec<T>, parts: impl Iterator<Item = Vec<T>>) {
+pub(crate) fn append_in_parallel<T: Send>(v: &mut Vec<T>, parts: impl Iterator<Item = Vec<T>>) {
     let parts: Vec<Vec<T>> = parts.collect();
     let lens: Vec<usize> = parts.iter().map(Vec::len).collect();
     let old_len = v.len();
@@ -2389,43 +2395,15 @@ fn append_in_parallel<T: Send>(v: &mut Vec<T>, parts: impl Iterator<Item = Vec<T
     unsafe { v.set_len(old_len + lens.iter().sum::<usize>()) };
 }
 
-/// Appends a staged object to the global arenas, rebasing its local
-/// indices and interning its symbol names: integrate_objects for a
-/// batch of one, done serially.
-fn integrate_object<E: Target>(ctx: &mut Context<E>, mut staged: StagedObject) -> usize {
-    let obj_idx = ctx.objs.len();
-    let syms: Vec<SymbolId> = (staged.mach_syms.iter().zip(&staged.sym_names))
-        .map(|(msym, name)| {
-            if msym.is_stab() || !msym.is_extern() {
-                ctx.symbols.add_local(name)
-            } else {
-                ctx.symbols.intern(name)
-            }
-        })
-        .collect();
-    staged.set_unwind_ranges(ctx.unwind_records.len());
-    staged.rebase(obj_idx, ctx.isecs.len(), ctx.cies.len(), ctx.fdes.len(), &syms);
-    ctx.isecs.append(&mut staged.isecs);
-    ctx.unwind_records.append(&mut staged.unwind);
-    ctx.cies.append(&mut staged.cies);
-    ctx.fdes.append(&mut staged.fdes);
-    ctx.objs.push(staged.into_object_file(syms));
-    obj_idx
-}
-
-/// Parses one object and adds it to the link immediately, as a live one.
-pub fn parse_object<E: Target>(ctx: &mut Context<E>, mf: &'static MappedFile) -> usize {
-    let priority = ctx.next_priority();
-    let kept_fdes = KeptFdes::of(&ctx.args);
-    let staged = stage_object::<E>(mf, true, false, priority, ctx.args.relocatable, kept_fdes);
-    integrate_object(ctx, staged)
+fn symbol_name(strtab: &'static [u8], msym: &MachSym) -> &'static [u8] {
+    string_at(strtab, msym.stroff.get() as usize)
 }
 
 /// Extracts one NUL-terminated name from a string table: its bytes, any
 /// but NUL, as ld-prime takes a symbol name, UTF-8 or not. The NUL scan
 /// goes through memchr, which is vectorized.
-fn symbol_name(strtab: &'static [u8], msym: &MachSym) -> &'static [u8] {
-    let rest = strtab.get(msym.stroff.get() as usize..).unwrap_or_default();
+fn string_at(strtab: &[u8], offset: usize) -> &[u8] {
+    let rest = strtab.get(offset..).unwrap_or_default();
     memchr::memchr(0, rest).map_or(rest, |len| &rest[..len])
 }
 
@@ -2504,6 +2482,7 @@ impl StagedObject {
         for r in rels {
             let field = r.offset as usize % ENTRY_SIZE;
             let rec = &mut records[r.offset as usize / ENTRY_SIZE];
+            let addend = r.addend_from(&self.large_addends);
             // The address a pointer field refers to, and the section
             // (1-based, as MachSyms count) it is in. For an extern
             // reference the target is this object's own definition,
@@ -2512,11 +2491,11 @@ impl StagedObject {
                 RelocTarget::Sym(sym) => {
                     let msym = &self.mach_syms[sym as usize];
                     let sect_idx = if msym.ty() == N_SECT { msym.sect } else { 0 };
-                    (sect_idx, msym.value.get().wrapping_add_signed(r.addend))
+                    (sect_idx, msym.value.get().wrapping_add_signed(addend))
                 }
                 RelocTarget::Section(sect) => {
                     let addr = self.sect_hdrs[sect as usize].addr;
-                    (sect as u8 + 1, addr.get().wrapping_add_signed(r.addend))
+                    (sect as u8 + 1, addr.get().wrapping_add_signed(addend))
                 }
             };
 
@@ -2997,15 +2976,8 @@ fn parse_cie_augmentation(data: &[u8], file_name: &Path) -> (u8, Option<u8>, Opt
 /// nobody references by symbol (iTerm2's libiTerm2SharedARC.a members
 /// exported from the app's debug dylib) is only linked by this rule.
 /// An __objc_imageinfo alone does not qualify.
-pub fn has_objc_sections(mf: &MappedFile) -> bool {
-    let data = mf.data();
-    if data.len() < size_of::<MachHeader>() {
-        return false;
-    }
-    if MachHeader::parse(data).magic.get() != MH_MAGIC_64 {
-        return false;
-    }
-    section_headers(data).any(|sect| {
+pub fn has_objc_sections(sections: &[MachSection]) -> bool {
+    sections.iter().any(|sect| {
         matches!(
             sect.sectname(),
             b"__objc_classlist" | b"__objc_catlist" | b"__objc_nlclslist" | b"__objc_nlcatlist"
@@ -4078,10 +4050,10 @@ impl ObjectFile {
         }
         let is_weak = msym.desc.get() & N_WEAK_DEF != 0;
         let class: u64 = match msym.ty() {
-            N_SECT | N_ABS if self.is_reachable && !is_weak => 0,
-            N_SECT | N_ABS if self.is_reachable => 1,
-            N_SECT | N_ABS if !is_weak => 2,
-            N_SECT | N_ABS => 3,
+            N_SECT | N_ABS | N_INDR if self.is_reachable && !is_weak => 0,
+            N_SECT | N_ABS | N_INDR if self.is_reachable => 1,
+            N_SECT | N_ABS | N_INDR if !is_weak => 2,
+            N_SECT | N_ABS | N_INDR => 3,
             N_UNDF if msym.is_common() && self.is_reachable => 4,
             N_UNDF if msym.is_common() => 5,
             _ => return None,
@@ -4141,10 +4113,11 @@ impl ObjectFile {
 
         let file = FileId::Obj(obj_idx as u32);
         match msym.ty() {
-            N_ABS => {
+            N_ABS | N_INDR => {
                 sym.set_file(file);
                 sym.set_input_section(None);
-                sym.value = msym.value.get();
+                // An alias gets its address once its target is known.
+                sym.value = if msym.ty() == N_ABS { msym.value.get() } else { 0 };
             }
             N_SECT => {
                 let Some((isec, off)) = self.symbol_subsec(isecs, i) else {
@@ -4188,9 +4161,13 @@ impl ObjectFile {
         use std::sync::atomic::Ordering;
         for i in self.global_range() {
             let sym_id = self.symbols[i];
-            let rank = self.definition_rank(isecs, i, autolink_priority);
-            if let Some(rank) = rank {
-                best[sym_id as usize].fetch_min(rank, Ordering::Relaxed);
+            // As for ELF COMDATs, most copies of a weak definition
+            // lose. Keep the cache line shared when the rank is worse.
+            if let Some(rank) = self.definition_rank(isecs, i, autolink_priority) {
+                let slot = &best[sym_id as usize];
+                if rank < slot.load(Ordering::Relaxed) {
+                    slot.fetch_min(rank, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -4239,7 +4216,11 @@ impl ObjectFile {
             // passes::claim_locals).
             let sym = unsafe { syms.get(self.symbols[i]) };
             let file = FileId::Obj(obj_idx as u32);
+            sym.set_no_dead_strip(
+                msym.desc.get() & (N_NO_DEAD_STRIP | REFERENCED_DYNAMICALLY) != 0,
+            );
             match msym.ty() {
+                N_INDR => sym.set_file(file),
                 N_ABS => {
                     sym.set_file(file);
                     sym.set_input_section(None);
@@ -4250,9 +4231,6 @@ impl ObjectFile {
                         sym.set_file(file);
                         sym.set_input_section(Some(isec as u32));
                         sym.value = off;
-                        sym.set_no_dead_strip(
-                            msym.desc.get() & (N_NO_DEAD_STRIP | REFERENCED_DYNAMICALLY) != 0,
-                        );
                         sym.set_alt_entry(msym.desc.get() & N_ALT_ENTRY != 0);
                     }
                 }
@@ -4263,24 +4241,15 @@ impl ObjectFile {
 
     /// The subsections of this object, object `obj_idx`, that hold a
     /// losing copy of a weak definition, each with the winning copy's
-    /// subsection, in MachSym order. The definition must be at the same
-    /// offset in both copies, and the losing subsection hold no other
-    /// symbol: an object without subsections-via-symbols has one
-    /// subsection per section, and folding it away would take every
-    /// other symbol's bytes with it. ld64 splits at symbols regardless;
-    /// we keep such a copy.
-    pub fn weak_def_losers<E: Target>(
-        &self,
-        ctx: &Context<E>,
-        obj_idx: usize,
-    ) -> Vec<(usize, usize)> {
+    /// subsection, in MachSym order. Both definitions must start their
+    /// subsections. Keep the losing copy if another label needs its
+    /// bytes, including one marking the end of an array in an object
+    /// without subsections-via-symbols.
+    pub fn weak_def_losers<E: Target>(&self, ctx: &Context<E>, obj_idx: usize) -> Vec<(u32, u32)> {
         let mut out = Vec::new();
         if !self.is_reachable {
             return out;
         }
-        // The addresses of the object's symbols, sorted, once there is a
-        // losing copy to check.
-        let mut values: Option<Vec<u64>> = None;
         for i in self.global_range() {
             let (msym, sym_id) = (&self.mach_syms[i], self.symbols[i]);
             if !msym.is_weak_def() {
@@ -4288,29 +4257,16 @@ impl ObjectFile {
             }
             let sym = &ctx.symbols[sym_id];
             let Some(FileId::Obj(owner)) = sym.file() else { continue };
-            if owner as usize == obj_idx {
+            if owner as usize == obj_idx && !sym.is_command_line_alias() {
                 continue;
             }
             let Some(winner) = sym.input_section() else { continue };
-            let Some((loser, off)) = self.symbol_subsec(&ctx.isecs, i) else { continue };
-            if off != sym.value {
-                continue;
-            }
-            let values = values.get_or_insert_with(|| {
-                let mut v: Vec<u64> = (self.mach_syms.iter())
-                    .filter(|n| !n.is_stab() && n.ty() == N_SECT)
-                    .map(|n| n.value.get())
-                    .collect();
-                v.sort_unstable();
-                v.dedup();
-                v
-            });
-            let l = &ctx.isecs[loser];
-            let (start, end) = (l.input_addr as u64, l.input_addr as u64 + l.size as u64);
-            let lo = values.partition_point(|&v| v < start);
-            let hi = values.partition_point(|&v| v < end);
-            if values[lo..hi].iter().all(|&v| v == msym.value.get()) {
-                out.push((loser, winner as usize));
+            let loser = self.sym_subsecs[i];
+            if loser != crate::symbol::NONE
+                && sym.value == 0
+                && !ctx.isecs[loser].has_offset_label()
+            {
+                out.push((loser, winner));
             }
         }
         out

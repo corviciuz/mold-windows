@@ -15,6 +15,7 @@ use mold_common::mem::leak_bytes;
 use mold_common::output_file::OutputFile;
 use mold_common::parallel::stable_partition;
 use mold_common::perf::Counter;
+use mold_common::symbol_map::Bins;
 use mold_common::tar::TarWriter;
 use mold_common::worker_local::WorkerLocal;
 use mold_common::{error, fatal, out, warn};
@@ -38,14 +39,14 @@ use crate::cmdline::{
 use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::{
-    FileId, FileList, ObjId, ObjectFile, ObjectOrigin, SymbolEditor, SymbolResolver,
-    resolved_symbol_rank, symbol_resolution_rank,
+    FileId, FileList, ObjId, ObjectFile, ObjectOrigin, SymbolResolver, resolved_symbol_rank,
+    symbol_resolution_rank,
 };
 use crate::input_sections::{InputSection, InputSectionId, SectionRef};
 use crate::linker_script::{VersionPattern, has_wildcard};
 use crate::symbol::{
-    Bins, NEEDS_CANONICAL, NEEDS_GOT, NEEDS_GOTTP, NEEDS_PLT, NEEDS_PPC_OPD, NEEDS_TLSDESC,
-    NEEDS_TLSGD, Symbol, SymbolId, is_c_identifier,
+    NEEDS_CANONICAL, NEEDS_GOT, NEEDS_GOTTP, NEEDS_PLT, NEEDS_PPC_OPD, NEEDS_TLSDESC, NEEDS_TLSGD,
+    Symbol, SymbolId, is_c_identifier,
 };
 
 pub fn apply_exclude_libs<E: Target>(ctx: &mut Context<E>) {
@@ -453,7 +454,7 @@ pub fn gather_symbols<E: Target>(ctx: &mut Context<E>) {
     // Each hash shard is populated by one thread and writes directly to the
     // stable slots recorded while files were parsed, so no synchronization
     // or final scatter pass is needed.
-    symbols.gather_symbol_slots(&bins, additional_capacity);
+    symbols.gather_symbol_slots(bins, additional_capacity);
 }
 
 fn current_rank<E: Target>(ctx: &Context<E>, sym: &Symbol) -> u64 {
@@ -471,7 +472,7 @@ fn current_rank<E: Target>(ctx: &Context<E>, sym: &Symbol) -> u64 {
 fn resolve_symbols_pass<E: Target>(ctx: &mut Context<E>, files: &[FileId], only_reachable: bool) {
     let _t = ctx.timer("resolve_symbols_pass");
     let Context { objs, dsos, symbols, default_version, .. } = ctx;
-    let resolver = SymbolResolver::new(symbols.as_mut_slice(), objs, dsos, *default_version);
+    let resolver = SymbolResolver::new(symbols, objs, dsos, *default_version);
     files.par_iter().for_each(|&id| match id {
         FileId::Obj(id) => {
             let file = &objs[id.index()];
@@ -504,7 +505,7 @@ fn resolve_symbols_pass<E: Target>(ctx: &mut Context<E>, files: &[FileId], only_
 fn resolve_skip_dso_symbols_pass<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("resolve_symbols_pass");
     let Context { objs, dsos, symbols, default_version, .. } = ctx;
-    let resolver = SymbolResolver::new(symbols.as_mut_slice(), objs, dsos, *default_version);
+    let resolver = SymbolResolver::new(symbols, objs, dsos, *default_version);
     objs.par_iter().for_each(|file| {
         file.resolve_skip_dso_symbols(&resolver, file.id());
     });
@@ -523,72 +524,25 @@ fn parse_input_sections<E: Target>(ctx: &mut Context<E>) {
     // Ordinary global signatures already refer to the files' symbols; record
     // the other signatures for interning while each file's metadata is hot.
     let t = ctx.timer("read_section_metadata");
-    let (bins, pending): (Vec<_>, Vec<_>) = {
-        let Context { objs, symbols, .. } = ctx;
-        // Reuse each worker's buffers across jobs, locking once per file.
-        let work = WorkerLocal::new(|| (Bins::new(), Vec::new()));
-        objs.par_iter_mut().for_each(|file| {
-            let mut local = work.get();
-            let (bins, pending) = &mut *local;
-            if file.base.is_reachable() {
-                if file.base.mf.is_some() && !file.is_lto_input() && !file.sections_parsed {
-                    file.read_section_metadata();
-                }
-                let priority = file.base.priority;
-                let is_lto_output = file.origin == ObjectOrigin::LtoOutput;
-                for group in &mut file.comdat_groups {
-                    if group.signature() != SymbolId::DISCARDED_COMDAT {
-                        let sym = &symbols[group.signature()];
-                        // A group claimed by an IR file belongs to the LTO result, so only an
-                        // LTO-generated file may own it. LLVM keeps claimed groups in its output;
-                        // GCC emits their contents without a group, so no file owns them.
-                        if !sym.comdat_claimed_by_ir() || is_lto_output {
-                            sym.record_comdat_owner(priority);
-                        }
-                    }
-                }
-                // Exceptional signatures name their group by file and index.
-                for signature in &file.pending_comdat_signatures {
-                    let group = (file.id(), signature.group_idx);
-                    bins.record(signature.key, signature.name_len as usize, group);
-                    pending.push(group);
-                }
-            }
-        });
-        work.into_values().unzip()
-    };
-
+    let Context { objs, symbols, timers, .. } = ctx;
+    let work = WorkerLocal::new(|| (Bins::new(), Vec::new()));
+    objs.par_iter_mut().for_each(|file| {
+        let (bins, pending) = &mut *work.get();
+        file.register_comdat_signatures(symbols, bins, pending);
+    });
+    let (bins, pending): (Vec<_>, Vec<_>) = work.into_values().unzip();
     drop(t);
 
-    // Intern the signature symbols all at once, as for the files' own symbols.
-    let t = ctx.timer("comdat_signatures");
-    {
-        let Context { objs, symbols, .. } = ctx;
-        symbols.gather(&bins, 0, |(file, group_idx): (ObjId, u32), id| {
-            objs[file.index()].comdat_groups[group_idx as usize].set_signature(id);
-        });
+    let t = timers.start("comdat_signatures");
+    symbols.gather(bins, 0);
 
-        // Signatures just interned could not participate in the metadata
-        // traversal above. Record them now.
-        pending.into_par_iter().flatten().for_each(|(file, group_idx)| {
-            let file = &objs[file.index()];
-            let sym = &symbols[file.comdat_groups[group_idx as usize].signature()];
-            if !sym.comdat_claimed_by_ir() || file.origin == ObjectOrigin::LtoOutput {
-                sym.record_comdat_owner(file.base.priority);
-            }
-        });
-        objs.par_iter_mut().for_each(|file| file.pending_comdat_signatures = Vec::new());
-    }
-
-    // IR objects name their COMDAT groups per symbol.
-    for file in &mut ctx.objs {
-        for i in 0..file.lto_comdat_keys.len() {
-            if let (Some(key), None) = (file.lto_comdat_keys[i], file.lto_comdat_signatures[i]) {
-                let sig = ctx.symbols.intern(key);
-                file.lto_comdat_signatures[i] = Some(sig);
-            }
-        }
-    }
+    // Record claims for the signatures just interned.
+    pending.into_par_iter().flatten().for_each(|(file, group_idx)| {
+        let file = &objs[file.index()];
+        let sig = file.comdat_groups[group_idx as usize].new_signature();
+        symbols[sig]
+            .record_comdat_owner(file.base.priority, file.origin == ObjectOrigin::LtoOutput);
+    });
 
     drop(t);
 
@@ -728,9 +682,8 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
             break;
         }
         for &id in &hidden {
-            let sym = &mut ctx.symbols[id];
-            sym.set_skip_dso(true);
-            clear_symbol::<E>(sym);
+            ctx.symbols.set_skip_dso(id);
+            clear_symbol::<E>(&mut ctx.symbols[id]);
         }
         resolve_skip_dso_symbols_pass(ctx);
 
@@ -942,7 +895,7 @@ pub fn create_merged_sections<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("reattach_section_pieces");
     let Context { objs, symbols, merged_sections, .. } = ctx;
 
-    let editor = SymbolEditor::new(symbols.as_mut_slice());
+    let editor = symbols.editor();
     let dummies: Vec<_> = objs
         .par_iter_mut()
         .map(|file| {
@@ -1885,21 +1838,12 @@ pub fn print_dependencies<E: Target>(ctx: &Context<E>) {
 }
 
 fn create_response_file<E: Target>(ctx: &Context<E>) -> Vec<u8> {
-    fn argument(out: &mut Vec<u8>, bytes: &[u8]) {
-        out.push(b'"');
-        for &byte in bytes {
-            if byte == b'"' || byte == b'\\' {
-                out.push(b'\\');
-            }
-            out.push(byte);
-        }
-        out.extend_from_slice(b"\"\n");
-    }
+    use mold_common::response_file::append_argument;
 
     let cwd = std::env::current_dir().unwrap_or_default();
     let bytes = cwd.as_os_str().as_encoded_bytes();
     let mut out = b"-C\n".to_vec();
-    argument(&mut out, bytes.strip_prefix(b"/").unwrap_or(bytes));
+    append_argument(&mut out, bytes.strip_prefix(b"/").unwrap_or(bytes));
     if bytes != b"/" {
         out.extend_from_slice(b"--chroot ..");
         for _ in 1..bytes.iter().filter(|&&b| b == b'/').count() {
@@ -1910,7 +1854,7 @@ fn create_response_file<E: Target>(ctx: &Context<E>) -> Vec<u8> {
     for arg in &ctx.cmdline_args[1..] {
         let arg = arg.as_encoded_bytes();
         if arg != b"-repro" && arg != b"--repro" {
-            argument(&mut out, arg);
+            append_argument(&mut out, arg);
         }
     }
     out
@@ -4473,7 +4417,9 @@ pub fn write_separate_debug_file<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("write_separate_debug_file");
 
     // Open an output file early
-    let mut output = OutputFile::open_locked(&ctx.args.separate_debug_file, 0o666);
+    let path =
+        mold_common::mapped_file::apply_chroot(&ctx.args.chroot, &ctx.args.separate_debug_file);
+    let mut output = OutputFile::open_locked(&path, 0o666);
 
     // We want to write to the debug info file in the background so that the
     // user doesn't have to wait for it to complete.
@@ -4535,6 +4481,14 @@ pub fn write_separate_debug_file<E: Target>(ctx: &mut Context<E>) {
     }
     sort_debug_info_sections(ctx);
 
+    // Symbol addresses are final and the debug sections are back in
+    // ctx.chunks, so we can relocate and compact them before compression.
+    let compacted = if ctx.args.compact_debug {
+        crate::compact::prepare(ctx).and_then(|mut s| crate::compact::run(ctx, &mut s))
+    } else {
+        None
+    };
+
     // Handle --compress-debug-sections
     if ctx.args.compress_debug_sections != DebugCompression::None {
         compress_debug_sections(ctx);
@@ -4561,7 +4515,7 @@ pub fn write_separate_debug_file<E: Target>(ctx: &mut Context<E>) {
 
     if ctx.gdb_index.is_some() {
         crate::gdb_index::build_tables_now(ctx);
-        crate::gdb_index::write(ctx, &mut output);
+        crate::gdb_index::write(ctx, &mut output, compacted.as_deref());
     }
 
     // Reverse-compute a CRC32 value so that the CRC32 checksum embedded in

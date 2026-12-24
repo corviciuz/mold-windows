@@ -10,7 +10,7 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::{Index, IndexMut, Range};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use mold_common::bits::{align_to, bits};
@@ -21,6 +21,7 @@ use mold_common::mem::leak_bytes;
 use mold_common::parallel::SyncUnsafeCell;
 use mold_common::path::path_clean;
 use mold_common::perf::Counter;
+use mold_common::symbol_map::Bins;
 use mold_common::{error, fatal, out, warn};
 use rayon::prelude::*;
 
@@ -34,8 +35,8 @@ use crate::input_sections::{
     SectionList,
 };
 use crate::symbol::{
-    Bins, NEEDS_CANONICAL, NEEDS_PLT, Origin, OriginValue, ParallelSymbolAllocator, Symbol,
-    SymbolId, SymbolSlot, SymbolTable, hash_key,
+    NEEDS_CANONICAL, NEEDS_PLT, Origin, OriginValue, ParallelSymbolAllocator, Symbol, SymbolEditor,
+    SymbolId, SymbolSlot, SymbolTable,
 };
 use bstr::BStr;
 
@@ -600,10 +601,8 @@ impl<E: Target> InputFile<E> {
 pub struct ComdatGroupRef {
     pub sect_idx: u32,
 
-    // The high bit records ownership; symbol IDs occupy the remaining bits.
-    // An exceptional signature is interned after the group is created and
-    // stored by the symbol map's shard, so the word is atomic.
-    signature_and_owner: AtomicU32,
+    // Signatures are assigned before the high bit records ownership.
+    signature_and_owner: SymbolId,
 }
 
 impl ComdatGroupRef {
@@ -611,22 +610,22 @@ impl ComdatGroupRef {
 
     fn new(sect_idx: u32, signature: SymbolId) -> Self {
         assert!(signature.0 < Self::IS_OWNER);
-        Self { sect_idx, signature_and_owner: AtomicU32::new(signature.0) }
+        Self { sect_idx, signature_and_owner: signature }
     }
 
     #[inline]
     pub fn signature(&self) -> SymbolId {
-        SymbolId(self.signature_and_owner.load(Ordering::Relaxed) & !Self::IS_OWNER)
+        SymbolId(self.signature_and_owner.0 & !Self::IS_OWNER)
     }
 
     #[inline]
     pub fn is_owner(&self) -> bool {
-        self.signature_and_owner.load(Ordering::Relaxed) & Self::IS_OWNER != 0
+        self.signature_and_owner.0 & Self::IS_OWNER != 0
     }
 
     #[inline]
     pub fn set_owner(&mut self, is_owner: bool) {
-        let word = self.signature_and_owner.get_mut();
+        let word = &mut self.signature_and_owner.0;
         if is_owner {
             *word |= Self::IS_OWNER;
         } else {
@@ -634,28 +633,16 @@ impl ComdatGroupRef {
         }
     }
 
-    /// Stores an exceptional signature while COMDAT metadata is gathered.
-    /// Ownership has not been selected at that point.
+    /// Check that a newly interned signature fits before using the high bit
+    /// for ownership. Ordinary signatures are checked by new().
     #[inline]
-    pub(crate) fn set_signature(&self, signature: SymbolId) {
-        assert!(signature.0 < Self::IS_OWNER);
-        self.signature_and_owner.store(signature.0, Ordering::Relaxed);
+    pub(crate) fn new_signature(&self) -> SymbolId {
+        assert!(!self.is_owner(), "too many symbols for COMDAT signature");
+        self.signature_and_owner
     }
 }
 
 const _: () = assert!(size_of::<ComdatGroupRef>() == 8);
-
-/// An exceptional COMDAT signature that must be interned by name. Most groups
-/// use their file's existing global symbol and need only `ComdatGroupRef`.
-#[derive(Debug)]
-pub struct PendingComdatSignature {
-    pub key: &'static [u8],
-    pub group_idx: u32,
-    pub name_len: u32,
-}
-
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<PendingComdatSignature>() == 24);
 
 /// RISC-V attributes read from `.riscv.attributes`.
 #[derive(Debug, Default)]
@@ -744,7 +731,6 @@ pub struct ObjectFile<E: Target> {
     pub fdes: Vec<FdeRecord>,
     pub has_symver: Vec<bool>,
     pub comdat_groups: Vec<ComdatGroupRef>,
-    pub(crate) pending_comdat_signatures: Vec<PendingComdatSignature>,
     pub comdat_discarded: Vec<bool>,
 
     /// The section indices of SHT_GROUP sections whose flag word is 0.
@@ -790,7 +776,7 @@ pub struct ObjectFile<E: Target> {
     /// COMDAT group signatures of the symbols of an IR object, by symbol
     /// index. IR objects have no sections, so their COMDAT groups are
     /// tracked per symbol.
-    pub lto_comdat_keys: Vec<Option<&'static [u8]>>,
+    lto_comdat_keys: Vec<Option<&'static [u8]>>,
     pub lto_comdat_signatures: Vec<Option<SymbolId>>,
     pub lto_comdat_discarded: Vec<bool>,
 
@@ -1166,7 +1152,6 @@ impl<E: Target> ObjectFile<E> {
             fdes: Vec::new(),
             has_symver: Vec::new(),
             comdat_groups: Vec::new(),
-            pending_comdat_signatures: Vec::new(),
             comdat_discarded: Vec::new(),
             non_comdat_groups: Vec::new(),
             debug_macro_groups: Vec::new(),
@@ -1475,7 +1460,7 @@ impl<E: Target> ObjectFile<E> {
         }
 
         // Register global symbols
-        for i in self.base.first_global..n {
+        for (i, slot) in self.base.symbols.iter_mut().enumerate().skip(self.base.first_global) {
             let esym = &self.base.elf_syms[i];
             if esym.is_common() {
                 self.num_common_symbols += 1;
@@ -1491,13 +1476,10 @@ impl<E: Target> ObjectFile<E> {
             let name = &key[..pos];
 
             // Parse the symbol version after '@'
-            let mut ver_len = 0;
             if pos != len {
                 let ver = &key[pos..];
                 if ver.starts_with(b"@@") {
                     key = name;
-                } else {
-                    ver_len = ver.len();
                 }
                 if ver != b"@" {
                     self.has_symver[i - self.base.first_global] = true;
@@ -1514,22 +1496,16 @@ impl<E: Target> ObjectFile<E> {
                     key = leak_bytes([b"__wrap_", key].concat());
                 }
             }
-            // Only record the symbol reference here; gather_symbols() creates
-            // the Symbols and fills in the `symbols` slots once all files
-            // have been read.
-            bins.record_hashed(
-                key,
-                hash_key(key),
-                key.len() - ver_len,
-                SymbolSlot::new(&mut self.base.symbols[i]),
-            );
+            bins.record(key, SymbolSlot::new(slot));
         }
     }
 
     // Read section groups and detect GCC offload objects. COMDAT groups and
     // offload objects affect which input sections can be discarded before LTO.
-    pub fn read_section_metadata(&mut self) {
+    // Return the names of exceptional signatures in group order.
+    fn read_section_metadata(&mut self) -> Vec<&'static [u8]> {
         debug_assert!(!self.sections_parsed);
+        let mut names = Vec::new();
 
         for (i, shdr) in self.base.shdrs.iter().enumerate() {
             let (sh_type, sh_flags) = (shdr.sh_type.get(), shdr.sh_flags.get());
@@ -1591,18 +1567,58 @@ impl<E: Target> ObjectFile<E> {
             let signature = if is_own_global {
                 self.base.symbols[shdr.sh_info.get() as usize]
             } else {
+                names.push(name);
                 SymbolId::DISCARDED_COMDAT
             };
-            let group_idx = self.comdat_groups.len() as u32;
             self.comdat_groups.push(ComdatGroupRef::new(i as u32, signature));
-            if !is_own_global {
-                self.pending_comdat_signatures.push(PendingComdatSignature {
-                    key: name,
-                    group_idx,
-                    name_len: crate::symbol::name_len(name) as u32,
-                });
+        }
+        names
+    }
+
+    // Most groups already have a global symbol and can record their claim
+    // immediately. Only exceptional signatures need to be interned by name.
+    pub(crate) fn register_comdat_signatures<'a>(
+        &'a mut self,
+        symbols: &SymbolTable,
+        bins: &mut Bins<&'a mut SymbolId>,
+        pending: &mut Vec<(ObjId, u32)>,
+    ) {
+        // IR files have a signature per symbol. Intern the keys now but
+        // give regular objects the first chance to claim their groups.
+        if self.is_lto_input() {
+            let keys = std::mem::take(&mut self.lto_comdat_keys);
+            for (key, slot) in keys.into_iter().zip(&mut self.lto_comdat_signatures) {
+                if let Some(key) = key {
+                    bins.record(key, slot.insert(SymbolId::NONE));
+                }
+            }
+            return;
+        }
+
+        if !self.base.is_reachable() {
+            return;
+        }
+        let names = if self.base.mf.is_some() && !self.sections_parsed {
+            self.read_section_metadata()
+        } else {
+            Vec::new()
+        };
+
+        let mut names = names.into_iter();
+        let id = self.id();
+        let priority = self.base.priority;
+        let is_lto_output = self.origin == ObjectOrigin::LtoOutput;
+        for (i, group) in self.comdat_groups.iter_mut().enumerate() {
+            let sig = group.signature();
+            if sig == SymbolId::DISCARDED_COMDAT {
+                let key = names.next().unwrap();
+                bins.record(key, &mut group.signature_and_owner);
+                pending.push((id, i as u32));
+            } else {
+                symbols[sig].record_comdat_owner(priority, is_lto_output);
             }
         }
+        debug_assert!(names.next().is_none());
     }
 
     fn read_arm_attributes(&mut self, data: &'static [u8]) {
@@ -3224,9 +3240,8 @@ impl<E: Target> SharedFile<E> {
         let num_syms = esyms.len() - first;
         self.base.elf_syms = Cow::Owned(Vec::with_capacity(num_syms));
         self.versyms.reserve(num_syms);
-        // These reservations keep recorded slots stable until
-        // gather_symbols(), even while parsing appends symbols. FileList retains the backing files
-        // when duplicate SONAMEs are removed from its live list.
+        // Reserve both arrays before recording the first slot. Appending
+        // the rest of the symbols must not move any slots.
         self.base.symbols.reserve(num_syms);
         self.symbols2.reserve(num_syms);
 
@@ -3319,11 +3334,11 @@ impl<E: Target> SharedFile<E> {
                 // Versioned default symbol
                 (name, Some(versioned_key()))
             };
-            self.base.symbols.push(SymbolId::DISCARDED_COMDAT);
-            self.symbols2.push(SymbolId::NONE);
-            bins.record(key, name.len(), SymbolSlot::new(self.base.symbols.last_mut().unwrap()));
+            let slot = self.base.symbols.push_mut(SymbolId::DISCARDED_COMDAT);
+            let second = self.symbols2.push_mut(SymbolId::NONE);
+            bins.record(key, SymbolSlot::new(slot));
             if let Some(key) = alias {
-                bins.record(key, name.len(), SymbolSlot::new(self.symbols2.last_mut().unwrap()));
+                bins.record(key, SymbolSlot::new(second));
             }
         }
 
@@ -3584,32 +3599,6 @@ pub fn resolved_symbol_rank(sym: &Symbol, is_dso: bool, is_in_archive: bool, pri
         | priority as u64
 }
 
-/// An exclusive view of the symbol table shared by file-parallel passes.
-/// Individual symbols are serialized by their byte-sized spin locks.
-pub struct SymbolEditor<'a> {
-    symbols: &'a [SyncUnsafeCell<Symbol>],
-}
-
-impl<'a> SymbolEditor<'a> {
-    pub(crate) fn new(symbols: &'a mut [Symbol]) -> Self {
-        SymbolEditor { symbols: SyncUnsafeCell::from_mut(symbols) }
-    }
-
-    #[inline]
-    pub(crate) fn with_symbol<R>(&self, id: SymbolId, f: impl FnOnce(&mut Symbol) -> R) -> R {
-        // SAFETY: the editor owns an exclusive borrow of the whole table,
-        // and Symbol::with_resolution_lock serializes accesses to this slot.
-        unsafe { Symbol::with_resolution_lock(self.symbols[id.index()].get(), f) }
-    }
-
-    #[inline]
-    pub(crate) fn skip_dso(&self, id: SymbolId) -> bool {
-        // SAFETY: skip_dso_at reads only the atomic state byte shared with
-        // the resolution lock.
-        unsafe { Symbol::skip_dso_at(self.symbols[id.index()].get()) }
-    }
-}
-
 /// The files and defaults needed while editing symbols during resolution.
 pub struct SymbolResolver<'a, E: Target> {
     editor: SymbolEditor<'a>,
@@ -3620,12 +3609,12 @@ pub struct SymbolResolver<'a, E: Target> {
 
 impl<'a, E: Target> SymbolResolver<'a, E> {
     pub fn new(
-        symbols: &'a mut [Symbol],
+        symbols: &'a mut SymbolTable,
         objs: &'a FileList<ObjectFile<E>>,
         dsos: &'a FileList<SharedFile<E>>,
         default_version: u16,
     ) -> Self {
-        SymbolResolver { editor: SymbolEditor::new(symbols), objs, dsos, default_version }
+        SymbolResolver { editor: symbols.editor(), objs, dsos, default_version }
     }
 
     #[inline]
@@ -3826,6 +3815,22 @@ pub fn print_trace_symbol<R: SymbolRecord>(file: &dyn fmt::Display, esym: &R, sy
 mod tests {
     use super::*;
     use crate::arch::X86_64;
+
+    #[test]
+    fn comdat_signature_survives_ownership_changes() {
+        let mut table = SymbolTable::new();
+        let mut group = ComdatGroupRef::new(3, SymbolId::DISCARDED_COMDAT);
+        let mut bins = Bins::new();
+        bins.record(b"f@V", &mut group.signature_and_owner);
+        table.gather(vec![bins], 0);
+        let id = table.lookup(b"f@V").unwrap();
+        assert_eq!(group.new_signature(), id);
+        for owner in [true, false] {
+            group.set_owner(owner);
+            assert_eq!(group.is_owner(), owner);
+            assert_eq!(group.signature(), id);
+        }
+    }
 
     #[test]
     fn parallel_file_iteration_preserves_live_order_and_stable_storage() {

@@ -336,6 +336,7 @@ struct HintInsn<'a> {
 
 /// A hint's instructions, in their subsection's output bytes.
 struct Hint<'a> {
+    obj: &'a ObjectFile,
     buf: &'a mut [u8],
     insns: [HintInsn<'a>; 3],
     n: usize,
@@ -362,7 +363,9 @@ impl Hint<'_> {
         let (a, b) = (self.insns[0].rel, self.insns[1].rel);
         is_page_rel(a, got)
             && is_pageoff_rel(b, got)
-            && a.map(|r| (r.target, r.addend)) == b.map(|r| (r.target, r.addend))
+            && a.zip(b).is_some_and(|(r, s)| {
+                r.target() == s.target() && r.addend(self.obj) == s.addend(self.obj)
+            })
             && (self.n < 3 || self.insns[2].rel.is_none())
     }
 }
@@ -576,7 +579,8 @@ fn hint_insns<'a>(
 ) -> Option<(std::ops::Range<usize>, [HintInsn<'a>; 3])> {
     let id = obj.hint_subsec(&ctx.isecs, addrs)?;
     let isec = &ctx.isecs[id];
-    if !isec.is_emitted() || isec.offset == u32::MAX {
+    let offset = isec.offset();
+    if !isec.is_emitted() || offset == u32::MAX {
         return None;
     }
 
@@ -588,11 +592,11 @@ fn hint_insns<'a>(
         let i = rels.partition_point(|r| (r.offset as u64) < off);
         *insn = HintInsn {
             off: off as usize,
-            addr: hdr.addr + isec.offset as u64 + off,
+            addr: hdr.addr + offset as u64 + off,
             rel: rels.get(i).filter(|r| r.offset as u64 == off),
         };
     }
-    let start = (hdr.fileoff + isec.offset as u64) as usize;
+    let start = (hdr.fileoff + offset as u64) as usize;
     Some((start..start + isec.size as usize, insns))
 }
 
@@ -603,36 +607,37 @@ fn apply_hints(ctx: &Context<Arm64>, buf: &mut [u8]) {
     let bufp = &bufp;
 
     ctx.objs.par_iter().filter(|obj| obj.is_reachable).for_each(|obj| {
-        // AdrpAdrp goes last (see loh_adrp_adrp).
-        for last in [false, true] {
-            for (kind, addrs) in &obj.loh {
-                if (*kind == LOH_ARM64_ADRP_ADRP) != last {
-                    continue;
-                }
-                let (n, apply): (usize, fn(&mut Hint)) = match *kind {
-                    LOH_ARM64_ADRP_ADRP => (2, loh_adrp_adrp),
-                    LOH_ARM64_ADRP_LDR => (2, loh_adrp_ldr),
-                    LOH_ARM64_ADRP_ADD_LDR => (3, loh_adrp_add_ldr),
-                    LOH_ARM64_ADRP_LDR_GOT_LDR => (3, loh_adrp_ldr_got_ldr),
-                    LOH_ARM64_ADRP_ADD_STR => (3, loh_adrp_add_str),
-                    LOH_ARM64_ADRP_LDR_GOT_STR => (3, loh_adrp_ldr_got_str),
-                    LOH_ARM64_ADRP_ADD => (2, loh_adrp_add),
-                    LOH_ARM64_ADRP_LDR_GOT => (2, loh_adrp_ldr_got),
-                    _ => continue,
-                };
-                if addrs.len() != n {
-                    continue;
-                }
-                let Some((range, insns)) = hint_insns(ctx, obj, addrs) else {
-                    continue;
-                };
+        let apply = |addrs: &[u64], f: fn(&mut Hint)| {
+            let Some((range, insns)) = hint_insns(ctx, obj, addrs) else {
+                return;
+            };
 
-                // SAFETY: a hint rewrites only its own subsection, one
-                // no other object's hints name.
-                let buf =
-                    unsafe { std::slice::from_raw_parts_mut(bufp.0.add(range.start), range.len()) };
-                apply(&mut Hint { buf, insns, n });
+            // SAFETY: a hint rewrites only its own subsection, one
+            // no other object's hints name.
+            let buf =
+                unsafe { std::slice::from_raw_parts_mut(bufp.0.add(range.start), range.len()) };
+            f(&mut Hint { obj, buf, insns, n: addrs.len() });
+        };
+
+        // AdrpAdrp goes last (see loh_adrp_adrp). Save just those
+        // pairs so we only decode the object's hints once.
+        let mut pairs = Vec::new();
+        for hint in obj.optimization_hints() {
+            let addrs = hint.addrs();
+            match (hint.kind, addrs.len()) {
+                (LOH_ARM64_ADRP_ADRP, 2) => pairs.push([addrs[0], addrs[1]]),
+                (LOH_ARM64_ADRP_LDR, 2) => apply(addrs, loh_adrp_ldr),
+                (LOH_ARM64_ADRP_ADD_LDR, 3) => apply(addrs, loh_adrp_add_ldr),
+                (LOH_ARM64_ADRP_LDR_GOT_LDR, 3) => apply(addrs, loh_adrp_ldr_got_ldr),
+                (LOH_ARM64_ADRP_ADD_STR, 3) => apply(addrs, loh_adrp_add_str),
+                (LOH_ARM64_ADRP_LDR_GOT_STR, 3) => apply(addrs, loh_adrp_ldr_got_str),
+                (LOH_ARM64_ADRP_ADD, 2) => apply(addrs, loh_adrp_add),
+                (LOH_ARM64_ADRP_LDR_GOT, 2) => apply(addrs, loh_adrp_ldr_got),
+                _ => {}
             }
+        }
+        for pair in pairs {
+            apply(&pair, loh_adrp_adrp);
         }
     });
 }
@@ -1203,6 +1208,7 @@ impl Target for Arm64 {
         hdr: &MachSection,
         contents: &[u8],
         rels: &[MachRel],
+        large_addends: &mut Vec<i64>,
     ) -> Vec<Reloc> {
         let mut vec = Vec::with_capacity(rels.len());
         let mut i = 0;
@@ -1239,15 +1245,10 @@ impl Target for Arm64 {
                 section_target(file_name, sections, r, addend as u64)
             };
 
-            vec.push(Reloc {
-                offset,
-                ty: r.ty(),
-                size: 1 << r.p2size(),
-                is_pcrel: r.is_pcrel(),
-                is_subtracted,
-                target: target.pack(),
-                addend,
-            });
+            let mut rel =
+                Reloc::new(offset, r.ty(), 1 << r.p2size(), r.is_pcrel(), is_subtracted, target);
+            rel.set_addend(addend, large_addends);
+            vec.push(rel);
             i += 1;
         }
         vec
@@ -1322,7 +1323,7 @@ impl Target for Arm64 {
             let r = &rels[i];
             let loc = &mut buf[r.offset as usize..];
             let s = r.addr(ctx, file);
-            let a = r.addend;
+            let a = r.addend(file);
             let p = base + r.offset as u64;
 
             match r.ty {
@@ -1349,8 +1350,10 @@ impl Target for Arm64 {
                     // pair to materialize a relative address between two
                     // locations.
                     i += 1;
-                    let val =
-                        rels[i].addr(ctx, file).wrapping_add_signed(rels[i].addend).wrapping_sub(s);
+                    let val = rels[i]
+                        .addr(ctx, file)
+                        .wrapping_add_signed(rels[i].addend(file))
+                        .wrapping_sub(s);
                     if r.size == 4 {
                         write_ul32(loc, val as u32);
                     } else {

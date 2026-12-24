@@ -67,13 +67,13 @@ pub fn construct<E: Target>(ctx: &mut Context<E>) {
         let Some(chunk) = isec.output_section() else {
             continue;
         };
-        let base = ctx.chunk_header(chunk).addr + isec.offset as u64;
+        let base = ctx.chunk_header(chunk).addr + isec.offset() as u64;
         let file = &ctx.objs[isec.file as usize];
         for rel in isec.rels(file) {
             let Some(id) = rel.sym(file) else {
                 continue;
             };
-            if !binds(id) || rel.is_subtracted {
+            if !binds(id) || rel.is_subtracted() {
                 continue;
             }
             let pointer = E::is_absrel(rel);

@@ -51,18 +51,11 @@ pub fn strips_dead_code<E: Target>(ctx: &Context<E>) -> bool {
     ctx.args.dead_strip || (!ctx.args.relocatable && !ctx.lto_inputs.is_empty())
 }
 
-/// Strips dead code (see strips_dead_code) and refreshes which
-/// symbols live code uses.
-pub fn strip_dead_code<E: Target>(ctx: &mut Context<E>) {
-    dead_strip(ctx);
-    mark_live_references(ctx);
-}
-
 /// Removes subsections that are not reachable from the roots: the entry
 /// point, exported symbols (for a dylib), and everything the format
 /// requires to stay (initializers, no-dead-strip sections and symbols).
 /// Reachability follows relocations and unwind-info edges.
-fn dead_strip<E: Target>(ctx: &mut Context<E>) {
+pub fn strip_dead_code<E: Target>(ctx: &mut Context<E>) {
     // Merged literals and rewritten ObjC data stand in for the
     // subsections they replaced; roots and edges are marked through to
     // the replacement.
@@ -128,7 +121,7 @@ enum Why {
 
 /// Whether a symbol makes its subsection a root: a no-dead-strip
 /// symbol, or an export dead stripping keeps.
-fn is_symbol_root<E: Target>(ctx: &Context<E>, sym: &Symbol) -> bool {
+pub(crate) fn is_symbol_root<E: Target>(ctx: &Context<E>, sym: &Symbol) -> bool {
     sym.no_dead_strip()
         || (sym.is_extern()
             && !sym.is_private_extern()
@@ -136,19 +129,23 @@ fn is_symbol_root<E: Target>(ctx: &Context<E>, sym: &Symbol) -> bool {
             && keeps_export(ctx, sym.name()))
 }
 
+/// Whether a definition survived dead stripping. An absolute symbol
+/// has no subsection to mark, so check its roots and the references
+/// from live code directly. The linker's own sectionless symbols
+/// describe the layout and stay in the image.
+pub fn is_live_definition<E: Target>(ctx: &Context<E>, sym: &Symbol) -> bool {
+    if let Some(i) = sym.input_section() {
+        return ctx.isecs[ctx.isecs.resolve(i as usize)].is_alive();
+    }
+    !strips_dead_code(ctx) || !sym.is_absolute(ctx) || sym.is_used() || is_symbol_root(ctx, sym)
+}
+
 /// The symbols the command line names, which the link must define and
 /// dead stripping keeps: the -u ones (and those the options that add to
 /// them name), the entry point and the bases of -alias - ld-prime's
 /// initial undefines.
 pub(crate) fn initial_undefines<E: Target>(ctx: &Context<E>) -> impl Iterator<Item = SymbolId> {
-    let entry = ctx.args.has_entry_point().then_some(&ctx.args.entry);
-    let aliased = ctx.args.aliases.iter().map(|(base, _)| base);
-    ctx.args
-        .forced_undefined
-        .iter()
-        .chain(entry)
-        .chain(aliased)
-        .filter_map(|name| ctx.symbols.lookup(name))
+    ctx.args.command_line_symbols().filter_map(|name| ctx.symbols.lookup(name))
 }
 
 /// Sections the format keeps regardless of references: initializers
@@ -190,6 +187,7 @@ fn collect_root_set<E: Target>(
     // Liveness is marked in place, on the section's atomic visited bit
     // (mold's IS_VISITED), rather than in side arrays copied back at
     // the end.
+    let explain = why.is_some();
     let mut enqueue = |id: usize, root: Root| {
         let id = redirects[id];
         if ctx.isecs[id].visit() {
@@ -225,7 +223,7 @@ fn collect_root_set<E: Target>(
     // link: an archive member left unloaded keeps its local symbols
     // (`__attribute__((used))` ones are no-dead-strip), but none of its
     // sections.
-    let syms: Vec<(usize, Root)> = ctx
+    let mut syms: Vec<(usize, Root)> = ctx
         .symbols
         .syms
         .par_iter()
@@ -237,6 +235,12 @@ fn collect_root_set<E: Target>(
             ctx.isecs[isec].is_alive().then_some((isec, root))
         })
         .collect();
+    // The serial -why_live walk reports the first chain it follows.
+    // Visit roots in input subsection order, preferring a no-dead-strip
+    // entry if a subsection also defines an exported name.
+    if explain {
+        syms.sort_unstable_by_key(|&(i, why)| (i, matches!(why, Root::Export)));
+    }
     for (id, root) in syms {
         enqueue(id, root);
     }
@@ -281,41 +285,50 @@ pub fn native_refs_before_lto<E: Target>(
         (0..ctx.isecs.len()).into_par_iter().map(|i| ctx.isecs.resolve(i)).collect();
     let is_root = |id: SymbolId, sym: &Symbol| sym.no_dead_strip() || exported(id);
     let mut roots = collect_root_set(ctx, &redirects, is_root, None);
+    let mut enqueue = |id: SymbolId| {
+        if let Some(isec) = ctx.symbols[id].input_section()
+            && ctx.isecs[redirects[isec as usize]].visit()
+        {
+            roots.push(redirects[isec as usize]);
+        }
+    };
     for module in &ctx.lto_modules {
         let obj = &ctx.objs[module.obj];
         if !obj.is_reachable {
             continue;
         }
         for (msym, &id) in obj.mach_syms.iter().zip(&obj.symbols) {
-            if msym.ty() == N_UNDF
-                && let Some(isec) = ctx.symbols[id].input_section()
-                && ctx.isecs[redirects[isec as usize]].visit()
-            {
-                roots.push(redirects[isec as usize]);
+            if msym.ty() == N_UNDF {
+                enqueue(id);
             }
+        }
+    }
+    // An N_INDR has no address yet. Its target may be bitcode itself,
+    // or native code whose references the walk must follow.
+    let mut refs: Vec<AtomicBool> =
+        (0..ctx.symbols.syms.len()).map(|_| AtomicBool::new(false)).collect();
+    for obj in ctx.objs.iter().filter(|obj| obj.is_reachable) {
+        for &(_, target) in &obj.aliases {
+            *refs[target as usize].get_mut() = true;
+            enqueue(target);
         }
     }
     mark(ctx, &redirects, &roots);
     mark_live_support(ctx, &redirects, None);
 
-    let refs: Vec<AtomicBool> =
-        (0..ctx.symbols.syms.len()).map(|_| AtomicBool::new(false)).collect();
     ctx.isecs.par_iter().enumerate().for_each(|(id, isec)| {
         if !isec.is_visited() {
             return;
         }
         isec.unmark_visited();
         let file = &ctx.objs[isec.file as usize];
+        let mark = |sym: SymbolId| refs[sym as usize].store(true, Ordering::Relaxed);
         for rel in isec.rels(file) {
-            if let RelocTarget::Sym(idx) = rel.target() {
-                refs[file.symbols[idx as usize] as usize].store(true, Ordering::Relaxed);
+            if let Some(sym) = rel.sym(file) {
+                mark(sym);
             }
         }
-        for_each_unwind_edge(ctx, id, |_, sym| {
-            if let Some(sym) = sym {
-                refs[sym as usize].store(true, Ordering::Relaxed);
-            }
-        });
+        for_each_unwind_edge(ctx, id, |_| {}, mark);
     });
     refs
 }
@@ -348,34 +361,37 @@ fn for_each_edge<E: Target>(ctx: &Context<E>, id: usize, mut f: impl FnMut(usize
             RelocTarget::Section(target) => f(target as usize),
         }
     }
-    for_each_unwind_edge(ctx, id, |target, _| f(target));
+    for_each_unwind_edge(ctx, id, f, |_| {});
 }
 
-/// Calls `f` with the LSDAs and the personality routine (and the symbol
-/// naming it) of subsection `id`'s compact-unwind records.
+/// Visit the LSDA and personality subsections and the symbol naming
+/// the personality. A bitcode definition has no subsection before LTO,
+/// but its name must still be passed to libLTO for preservation.
 #[inline]
 fn for_each_unwind_edge<E: Target>(
     ctx: &Context<E>,
     id: usize,
-    mut f: impl FnMut(usize, Option<SymbolId>),
+    mut section: impl FnMut(usize),
+    mut symbol: impl FnMut(SymbolId),
 ) {
     let isec = &ctx.isecs[id];
     let recs = isec.unwind_offset as usize..(isec.unwind_offset + isec.nunwind) as usize;
     for rec in &ctx.unwind_records[recs] {
         if let Some((lsda, _)) = rec.lsda() {
-            f(lsda, None);
+            section(lsda);
         }
         let mut personality = rec.personality();
         if let Some(fde) = rec.fde() {
             if let Some((lsda, _)) = ctx.fdes[fde].lsda {
-                f(lsda as usize, None);
+                section(lsda as usize);
             }
             personality = personality.or(ctx.cies[ctx.fdes[fde].cie as usize].personality);
         }
-        if let Some(p) = personality
-            && let Some(target) = ctx.symbols[p].input_section()
-        {
-            f(target as usize, Some(p));
+        if let Some(p) = personality {
+            symbol(p);
+            if let Some(target) = ctx.symbols[p].input_section() {
+                section(target as usize);
+            }
         }
     }
 }
@@ -504,66 +520,58 @@ fn mark_live_support<E: Target>(
     }
 }
 
-/// Kills the sections the walk did not reach, consuming the visited
-/// bit, and drops the unwind records and FDEs of dead functions.
+/// Kill unreachable subsections and record which symbols the surviving
+/// relocations reference. Only these references and the roots below
+/// count for undefined symbol errors and dynamic imports.
 fn sweep<E: Target>(ctx: &mut Context<E>) {
-    for isec in ctx.isecs.iter_mut() {
-        let visited = isec.take_visited();
-        let alive = isec.is_alive();
-        isec.set_alive(visited && alive);
-    }
-
-    crate::input_files::remove_dead_unwind_info(ctx);
-}
-
-/// Refresh symbol usage after subsection liveness is known. Undefined
-/// references in removed subsections must neither cause errors nor
-/// become dynamic imports.
-fn mark_live_references<E: Target>(ctx: &mut Context<E>) {
-    ctx.symbols.syms.par_iter().for_each(|sym| sym.unmark());
-    ctx.isecs.par_iter().filter(|isec| isec.is_emitted()).for_each(|isec| {
+    ctx.symbols.syms.par_iter_mut().for_each(|sym| sym.set_used(false));
+    ctx.isecs.par_iter_mut().for_each(|isec| {
+        if !isec.take_visited() {
+            isec.kill();
+            return;
+        }
+        if !isec.is_emitted() {
+            return;
+        }
         let file = &ctx.objs[isec.file as usize];
         for rel in isec.rels(file) {
             if let Some(id) = rel.sym(file) {
-                ctx.symbols[id].mark();
+                ctx.symbols[id].mark_used();
             }
         }
     });
+
+    crate::input_files::remove_dead_unwind_info(ctx);
     for rec in &ctx.unwind_records {
         if let Some(id) = rec.personality() {
-            ctx.symbols[id].mark();
+            ctx.symbols[id].mark_used();
         }
     }
     for fde in &ctx.fdes {
         if let Some(id) = ctx.cies[fde.cie as usize].personality {
-            ctx.symbols[id].mark();
+            ctx.symbols[id].mark_used();
         }
     }
     crate::objc::drop_dead_objc_stubs(ctx);
     if let Some(id) = ctx.objc_stubs.msgsend_sym {
-        ctx.symbols[id].mark();
+        ctx.symbols[id].mark_used();
     }
     for &func in &ctx.init_offsets.init_funcs {
         if let InitFunc::Imported(id) = func {
-            ctx.symbols[id].mark();
+            ctx.symbols[id].mark_used();
         }
     }
     for id in initial_undefines(ctx) {
-        ctx.symbols[id].mark();
+        ctx.symbols[id].mark_used();
     }
-    ctx.symbols.syms.par_iter_mut().for_each(|sym| {
-        sym.set_used(sym.is_marked());
-        sym.unmark();
-    });
 }
 
 /// -why_live prints, on stderr, for each live symbol whose name matches
 /// a -why_live pattern ("*" wildcards), what keeps it alive: the symbol
 /// and its file, then the subsection whose reference made its subsection
 /// live, and that one's, each a step further indented, up to a root and
-/// why it is one. An import is kept by the first live subsection that
-/// refers to it. Only meaningful under -dead_strip, like ld64's option
-/// of the same name.
+/// why it is one. For an import or absolute symbol that isn't itself
+/// a root, start with the first live subsection that refers to it.
 fn print_why_live<E: Target>(ctx: &Context<E>, redirects: &[usize], why: &[Why]) {
     let matches = |sym: &Symbol| ctx.args.why_live.find(sym.name()) != -1;
     let print_chain = |mut step: Why| {
@@ -586,32 +594,48 @@ fn print_why_live<E: Target>(ctx: &Context<E>, redirects: &[usize], why: &[Why])
         }
     };
 
+    let initial: HashSet<_> = initial_undefines(ctx).collect();
+    let mut seen = HashSet::new();
     for (i, obj) in ctx.objs.iter().enumerate().filter(|(_, obj)| obj.is_reachable) {
         for &id in &obj.symbols {
             let sym = &ctx.symbols[id];
             if sym.file() != Some(FileId::Obj(i as u32)) || !matches(sym) {
                 continue;
             }
-            let Some(isec) = sym.input_section().map(|isec| redirects[isec as usize]) else {
+            let reason = if let Some(isec) = sym.input_section() {
+                let isec = redirects[isec as usize];
+                if !ctx.isecs[isec].is_alive() {
+                    continue;
+                }
+                why[isec]
+            } else if !sym.is_absolute(ctx) {
+                continue;
+            } else if is_symbol_root(ctx, sym) {
+                Why::Root(if sym.no_dead_strip() { Root::Kept } else { Root::Export })
+            } else if initial.contains(&id) {
+                Why::Root(Root::Undefined)
+            } else {
                 continue;
             };
-            if ctx.isecs[isec].is_alive() {
+            if seen.insert(id) {
                 notice!("{} from {}", display(sym.name()), obj.mf.name.display());
-                print_chain(why[isec]);
+                print_chain(reason);
             }
         }
     }
 
-    let mut seen = HashSet::new();
-    for (id, isec) in ctx.isecs.iter().enumerate().filter(|(_, isec)| isec.is_alive()) {
+    for (id, isec) in ctx.isecs.iter().enumerate().filter(|(_, isec)| isec.is_emitted()) {
         let file = &ctx.objs[isec.file as usize];
         for rel in isec.rels(file) {
             let Some(sym_id) = rel.sym(file) else { continue };
             let sym = &ctx.symbols[sym_id];
-            let Some(FileId::Dylib(dylib)) = sym.file() else { continue };
-            if dylib != u32::MAX && matches(sym) && seen.insert(sym_id) {
-                let file = ctx.dylibs[dylib as usize].path.display();
-                notice!("{} from {file}", display(sym.name()));
+            let path = match sym.file() {
+                Some(FileId::Dylib(i)) if i != u32::MAX => &ctx.dylibs[i as usize].path,
+                Some(FileId::Obj(i)) if sym.is_absolute(ctx) => &ctx.objs[i as usize].mf.name,
+                _ => continue,
+            };
+            if matches(sym) && seen.insert(sym_id) {
+                notice!("{} from {}", display(sym.name()), path.display());
                 print_chain(Why::From(id as u32));
             }
         }

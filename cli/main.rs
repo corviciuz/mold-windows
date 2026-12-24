@@ -1,5 +1,4 @@
-//! The `mold` executable: runs the ELF linker, or the Mach-O linker if
-//! invoked as `ld64.mold`, instantiated for the target the inputs are for.
+//! Select the ELF, Mach-O or PE/COFF linker and the target architecture.
 //! Each target is instantiated in a crate of its own so that the compiler
 //! can build them in parallel, and a feature per target decides which of
 //! them are built in.
@@ -124,6 +123,12 @@ fn is_coff_driver(argv0: &OsStr) -> bool {
         || name.starts_with("mold-link.")
 }
 
+fn is_lib_driver(argv0: &OsStr) -> bool {
+    let name = exe_stem(argv0);
+    matches!(name.as_str(), "mold-lib" | "lib")
+        || name.starts_with("mold-lib.")
+}
+
 fn is_mingw_driver(argv0: &OsStr) -> bool {
     let name = exe_stem(argv0);
     name.contains("mingw32") && name.contains("ld")
@@ -186,6 +191,9 @@ fn main() {
     let flavor = extract_flavor(&mut args).unwrap_or_else(|| {
         if args.first().is_some_and(|argv0| is_ld64(argv0)) {
             Flavor::Macho
+        } else if args.first().is_some_and(|argv0| is_lib_driver(argv0)) {
+            args.insert(1, OsString::from("/lib"));
+            Flavor::Coff
         } else if args.first().is_some_and(|argv0| is_coff_driver(argv0)) {
             Flavor::Coff
         } else if args.first().is_some_and(|argv0| is_mingw_driver(argv0))
@@ -203,8 +211,9 @@ fn main() {
 
     match flavor {
         Flavor::Macho => {
+            let archs = MACHO_TARGETS.iter().map(|&(name, _)| name);
             let link = |target: &str, parsed| link_fn(MACHO_TARGETS, target)(parsed);
-            mold_macho::driver::main(args, link);
+            mold_macho::driver::main(args, archs, link);
         }
         Flavor::Coff => {
             let link = |target: &str, parsed| link_fn(COFF_TARGETS, target)(parsed);

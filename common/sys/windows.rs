@@ -21,8 +21,10 @@ const FILE_ATTRIBUTE_READONLY: Dword = 0x0000_0001;
 const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
 const INVALID_FILE_ATTRIBUTES: Dword = u32::MAX;
 
+const PAGE_READONLY: Dword = 0x0000_0002;
 const PAGE_READWRITE: Dword = 0x0000_0004;
 const PAGE_WRITECOPY: Dword = 0x0000_0008;
+const FILE_MAP_READ: Dword = 0x0000_0004;
 const FILE_MAP_ALL_ACCESS: Dword = 0x000F_001F;
 const FILE_MAP_COPY: Dword = 0x0000_0001;
 
@@ -241,6 +243,28 @@ fn map_view(file: &File, len: usize, protect: Dword, access: Dword) -> io::Resul
 
 pub fn map_file_copy(file: &File, len: usize) -> io::Result<FileMapping> {
     map_view(file, len, PAGE_WRITECOPY, FILE_MAP_COPY)
+}
+
+/// Maps a read-only view and closes the section handle immediately so large
+/// links don't exhaust open handle limits; the view stays valid until exit.
+pub fn map_file_read_only(file: &File, len: usize) -> io::Result<&'static [u8]> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    let handle = file.as_raw_handle().cast();
+    let mapping = unsafe {
+        CreateFileMappingW(handle, std::ptr::null_mut(), PAGE_READONLY, 0, 0, std::ptr::null())
+    };
+    if mapping.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let ptr = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len) };
+    let err = if ptr.is_null() { Some(io::Error::last_os_error()) } else { None };
+    unsafe { CloseHandle(mapping) };
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
 }
 
 pub fn map_file_rw(file: &File, len: usize) -> io::Result<FileMapping> {

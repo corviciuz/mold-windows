@@ -14,6 +14,8 @@ path = "lib.rs"
 bstr = "1"
 cpp_demangle = "0.6"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+getrandom = "0.4.3"
+hashbrown = "0.17.1"
 libc.workspace = true
 libz-rs-sys = "0.6"
 memchr = "2.8"
@@ -21,11 +23,9 @@ memchr = "2.8"
 portable-atomic = "1"
 rayon = "1"
 rustc-demangle = "0.1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zlib-rs = { version = "0.6", default-features = false }
 zstd = "0.14"
 
 [target.'cfg(unix)'.dependencies]
 memmap2 = "0.9"
-
-[dev-dependencies]
-xxhash-rust = { version = "0.8", features = ["xxh3"] }

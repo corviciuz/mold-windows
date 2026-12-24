@@ -42,6 +42,7 @@ use crate::chunks::{
 };
 use crate::cmdline::Args;
 use crate::input_files::{DylibFile, FileId, ObjectFile};
+use crate::mapped_file::MappedFile;
 use crate::symbol::{SymbolId, SymbolTable};
 
 // Keep immutable and mutable chunk lookup in the same static match.
@@ -107,6 +108,9 @@ pub struct Context<E: Target> {
     /// Files already loaded, so a library named twice (command line
     /// plus auto-link) is read once.
     pub visited_files: std::collections::HashSet<std::path::PathBuf>,
+    /// Files a library option named, including auto-link options,
+    /// distinct from the files read through -filelist.
+    pub named_libraries: hashbrown::HashSet<&'static std::path::Path>,
     /// Under -dependency_info, the files of the libraries loaded as
     /// another's re-exports, as found (see load_reexports).
     pub reexport_files: Vec<std::path::PathBuf>,
@@ -117,10 +121,7 @@ pub struct Context<E: Target> {
     pub lto_plugin: Option<crate::lto::Plugin>,
     /// Bitcode modules registered for LTO.
     pub lto_modules: Vec<crate::lto::BitcodeModule>,
-    /// The objects LTO compiled the live bitcode modules to: one per
-    /// ThinLTO module, in input order, then the merged modules' one.
-    pub lto_objs: std::ops::Range<usize>,
-    /// The bitcode files LTO compiled, in input order.
+    /// The bitcode files LTO compiled, in input order within each round.
     pub lto_inputs: Vec<crate::lto::LtoInput>,
     /// Auto-link options already acted on.
     pub processed_linker_options: std::collections::HashSet<Vec<Vec<u8>>>,
@@ -195,22 +196,18 @@ pub struct Context<E: Target> {
     pub strtab: StrtabSection,
     pub code_signature: CodeSignatureSection,
     /// Objective-C data records the linker synthesized (see
-    /// merge_objc_categories) and the table of bundle_hook, each placed
-    /// as the tail of the output section it names.
+    /// merge_objc_categories) and the table of bundle_hook.
     pub data_blobs: Vec<crate::input_files::DataBlob>,
     /// Local symbols the linker names itself, on synthesized data:
     /// ld64's __OBJC_$_INSTANCE_METHODS_Foo(A|B) on a merged method
     /// list, and the like. (name, subsection).
     pub extra_local_syms: Vec<(&'static [u8], u32)>,
-    /// The symbols naming the subsections of the functions icf folded
-    /// (see icf::folded_subsec_names).
-    pub folded_subsec_names: hashbrown::HashSet<SymbolId>,
     /// A DOF section for each provider of DTrace probes the image has
     /// sites of (see dtrace::create_dof_sections).
     pub dof_sections: Vec<crate::dtrace::DofSection>,
-    /// -alias and selective reexports: (alias, imported target).
-    /// Emitted as N_INDR symbols and re-export trie entries.
-    pub indirect_aliases: Vec<(SymbolId, SymbolId)>,
+    /// Aliases and selective re-exports whose targets are imports (or
+    /// still undefined in a -r link). Emitted as N_INDR symbols.
+    pub indirect_aliases: hashbrown::HashMap<SymbolId, SymbolId>,
     /// The symbols export lists would re-export that a library the
     /// image re-exports whole exports already (see
     /// passes::warn_redundant_reexports).
@@ -218,6 +215,8 @@ pub struct Context<E: Target> {
     /// section$start/end and segment$start/end symbols to resolve
     /// after layout.
     pub boundary_syms: Vec<crate::passes::BoundarySym>,
+    /// Aliases of symbols whose values depend on the image layout.
+    pub layout_aliases: Vec<(SymbolId, SymbolId)>,
     /// For -why_load: the symbol that made each object live, refreshed
     /// each resolution round.
     pub why_load: std::collections::HashMap<usize, &'static [u8]>,
@@ -264,9 +263,9 @@ impl<E: Target> Context<E> {
             autolink_priority: u32::MAX,
             lto_plugin: None,
             lto_modules: Vec::new(),
-            lto_objs: 0..0,
             lto_inputs: Vec::new(),
             visited_files: std::collections::HashSet::new(),
+            named_libraries: hashbrown::HashSet::new(),
             reexport_files: Vec::new(),
             missing_files: Default::default(),
             processed_linker_options: std::collections::HashSet::new(),
@@ -319,11 +318,11 @@ impl<E: Target> Context<E> {
             code_signature: CodeSignatureSection::new(),
             data_blobs: Vec::new(),
             extra_local_syms: Vec::new(),
-            folded_subsec_names: hashbrown::HashSet::new(),
             dof_sections: Vec::new(),
-            indirect_aliases: Vec::new(),
+            indirect_aliases: hashbrown::HashMap::new(),
             redundant_reexports: Vec::new(),
             boundary_syms: Vec::new(),
+            layout_aliases: Vec::new(),
             why_load: std::collections::HashMap::new(),
             force_loaded: std::collections::HashSet::new(),
             traced_files: Vec::new(),
@@ -381,10 +380,30 @@ impl<E: Target> Context<E> {
         self.internal_obj == Some(idx)
     }
 
+    /// The symbol LC_MAIN or LC_UNIXTHREAD names, following an alias
+    /// of an import to the symbol whose stub supplies the entry point.
+    pub fn entry_symbol(&self) -> Option<SymbolId> {
+        if !self.args.has_entry_point() {
+            return None;
+        }
+        let id = self.symbols.lookup(&self.args.entry)?;
+        Some(self.indirect_aliases.get(&id).copied().unwrap_or(id))
+    }
+
     /// Whether the file is the hook for the classes of mergeable
     /// libraries, which ld-prime counts as linker synthesized.
     pub fn is_bundle_hook(&self, idx: usize) -> bool {
         self.bundle_hook.obj == Some(idx)
+    }
+
+    /// For -why_load and the trace files, each archive member's object
+    /// index, archive and whether it loaded. LTO retires the objects
+    /// that stood for its inputs, but the members it compiled count.
+    pub fn archive_members(&self) -> impl Iterator<Item = (usize, &'static MappedFile, bool)> {
+        let compiled: hashbrown::HashSet<usize> = self.lto_inputs.iter().map(|i| i.obj).collect();
+        self.objs.iter().enumerate().filter_map(move |(i, obj)| {
+            Some((i, obj.mf.parent?, obj.is_reachable || compiled.contains(&i)))
+        })
     }
 
     /// Binds a symbol the linker's own code calls (dyld_stub_binder,

@@ -27,12 +27,16 @@ use crate::chunks::{
 use crate::cmdline::Treatment;
 use crate::context::Context;
 use crate::input_files;
-use crate::input_files::{DataBlob, FileId, ObjcImageInfo, SymbolSlots, add_synthetic_section};
+use crate::input_files::{
+    DataBlob, FileId, ObjcImageInfo, ObjectOrigin, SymbolSlots, add_synthetic_section,
+};
 use crate::input_files::{is_class_or_protocol_ref_name, standard_section_flags};
-use crate::input_sections::{InputSection, InputSectionId, NO_REPLACEMENT, RelocTarget};
+use crate::input_sections::{
+    InputSection, InputSectionId, InputSections, NO_REPLACEMENT, RelocTarget,
+};
 use crate::macho::*;
 use crate::mapped_file::MappedFile;
-use crate::symbol::{NEEDS_GOT, NEEDS_STUB, Symbol, SymbolId};
+use crate::symbol::{NEEDS_GOT, NEEDS_STUB, Symbol, SymbolId, symbols_in_file_order};
 use crate::symbol_moves::{Move, MoveOption};
 
 /// Adds the object that owns what the linker synthesizes: the
@@ -82,6 +86,7 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
     if ctx.dylibs.len() > num_dylibs {
         claim_new_dylibs(ctx, num_dylibs);
     }
+    hide_lto_symbols(ctx);
 }
 
 /// Symbols the command line names exist even when no object mentions
@@ -138,6 +143,19 @@ fn resolve_symbols_pass<E: Target>(ctx: &mut Context<E>, only_alive: bool, ranki
     let refs = collect_references(ctx, only_alive);
     let commons = live_common_symbols(ctx);
     let best = race_definitions(ctx, only_alive);
+
+    // A command-line alias is a strong definition ahead of the input
+    // files (whose priorities start at 1). Reserve its name until
+    // add_aliases can give it the address of its base. A reference to
+    // the alias need not load an archive member of the same name.
+    if !ctx.args.relocatable {
+        for (_, alias) in &ctx.args.aliases {
+            if let Some(id) = ctx.symbols.lookup(alias) {
+                best[id as usize].store(0, Ordering::Relaxed);
+                ctx.symbols[id].set_command_line_alias(true);
+            }
+        }
+    }
     claim_definitions(ctx, only_alive, &best);
     merge_common_symbols(ctx, &commons, &best);
 
@@ -202,6 +220,11 @@ fn collect_references<E: Target>(ctx: &Context<E>, only_alive: bool) -> Referenc
                     refs.strong[sym_id as usize].store(true, Ordering::Relaxed);
                 }
             }
+        }
+        // N_INDR names its target directly. It need not have an
+        // accompanying undefined symbol even though clang emits one.
+        for &(_, target) in &obj.aliases {
+            refs.used[target as usize].store(true, Ordering::Relaxed);
         }
     });
 
@@ -498,7 +521,7 @@ fn claim_new_dylibs<E: Target>(ctx: &mut Context<E>, first: usize) {
     let exporters = first_exporters(dylibs, &ctx.symbols.syms, &order);
     ctx.symbols.syms.par_iter_mut().enumerate().for_each(|(i, sym)| {
         let key = exporters[i].load(Ordering::Relaxed);
-        if key == u32::MAX || !sym.is_used() || sym.is_defined() {
+        if key == u32::MAX || !sym.is_used() || sym.is_defined() || sym.is_command_line_alias() {
             return;
         }
         import_from_dylib(sym, dylibs, &providers, order[(key & !WEAK_EXPORT) as usize]);
@@ -582,14 +605,9 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
     // after one stays so, with the -why_load reason it was loaded for.
     let mut queue: Vec<usize> = (0..ctx.objs.len()).filter(|&i| ctx.objs[i].is_reachable).collect();
 
-    // The entry point and -u symbols are roots too. A dylib or bundle
-    // has no entry point: an archive member that defines _main stays
-    // out of one (Lua's lua.o out of Hammerspoon's LuaSkin).
-    let mut root_syms: Vec<&[u8]> =
-        ctx.args.has_entry_point().then_some(ctx.args.entry.as_slice()).into_iter().collect();
-    root_syms.extend(ctx.args.forced_undefined.iter().map(Vec::as_slice));
-    let roots: Vec<SymbolId> =
-        root_syms.into_iter().filter_map(|name| ctx.symbols.lookup(name)).collect();
+    // The entry point, -u symbols and -alias bases can pull in members
+    // even if no object refers to them by name.
+    let roots: Vec<_> = crate::dead_strip::initial_undefines(ctx).collect();
     for id in roots {
         load_owner(ctx, id, &mut queue);
     }
@@ -605,6 +623,10 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
                 continue;
             }
             load_owner(ctx, sym_id, &mut queue);
+        }
+        for i in 0..ctx.objs[obj_idx].aliases.len() {
+            let target = ctx.objs[obj_idx].aliases[i].1;
+            load_owner(ctx, target, &mut queue);
         }
     }
 }
@@ -848,7 +870,7 @@ pub fn links_only_bitcode<E: Target>(ctx: &Context<E>) -> bool {
             .objs
             .iter()
             .enumerate()
-            .all(|(i, obj)| !obj.is_reachable || obj.lto_module.is_some() || ctx.is_internal(i))
+            .all(|(i, obj)| !obj.is_reachable || obj.is_lto_input() || ctx.is_internal(i))
 }
 
 /// Whether a live file is bitcode, for LTO to compile.
@@ -856,66 +878,63 @@ pub fn has_lto_obj<E: Target>(ctx: &Context<E>) -> bool {
     crate::lto::live_bitcode_modules(ctx).next().is_some()
 }
 
-/// Has libLTO compile the live bitcode modules to Mach-O objects (see
-/// lto::run_plugin) and resolves symbols again with the compiled
-/// objects in place of the bitcode files.
+/// Replaces the live bitcode modules with the Mach-O objects libLTO
+/// compiles them to (see lto::run_plugin).
 pub fn do_lto<E: Target>(ctx: &mut Context<E>) {
     let objects = crate::lto::run_plugin(ctx);
     retire_bitcode_placeholders(ctx);
-
-    let first = ctx.objs.len();
-    for crate::lto::LtoObject { name, mtime, data } in objects {
-        let data = Vec::leak(data);
-        let mf = crate::mapped_file::MappedFile { name, data, parent: None, mtime };
-        // An output of x86_64h bitcode is an x86_64h object: ld-prime
-        // warns of it in an x86_64 link as of an input.
-        let mf = Box::leak(Box::new(mf));
-        if !crate::reader::is_foreign(ctx, mf) {
-            let i = input_files::parse_object(ctx, mf);
-            ctx.objs[i].lto_output = true;
-        }
-    }
-    ctx.lto_objs = first..ctx.objs.len();
-
-    // Redo name resolution.
-    resolve_symbols(ctx);
+    crate::reader::load_lto_objects(ctx, objects);
 }
 
-/// Retires the bitcode files' placeholder objects once LTO compiled
-/// them: the compiled objects provide the real definitions, so they
-/// must neither claim nor reference anything in the next resolution
-/// round. What diagnostics still need to know of the files compiled is
-/// kept aside.
-fn retire_bitcode_placeholders<E: Target>(ctx: &mut Context<E>) {
-    for module in std::mem::take(&mut ctx.lto_modules) {
-        let obj_idx = module.obj;
-        let obj = &ctx.objs[obj_idx];
-        if obj.is_reachable {
-            let won = obj
-                .symbols
-                .iter()
-                .filter(|&&id| ctx.symbols[id].file() == Some(FileId::Obj(obj_idx as u32)))
-                .map(|&id| ctx.symbols[id].name())
-                .collect();
-            let defined = module.defined;
-            let input = crate::lto::LtoInput { obj: obj_idx, defined, won };
-            ctx.lto_inputs.push(input);
-        }
-        let ids = ctx.objs[obj_idx].symbols.clone();
-        for id in ids {
-            let sym = &mut ctx.symbols[id];
-            if sym.file() == Some(FileId::Obj(obj_idx as u32)) {
-                sym.clear_file();
-                sym.set_input_section(None);
-                sym.value = 0;
-                sym.set_weak_def(false);
+/// A single LTO output can contain definitions from both hidden
+/// archives and ordinary inputs. Apply -hidden-l and -load_hidden
+/// only to the symbols the hidden inputs contributed.
+fn hide_lto_symbols<E: Target>(ctx: &mut Context<E>) {
+    for input in &ctx.lto_inputs {
+        if ctx.objs[input.obj].hidden {
+            for &id in &input.won {
+                let sym = &mut ctx.symbols[id];
+                if sym.is_common()
+                    || matches!(sym.file(), Some(FileId::Obj(i))
+                        if ctx.objs[i as usize].origin == ObjectOrigin::LtoOutput)
+                {
+                    sym.set_private_extern(true);
+                }
             }
         }
-        let obj = &mut ctx.objs[obj_idx];
+    }
+}
+
+/// Keep the bitcode definitions that won resolution, for visibility
+/// and order files. Retire only the modules just compiled. A reference
+/// from the generated code can still pull in another archive member.
+fn retire_bitcode_placeholders<E: Target>(ctx: &mut Context<E>) {
+    ctx.lto_modules.retain_mut(|module| {
+        let obj = &mut ctx.objs[module.obj];
+        if !obj.is_reachable {
+            return true;
+        }
+        let mut won = Vec::new();
+        if obj.hidden || !module.defined.is_empty() {
+            let owner = FileId::Obj(module.obj as u32);
+            for (msym, &id) in obj.mach_syms.iter().zip(&obj.symbols) {
+                let sym = &ctx.symbols[id];
+                if sym.file() == Some(owner) || (msym.is_common() && sym.is_common()) {
+                    won.push(id);
+                }
+            }
+        }
+        ctx.lto_inputs.push(crate::lto::LtoInput {
+            obj: module.obj,
+            defined: std::mem::take(&mut module.defined),
+            won,
+        });
         obj.is_reachable = false;
         obj.mach_syms = std::borrow::Cow::Borrowed(&[]);
-        obj.symbols.clear();
-    }
+        obj.symbols = Vec::new();
+        obj.sym_subsecs = Vec::new();
+        false
+    });
 }
 
 /// Hides the subsections of archive members that resolution left
@@ -1032,10 +1051,11 @@ fn initializers<E: Target>(ctx: &Context<E>) -> Vec<(&[u8], std::path::Display<'
                 RelocTarget::Sym(idx) => ctx.symbols[obj.symbols[idx as usize]].name(),
                 RelocTarget::Section(target) => {
                     let target = ctx.isecs.resolve(target as usize) as u32;
+                    let offset = rel.addend(obj) as u64;
                     obj.symbols
                         .iter()
                         .map(|&id| &ctx.symbols[id])
-                        .find(|s| s.input_section() == Some(target) && s.value == rel.addend as u64)
+                        .find(|s| s.input_section() == Some(target) && s.value == offset)
                         .map_or(&b""[..], |s| s.name())
                 }
             };
@@ -1097,9 +1117,10 @@ pub fn convert_init_offsets<E: Target>(ctx: &mut Context<E>) {
         for rel in initializer_relocs(ctx, i) {
             let func = match rel.target() {
                 RelocTarget::Sym(idx) => InitFunc::new(ctx, ctx.objs[obj].symbols[idx as usize]),
-                RelocTarget::Section(isec) => {
-                    InitFunc::Local(ctx.isecs.resolve(isec as usize), rel.addend as u64)
-                }
+                RelocTarget::Section(isec) => InitFunc::Local(
+                    ctx.isecs.resolve(isec as usize),
+                    rel.addend(&ctx.objs[obj]) as u64,
+                ),
             };
             ctx.init_offsets.init_funcs.push(func);
         }
@@ -1385,8 +1406,8 @@ pub fn auto_hide_weak_defs<E: Target>(ctx: &mut Context<E>) {
     // in parallel into a dense array keyed by the symbol's id - mold's
     // pattern - rather than a serial fold into a hash map. Bit 0 marks
     // a symbol seen; bit 1 marks it as having a def that cannot hide.
-    // Both bits are monotonic (only ever set), so racing relaxed
-    // stores are safe.
+    // Both bits are monotonic, so an object can skip the atomic
+    // update when another copy has already set the same bits.
     use std::sync::atomic::{AtomicU8, Ordering};
     const SEEN: u8 = 1;
     const NOT_HIDABLE: u8 = 2;
@@ -1401,7 +1422,7 @@ pub fn auto_hide_weak_defs<E: Target>(ctx: &mut Context<E>) {
                 continue;
             }
             let bits = if msym.desc.get() & N_WEAK_REF != 0 { SEEN } else { SEEN | NOT_HIDABLE };
-            flags[sym_id as usize].fetch_or(bits, Ordering::Relaxed);
+            mold_common::parallel::atomic_or(&flags[sym_id as usize], bits);
         }
     });
 
@@ -1529,20 +1550,64 @@ pub fn force_symbol_weakness<E: Target>(ctx: &mut Context<E>) {
 /// unwind info and data-in-code go with it (see
 /// ObjectFile::weak_def_losers for the copies that stay).
 pub fn coalesce_weak_defs<E: Target>(ctx: &mut Context<E>) {
-    // A C++ debug link has millions of weak-def MachSyms (every inline
-    // and template instance), so the losing copies are found in
-    // parallel, object by object. A later loser may resolve through an
-    // earlier one, so the replacements are made serially, in object
-    // order.
-    let losers: Vec<Vec<(usize, usize)>> =
+    let losers: Vec<Vec<(u32, u32)>> =
         ctx.objs.par_iter().enumerate().map(|(i, obj)| obj.weak_def_losers(ctx, i)).collect();
+
+    // A C++ debug link can discard millions of template instantiations.
+    // For sparse replacements, avoid building a table for all subsections.
+    let count: usize = losers.iter().map(Vec::len).sum();
+    if count > ctx.isecs.len() / 8 && redirect_weak_defs(&mut ctx.isecs, &losers) {
+        return;
+    }
+
+    // A later pair can refer to the winner of an earlier one. Follow
+    // the redirects in object and symbol order in that case.
     for (loser, winner) in losers.into_iter().flatten() {
-        let winner = ctx.isecs.resolve(winner);
-        let loser = ctx.isecs.resolve(loser);
-        if loser != winner && ctx.isecs[loser].replacement == NO_REPLACEMENT {
+        let winner = ctx.isecs.resolve(winner as usize);
+        let loser = ctx.isecs.resolve(loser as usize);
+        if loser != winner {
             ctx.isecs[loser].replacement = winner as u32;
         }
     }
+}
+
+/// Apply the redirects in parallel if every loser has a single winner
+/// and no winner is itself a loser. Otherwise leave the subsections
+/// untouched so the caller can resolve the pairs in input order.
+fn redirect_weak_defs(isecs: &mut InputSections, losers: &[Vec<(u32, u32)>]) -> bool {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let targets: Vec<_> =
+        (0..isecs.len()).into_par_iter().map(|_| AtomicU32::new(NO_REPLACEMENT)).collect();
+    let conflict = losers.par_iter().any(|pairs| {
+        pairs.iter().any(|&(loser, winner)| {
+            let loser = isecs.resolve(loser as usize);
+            let winner = isecs.resolve(winner as usize);
+            if loser == winner {
+                return false;
+            }
+            let old = targets[loser].swap(winner as u32, Ordering::Relaxed);
+            old != NO_REPLACEMENT && old != winner as u32
+        })
+    });
+    if conflict {
+        return false;
+    }
+    let chain = targets.par_iter().any(|target| {
+        let winner = target.load(Ordering::Relaxed);
+        winner != NO_REPLACEMENT
+            && targets[winner as usize].load(Ordering::Relaxed) != NO_REPLACEMENT
+    });
+    if chain {
+        return false;
+    }
+    isecs.par_iter_mut().zip(targets).for_each(|(isec, target)| {
+        let winner = target.into_inner();
+        if winner != NO_REPLACEMENT {
+            isec.replacement = winner;
+        }
+    });
+    true
 }
 
 /// Reports the symbols live objects define strongly more than once,
@@ -1562,7 +1627,7 @@ pub fn check_duplicate_symbols<E: Target>(ctx: &Context<E>) {
 /// a Mach-O object is left to the check after LTO, which finds it in a
 /// compiled object (see lto::lto_roots).
 pub fn check_bitcode_duplicates<E: Target>(ctx: &Context<E>) {
-    if ctx.lto_modules.len() > 1 {
+    if crate::lto::live_bitcode_modules(ctx).nth(1).is_some() {
         report_duplicates(ctx, duplicate_symbols(ctx, true));
     }
 }
@@ -1581,6 +1646,8 @@ struct Duplicate {
 /// The symbols defined strongly more than once - with `among_bitcode`,
 /// by two bitcode files or more.
 fn duplicate_symbols<E: Target>(ctx: &Context<E>, among_bitcode: bool) -> Vec<Duplicate> {
+    // Bitcode placeholders also use N_ABS, before dead stripping.
+    let stripped = !among_bitcode && crate::dead_strip::strips_dead_code(ctx);
     // Each losing definition, and whether it is live.
     let mut losers: Vec<(SymbolId, usize, bool)> = ctx
         .objs
@@ -1592,14 +1659,20 @@ fn duplicate_symbols<E: Target>(ctx: &Context<E>, among_bitcode: bool) -> Vec<Du
                 let (msym, sym_id) = (&obj.mach_syms[i], obj.symbols[i]);
                 if msym.is_stab()
                     || !msym.is_extern()
-                    || !matches!(msym.ty(), N_SECT | N_ABS)
+                    || !matches!(msym.ty(), N_SECT | N_ABS | N_INDR)
                     || msym.desc.get() & N_WEAK_DEF != 0
-                    || !matches!(ctx.symbols[sym_id].file(), Some(FileId::Obj(owner)) if owner as usize != obj_idx)
+                    || !matches!(ctx.symbols[sym_id].file(), Some(FileId::Obj(owner))
+                        if owner as usize != obj_idx || ctx.symbols[sym_id].is_command_line_alias())
                 {
                     return None;
                 }
                 let isec = obj.symbol_subsec(&ctx.isecs, i);
-                let live = isec.is_none_or(|(isec, _)| ctx.isecs[isec].is_alive());
+                // Of definitions without a section only the winner
+                // can be referenced.
+                let live = match isec {
+                    Some((i, _)) => ctx.isecs[i].is_alive(),
+                    None => !stripped || msym.ty() == N_SECT,
+                };
                 Some((sym_id, obj_idx, live))
             })
         })
@@ -1607,7 +1680,7 @@ fn duplicate_symbols<E: Target>(ctx: &Context<E>, among_bitcode: bool) -> Vec<Du
     losers.sort_by_key(|&(sym_id, obj_idx, _)| (ctx.symbols[sym_id].name(), obj_idx));
     losers.dedup();
 
-    let is_bitcode = |obj: usize| ctx.objs[obj].lto_module.is_some();
+    let is_bitcode = |obj: usize| ctx.objs[obj].is_lto_input();
     let mut dups = Vec::new();
     for group in losers.chunk_by(|a, b| a.0 == b.0) {
         let id = group[0].0;
@@ -1625,7 +1698,7 @@ fn duplicate_symbols<E: Target>(ctx: &Context<E>, among_bitcode: bool) -> Vec<Du
             winner,
             losers,
             any_live: group.iter().any(|&(_, _, live)| live),
-            winner_live: sym.input_section().is_none_or(|isec| ctx.isecs[isec as usize].is_alive()),
+            winner_live: among_bitcode || crate::dead_strip::is_live_definition(ctx, sym),
         });
     }
     dups
@@ -1642,13 +1715,14 @@ fn report_duplicates<E: Target>(ctx: &Context<E>, dups: Vec<Duplicate>) {
         if !dup.winner_live || (ctx.args.allow_dead_duplicates && !dup.any_live) {
             continue;
         }
+        let sym = &ctx.symbols[dup.sym];
+        let winner = if sym.is_command_line_alias() {
+            "-alias on the command line".to_string()
+        } else {
+            name(dup.winner)
+        };
         for &loser in &dup.losers {
-            error!(
-                "duplicate symbol: {}: {}: {}",
-                name(loser),
-                name(dup.winner),
-                ctx.symbols[dup.sym]
-            );
+            error!("duplicate symbol: {}: {winner}: {sym}", name(loser));
         }
     }
 }
@@ -1781,13 +1855,17 @@ pub fn check_weak_exports<E: Target>(ctx: &Context<E>) {
 }
 
 /// The symbols the output refers to that nothing defines. A DTrace
-/// symbol is never defined (see dtrace).
+/// symbol is never defined (see dtrace). For an alias of an undefined
+/// name, report just the missing base.
 fn unresolved_symbols<E: Target>(ctx: &Context<E>) -> Vec<SymbolId> {
     (0..ctx.symbols.syms.len() as SymbolId)
         .into_par_iter()
         .filter(|&id| {
             let sym = &ctx.symbols[id];
-            sym.is_used() && !sym.is_defined() && !crate::dtrace::is_dtrace_symbol(sym.name())
+            sym.is_used()
+                && !sym.is_defined()
+                && !sym.is_command_line_alias()
+                && !crate::dtrace::is_dtrace_symbol(sym.name())
         })
         .collect()
 }
@@ -1813,7 +1891,6 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
     // export list gives without wildcards, an -alias base. The alias
     // itself counts as defined.
     let initial: hashbrown::HashSet<SymbolId> = crate::dead_strip::initial_undefines(ctx).collect();
-    let aliases = alias_symbols(ctx);
 
     // A -static image has no dyld to look a symbol up at run time, so
     // ld-prime lets none stay undefined, whatever -undefined or -U say.
@@ -1826,9 +1903,7 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
     };
     let imports: Vec<SymbolId> = (undef.into_iter())
         .filter(|&id| {
-            referenced[id as usize].load(std::sync::atomic::Ordering::Relaxed)
-                && !aliases.contains(&id)
-                && may_look_up(id)
+            referenced[id as usize].load(std::sync::atomic::Ordering::Relaxed) && may_look_up(id)
         })
         .collect();
     for id in imports {
@@ -1837,11 +1912,6 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
         sym.set_imported(true);
         sym.set_extern(true);
     }
-}
-
-/// The symbols -alias names, which count as defined.
-fn alias_symbols<E: Target>(ctx: &Context<E>) -> hashbrown::HashSet<SymbolId> {
-    ctx.args.aliases.iter().filter_map(|(_, alias)| ctx.symbols.lookup(alias)).collect()
 }
 
 /// Reports references to symbols that are still unresolved, those
@@ -1854,12 +1924,8 @@ pub fn report_undef_errors<E: Target>(ctx: &mut Context<E>) {
     }
     let referenced = referenced_symbols(ctx);
     let initial: hashbrown::HashSet<SymbolId> = crate::dead_strip::initial_undefines(ctx).collect();
-    let aliases = alias_symbols(ctx);
     let mut errors: Vec<SymbolId> = (undef.into_iter())
-        .filter(|&id| {
-            referenced[id as usize].load(std::sync::atomic::Ordering::Relaxed)
-                && !aliases.contains(&id)
-        })
+        .filter(|&id| referenced[id as usize].load(std::sync::atomic::Ordering::Relaxed))
         .collect();
     if errors.is_empty() {
         return;
@@ -1892,6 +1958,9 @@ fn first_referencers<E: Target>(ctx: &Context<E>) -> hashbrown::HashMap<SymbolId
             if !msym.is_stab() && msym.ty() == N_UNDF && !msym.is_common() {
                 map.entry(sym_id).or_insert(obj_idx);
             }
+        }
+        for &(_, target) in &obj.aliases {
+            map.entry(target).or_insert(obj_idx);
         }
     }
     map
@@ -1936,7 +2005,9 @@ fn referenced_symbols<E: Target>(ctx: &Context<E>) -> Vec<std::sync::atomic::Ato
             referenced[id as usize].store(true, Ordering::Relaxed);
         }
     }
-    for id in crate::dead_strip::initial_undefines(ctx) {
+    for id in
+        crate::dead_strip::initial_undefines(ctx).chain(ctx.indirect_aliases.values().copied())
+    {
         referenced[id as usize].store(true, Ordering::Relaxed);
     }
     referenced
@@ -2058,13 +2129,11 @@ pub fn print_why_load<E: Target>(ctx: &Context<E>) {
     if !ctx.args.why_load {
         return;
     }
-    let compiled: hashbrown::HashSet<usize> = ctx.lto_inputs.iter().map(|i| i.obj).collect();
-    for (i, obj) in ctx.objs.iter().enumerate() {
-        let Some(archive) = obj.mf.parent else { continue };
-        if !obj.is_reachable && !compiled.contains(&i) {
+    for (i, archive, loaded) in ctx.archive_members() {
+        if !loaded {
             continue;
         }
-        let file = obj.mf.name.display();
+        let file = ctx.objs[i].mf.name.display();
         match ctx.why_load.get(&i) {
             Some(name) => notice!("'{}' caused load of {file}", display(name)),
             None => {
@@ -2392,6 +2461,10 @@ pub fn dead_strip_dylibs<E: Target>(ctx: &mut Context<E>) {
 /// symbol it defines, an export moved to it - at its new index, or at
 /// its twin's if it has one (see moved_dylib_twins).
 fn remove_unused_dylibs<E: Target>(ctx: &mut Context<E>, used: &[bool], twins: &[Option<usize>]) {
+    if used.iter().all(|&keep| keep) {
+        return;
+    }
+
     let mut remap = vec![usize::MAX; ctx.dylibs.len()];
     let old = std::mem::take(&mut ctx.dylibs);
     for (i, dylib) in old.into_iter().enumerate() {
@@ -2555,57 +2628,8 @@ pub fn scan_relocations<E: Target>(ctx: &mut Context<E>) {
     // reverse.
     mold_common::error::checkpoint();
 
-    // Create the stubs and GOT slots in the order of the files that own
-    // the symbols: each live object's, in its symbol table's order. A
-    // symbol can appear more than once; its flags are gone after the
-    // first.
-    let objs: Vec<Vec<SymbolId>> = {
-        let ctx_ref: &Context<E> = ctx;
-        ctx_ref
-            .objs
-            .par_iter()
-            .enumerate()
-            .filter(|(_, file)| file.is_reachable)
-            .map(|(i, file)| {
-                let id = FileId::Obj(i as u32);
-                file.symbols
-                    .iter()
-                    .copied()
-                    .filter(|&s| {
-                        let sym = &ctx_ref.symbols[s];
-                        sym.file() == Some(id) && sym.flags() != 0
-                    })
-                    .collect()
-            })
-            .collect()
-    };
-    let mut syms: Vec<SymbolId> = objs.into_iter().flatten().collect();
-
-    // Then the rest: the symbols the linker made, which no object
-    // lists, then the dylibs', dylib by dylib, and last those dyld looks
-    // up in whatever image has them. Each file's go by name, the order
-    // in which a dylib lists its exports (its export trie or .tbd).
-    let mut rest: Vec<SymbolId> = {
-        let ctx_ref: &Context<E> = ctx;
-        let listed: hashbrown::HashSet<SymbolId> = syms.iter().copied().collect();
-        (0..ctx_ref.symbols.syms.len() as SymbolId)
-            .into_par_iter()
-            .filter(|&id| ctx_ref.symbols[id].flags() != 0 && !listed.contains(&id))
-            .collect()
-    };
-    let num_objs = ctx.objs.len();
-    rest.sort_by_key(|&id| {
-        let sym = &ctx.symbols[id];
-        let file = match sym.file() {
-            Some(FileId::Obj(i)) => i as usize,
-            Some(FileId::Dylib(d)) if d != u32::MAX => num_objs + d as usize,
-            _ => usize::MAX,
-        };
-        (file, sym.name())
-    });
-    syms.extend(rest);
-
-    for id in syms {
+    // Create stubs and GOT slots in the order of their definitions.
+    for id in symbols_in_file_order(ctx, |id| ctx.symbols[id].flags() != 0) {
         let flags = ctx.symbols[id].flags();
         if flags & NEEDS_GOT != 0 {
             chunks::got::add_got_symbol(ctx, id);
@@ -3498,13 +3522,15 @@ fn place_replacing_blobs<E: Target>(
     text: SectionName,
     moves: &hashbrown::HashMap<u32, Move>,
 ) {
-    let blobs: hashbrown::HashSet<u32> = ctx.data_blobs.iter().map(|b| b.isec).collect();
-    let mut anchors: Vec<(u32, u32)> = (0..ctx.isecs.len())
-        .filter(|&i| blobs.contains(&ctx.isecs[i].replacement))
-        .map(|i| (i as u32, ctx.isecs[i].replacement))
+    let mut anchors: Vec<_> = ctx
+        .data_blobs
+        .iter()
+        .filter_map(|b| {
+            let old = b.replaces?;
+            (ctx.isecs[old].replacement == b.isec).then_some((old, b.isec))
+        })
         .collect();
-    let mut seen = hashbrown::HashSet::new();
-    anchors.retain(|&(_, blob)| seen.insert(blob));
+    anchors.sort_unstable();
     // Last first: a blob inserted (with its high index) then only ever
     // sits after the members the next, lower anchor is searched among.
     for (replaced, blob) in anchors.into_iter().rev() {
@@ -3540,9 +3566,9 @@ fn place_sectcreate_inputs<E: Target>(ctx: &mut Context<E>) {
         let sc = &ctx.args.sectcreate[i];
         let name = map.renamed(&ctx.args, (static_name(&sc.segname), static_name(&sc.sectname)));
         let data: &'static [u8] = match &sc.path {
-            Some(path) => Vec::leak(std::fs::read(path).unwrap_or_else(|e| {
+            Some(path) => crate::mapped_file::read(path).unwrap_or_else(|e| {
                 fatal!("cannot open -sectcreate file {}: {}", path.display(), error::strerror(&e))
-            })),
+            }),
             None => &[],
         };
         let place = match find_output_section(ctx, name) {
@@ -3623,7 +3649,7 @@ pub fn sort_section_members<E: Target>(ctx: &mut Context<E>) {
     // input order behind them. A stable sort by rank does both.
     if let Some(ranks) = order_file_ranks(ctx) {
         for osec in &mut ctx.output_sections {
-            osec.members.sort_by_key(|&id| ranks[id as usize]);
+            osec.members.par_sort_by_key(|&id| ranks[id as usize]);
         }
     }
 
@@ -3650,7 +3676,7 @@ pub fn sort_section_members<E: Target>(ctx: &mut Context<E>) {
     }
     if any {
         for osec in &mut ctx.output_sections {
-            osec.members.sort_by_key(|&id| cold[id as usize]);
+            osec.members.par_sort_by_key(|&id| cold[id as usize]);
         }
     }
 }
@@ -3665,9 +3691,12 @@ pub fn sort_section_members<E: Target>(ctx: &mut Context<E>) {
 /// says to take the object's own name, lto.o. -order_file_statistics
 /// reports the lines that name nothing.
 fn order_file_ranks<E: Target>(ctx: &Context<E>) -> Option<Vec<u64>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     if ctx.args.order_files.is_empty() {
         return None;
     }
+    let _t = ctx.timer("order_file_ranks");
     let entries = read_order_files(ctx);
     // A name's lines, as (object, rank).
     type Lines<'a> = Vec<(Option<&'a [u8]>, u64)>;
@@ -3676,40 +3705,51 @@ fn order_file_ranks<E: Target>(ctx: &Context<E>) -> Option<Vec<u64>> {
         rank_of.entry(&entry.name).or_default().push((entry.file.as_deref(), i as u64));
     }
 
-    let origins = if !ctx.lto_objs.is_empty() && ctx.args.lto_filenames_in_order_file {
-        crate::lto::origins(&ctx.lto_inputs)
+    let origins = if ctx.args.lto_filenames_in_order_file {
+        crate::lto::origins(ctx)
     } else {
         hashbrown::HashMap::new()
     };
-    let mut ranks = vec![u64::MAX; ctx.isecs.len()];
-    let mut found = vec![false; entries.len()];
-    for sym in &ctx.symbols.syms {
+
+    // Several symbols can name the same subsection, and one line
+    // can match local symbols in several objects. The earliest line
+    // wins, but every matching line counts for -order_file_statistics.
+    let ranks: Vec<_> =
+        (0..ctx.isecs.len()).into_par_iter().map(|_| AtomicU64::new(u64::MAX)).collect();
+    let found = ctx
+        .args
+        .order_file_statistics
+        .then(|| (0..entries.len()).map(|_| AtomicBool::new(false)).collect::<Vec<_>>());
+    ctx.symbols.syms.par_iter().for_each(|sym| {
         let (Some(FileId::Obj(obj)), Some(isec)) = (sym.file(), sym.input_section()) else {
-            continue;
+            return;
         };
         let Some(lines) = rank_of.get(sym.name()) else {
-            continue;
+            return;
         };
         let isec = ctx.isecs.resolve(isec as usize);
         if !ctx.isecs[isec].is_alive() {
-            continue;
+            return;
         }
         let mut obj = obj as usize;
-        if ctx.objs[obj].is_lto_obj()
+        if ctx.objs[obj].origin == ObjectOrigin::LtoOutput
             && let Some(&Some(origin)) = origins.get(sym.name())
         {
             obj = origin;
         }
         let leaf = ctx.objs[obj].mf.name.file_name().map_or(&[][..], |f| f.as_encoded_bytes());
         for &(_, rank) in lines.iter().filter(|(file, _)| file.is_none_or(|f| leaf == f)) {
-            ranks[isec] = ranks[isec].min(rank);
-            found[rank as usize] = true;
+            ranks[isec].fetch_min(rank, Ordering::Relaxed);
+            if let Some(found) = &found {
+                found[rank as usize].store(true, Ordering::Relaxed);
+            }
         }
-    }
-    if ctx.args.order_file_statistics {
+    });
+    if let Some(found) = found {
+        let found: Vec<_> = found.into_iter().map(AtomicBool::into_inner).collect();
         report_order_file_statistics(&entries, &found);
     }
-    Some(ranks)
+    Some(ranks.into_iter().map(AtomicU64::into_inner).collect())
 }
 
 /// A line of the -order_file lists: [arch:][object-file:]symbol. An
@@ -3730,14 +3770,14 @@ fn read_order_files<E: Target>(ctx: &Context<E>) -> Vec<OrderEntry> {
     let mut entries = Vec::new();
     for path in &ctx.args.order_files {
         // ld64 links on without the order a missing file would give.
-        let text = match std::fs::read(path) {
+        let text = match crate::mapped_file::read(path) {
             Ok(text) => text,
             Err(e) => {
                 warn!("cannot open order file {}: {}", path.display(), error::strerror(&e));
                 continue;
             }
         };
-        for line in mold_common::bytes::lines(&text) {
+        for line in mold_common::bytes::lines(text) {
             let mut line = trim_space(line.split(|&c| c == b'#').next().unwrap_or_default());
             if line.is_empty() {
                 continue;
@@ -3778,24 +3818,12 @@ fn report_order_file_statistics(entries: &[OrderEntry], found: &[bool]) {
 }
 
 /// Computes each input section's offset within its output section, and
-/// the output sections' sizes. Following mold's design, sections lay
-/// out in parallel: each output section's offsets depend only on its
-/// own members, so the per-section prefix sums run on all cores and the
-/// results are written back serially. Code gets range-extension thunks
-/// later, if a branch can be out of reach at all, once the order of the
-/// sections is known (see thunks.rs).
+/// the output sections' sizes. Code gets range-extension thunks later,
+/// once the order of the sections is known (see thunks.rs).
 pub fn compute_section_sizes<E: Target>(ctx: &mut Context<E>) {
-    let layouts: Vec<(Vec<u64>, u64)> = ctx
-        .output_sections
-        .par_iter()
-        .map(|osec| chunks::output_section::layout(ctx, osec))
-        .collect();
-    for (i, (offs, size)) in layouts.into_iter().enumerate() {
-        for (&id, off) in ctx.output_sections[i].members.iter().zip(offs) {
-            ctx.isecs[id].offset = off as u32;
-        }
-        ctx.output_sections[i].hdr.size = size;
-    }
+    ctx.output_sections.par_iter_mut().for_each(|osec| {
+        osec.hdr.size = chunks::output_section::layout(&ctx.isecs, &osec.members);
+    });
 }
 
 /// Creates the sections the linker synthesizes, now that the input
@@ -4007,7 +4035,7 @@ fn place_tail_blobs<E: Target>(ctx: &mut Context<E>) {
         osec.hdr.p2align = blobs.iter().map(|b| b.2).fold(osec.hdr.p2align, u32::max);
         for (isec, off) in offs {
             ctx.isecs[isec as usize].set_output_section(ChunkId::Output(id));
-            ctx.isecs[isec as usize].offset = off as u32;
+            ctx.isecs[isec as usize].set_offset(off as u32);
         }
     }
 }
@@ -4482,7 +4510,7 @@ pub fn create_symbol_reexports<E: Target>(ctx: &mut Context<E>) {
         let sym = &mut ctx.symbols[alias];
         sym.set_file(FileId::Obj(internal));
         sym.set_extern(true);
-        ctx.indirect_aliases.push((alias, target));
+        ctx.indirect_aliases.insert(alias, target);
         ctx.args.forced_undefined.push(name.to_vec());
     }
 }
@@ -4508,8 +4536,7 @@ pub fn warn_redundant_reexports<E: Target>(ctx: &Context<E>) {
     }
 }
 
-/// Defines the symbols the linker itself provides: those of the mach
-/// header, the -alias names and the layout-boundary symbols.
+/// Defines the symbols of the mach header and the layout boundaries.
 pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     let internal = ctx.internal_obj.expect("internal object not created yet") as u32;
     let header_addr = mach_header_addr(ctx);
@@ -4533,7 +4560,6 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     // exported.
     define_header_symbol(ctx, b"___dso_handle", internal, header_addr, false);
 
-    add_aliases(ctx, internal);
     claim_boundary_symbols(ctx, internal);
 }
 
@@ -4552,62 +4578,156 @@ fn define_header_symbol<E: Target>(
     if !sym.is_defined() {
         sym.set_file(FileId::Obj(internal));
         sym.value = addr;
+        sym.layout_sect = 1;
         sym.set_extern(is_extern);
     }
 }
 
-/// -alias gives an existing definition a second name: the new symbol
-/// shares the original's subsection and offset, so it lands at the same
-/// address and is exported alongside it. Apple uses aliases to publish
-/// compatibility names (e.g. libSystem's dozens of $VARIANT names)
-/// without touching the source. An undefined base is reported with the
-/// other undefined symbols. Dead stripping keeps the base (see
-/// dead_strip::initial_undefines) but drops an alias nothing exports or
-/// refers to.
-fn add_aliases<E: Target>(ctx: &mut Context<E>, internal: u32) {
-    let aliases = std::mem::take(&mut ctx.args.aliases);
-    for (existing, new) in &aliases {
-        let Some(src) = ctx.symbols.lookup(existing).filter(|&id| ctx.symbols[id].is_defined())
-        else {
-            continue;
-        };
-        let referenced = ctx.symbols.lookup(new).is_some_and(|id| ctx.symbols[id].is_used());
-        if crate::dead_strip::strips_dead_code(ctx)
-            && !referenced
-            && !(crate::dead_strip::keeps_export(ctx, new)
-                && ctx.args.unexported_symbols.find(new) == -1)
-        {
-            continue;
-        }
-        let dst = ctx.symbols.intern(mold_common::mem::leak_bytes(new.clone()));
-        if ctx.symbols[dst].is_defined() {
-            continue;
-        }
-        if ctx.symbols[src].is_imported() {
-            // An alias of a dylib symbol is an indirect symbol
-            // (N_INDR) whose export trie entry re-exports the dylib's
-            // symbol under the new name; nothing here has an address.
-            // ld64 does this for Xcode's
-            // `-alias _NSExtensionMain ___debug_main_executable_dylib_entry_point`.
-            let sym = &mut ctx.symbols[dst];
-            sym.set_file(FileId::Obj(internal));
-            sym.set_input_section(None);
-            sym.value = 0;
-            sym.set_extern(true);
-            ctx.indirect_aliases.push((dst, src));
-        } else {
-            let (file, isec, value) = {
-                let s = &ctx.symbols[src];
-                (s.file(), s.input_section(), s.value)
-            };
-            let sym = &mut ctx.symbols[dst];
-            sym.set_file(file.expect("alias of a defined symbol"));
-            sym.set_input_section(isec);
-            sym.value = value;
-            sym.set_extern(true);
+/// N_INDR and -alias give a definition another name at the same
+/// address. Wait for convert_common_symbols to allocate the storage
+/// for tentative definitions before copying their locations.
+pub fn add_aliases<E: Target>(ctx: &mut Context<E>) -> Vec<SymbolId> {
+    let mut aliases = Vec::new();
+    let mut bases = hashbrown::HashMap::new();
+    for (i, obj) in ctx.objs.iter().enumerate().filter(|(_, obj)| obj.is_reachable) {
+        for &(alias, target) in &obj.aliases {
+            if ctx.symbols[alias].file() == Some(FileId::Obj(i as u32)) {
+                aliases.push(alias);
+                bases.insert(alias, target);
+            }
         }
     }
-    ctx.args.aliases = aliases;
+    if !ctx.args.relocatable {
+        for (existing, new) in &ctx.args.aliases {
+            let dst = ctx.symbols.lookup(new);
+            // Avoid interning a name just to drop it in finish_aliases.
+            if dst.is_none()
+                && crate::dead_strip::strips_dead_code(ctx)
+                && !crate::dead_strip::keeps_export(ctx, new)
+            {
+                continue;
+            }
+            let dst = dst
+                .unwrap_or_else(|| ctx.symbols.intern(mold_common::mem::leak_bytes(new.clone())));
+            if ctx.symbols[dst].is_defined() {
+                continue;
+            }
+            ctx.symbols[dst].set_command_line_alias(true);
+            let src = ctx.symbols.lookup(existing).unwrap();
+            if bases.insert(dst, src).is_none() {
+                aliases.push(dst);
+            }
+        }
+    }
+
+    let mut path = Vec::new();
+    for &dst in &aliases {
+        // Aliases may name each other in either order. Shorten each
+        // chain as we go so a long chain takes linear time.
+        let mut src = dst;
+        while let Some(&next) = bases.get(&src) {
+            if path.len() == bases.len() {
+                let kind =
+                    if ctx.symbols[src].is_command_line_alias() { "-alias" } else { "N_INDR" };
+                fatal!("cycle in {kind} involving '{}'", display(ctx.symbols[src].name()));
+            }
+            path.push(src);
+            src = next;
+        }
+        for id in path.drain(..) {
+            bases.insert(id, src);
+        }
+
+        // Retain an input definition's owner for duplicate checks.
+        // Command-line aliases take their base's owner, or the internal
+        // object for an import. An undefined -alias base is itself an
+        // initial undefined, reported with the other undefined symbols.
+        let base = &ctx.symbols[src];
+        let (file, isec, value) = (base.file(), base.input_section(), base.value);
+        let layout_sect = base.layout_sect;
+        let sym = &mut ctx.symbols[dst];
+        if let Some(FileId::Obj(owner)) = file {
+            if sym.is_command_line_alias() {
+                sym.set_file(FileId::Obj(owner));
+                sym.set_extern(true);
+            }
+            sym.set_input_section(isec);
+            sym.value = value;
+            if layout_sect != 0 {
+                sym.layout_sect = layout_sect;
+                ctx.layout_aliases.push((dst, src));
+            }
+        } else {
+            // An alias of an import has no address: re-export the name
+            // and bind references to the import. A -r link also keeps
+            // an unresolved alias for the next link.
+            if sym.is_command_line_alias() {
+                if file.is_none() {
+                    continue;
+                }
+                sym.set_file(FileId::Obj(ctx.internal_obj.unwrap() as u32));
+                sym.set_extern(true);
+            }
+            ctx.indirect_aliases.insert(dst, src);
+        }
+        if ctx.args.make_mergeable {
+            ctx.mergeable_record.aliases.push((dst, src));
+        }
+    }
+    aliases
+}
+
+/// An alias shares its base's address, but the base being live does
+/// not keep the alias. Wait for dead stripping to mark live references
+/// before dropping unused names. Return whether any references may
+/// need redirecting to an import after checking duplicate definitions.
+pub fn finish_aliases<E: Target>(ctx: &mut Context<E>, aliases: Vec<SymbolId>) -> bool {
+    let mut redirect = false;
+    for id in aliases {
+        let sym = &ctx.symbols[id];
+        if crate::dead_strip::strips_dead_code(ctx)
+            && !sym.is_used()
+            && !crate::dead_strip::is_symbol_root(ctx, sym)
+        {
+            ctx.symbols[id].clear_file();
+            ctx.symbols[id].set_input_section(None);
+            ctx.indirect_aliases.remove(&id);
+        } else if let Some(&target) = ctx.indirect_aliases.get(&id) {
+            // A relocation may name a definition in the same object,
+            // even when there is no N_UNDF for it anywhere in the link.
+            redirect = true;
+            ctx.symbols[target].mark_used();
+        }
+    }
+    redirect
+}
+
+/// An N_INDR publishes a name but has no address. Bind references in
+/// this image to the import itself, so they use its stub, GOT entry and
+/// dyld bind name. Relocations go through the object's symbol table,
+/// while unwind records already hold their personality's symbol id.
+pub fn redirect_import_aliases<E: Target>(ctx: &mut Context<E>) {
+    let aliases = &ctx.indirect_aliases;
+    let redirect = |id: &mut SymbolId| {
+        if let Some(&target) = aliases.get(id) {
+            *id = target;
+        }
+    };
+    ctx.objs.par_iter_mut().filter(|obj| obj.is_reachable).for_each(|obj| {
+        let range =
+            if obj.aliases.is_empty() { obj.global_range() } else { 0..obj.mach_syms.len() };
+        for id in &mut obj.symbols[range] {
+            redirect(id);
+        }
+    });
+    for rec in &mut ctx.unwind_records {
+        if rec.personality().is_some() {
+            redirect(&mut rec.personality_sym);
+        }
+    }
+    for id in ctx.cies.iter_mut().filter_map(|cie| cie.personality.as_mut()) {
+        redirect(id);
+    }
 }
 
 /// A section$start/end or segment$start/end symbol: (symbol, is_start,
@@ -4642,16 +4762,20 @@ fn claim_boundary_symbols<E: Target>(ctx: &mut Context<E>, internal: u32) {
         let sym = &mut ctx.symbols[id];
         sym.set_file(FileId::Obj(internal));
         sym.set_extern(false);
+        sym.layout_sect = 1;
         ctx.boundary_syms.push((id as u32, is_start, seg, sect));
     }
+    // Empty sections with equal rank keep their creation order. Create
+    // them by boundary name just as add_boundary_segments does.
+    ctx.boundary_syms.sort_unstable_by_key(|&(id, ..)| ctx.symbols[id].name());
 }
 
-/// Fills in the boundary symbols' addresses once every chunk and
-/// segment has one.
-pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
+/// Fills in the boundary symbols' addresses and returns whether an
+/// exported alias changed value.
+fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) -> bool {
     for i in 0..ctx.boundary_syms.len() {
         let (id, is_start, seg, sect) = ctx.boundary_syms[i];
-        let value = match sect {
+        let (value, idx) = match sect {
             Some(sect) => {
                 let Some(hdr) = ctx
                     .chunks
@@ -4661,21 +4785,18 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
                 else {
                     fatal!("no section for boundary symbol: {}", ctx.symbols[id]);
                 };
-                if is_start { hdr.addr } else { hdr.addr + hdr.size }
+                (if is_start { hdr.addr } else { hdr.addr + hdr.size }, hdr.sect_idx)
             }
             None => {
                 let Some(segment) = ctx.segments.iter().find(|s| s.name == seg) else {
                     fatal!("no segment for boundary symbol: {}", ctx.symbols[id]);
                 };
-                (if is_start {
-                    segment.cmd.vmaddr
-                } else {
-                    U64::new(segment.cmd.vmaddr.get() + segment.cmd.vmsize.get())
-                })
-                .get()
+                let addr = segment.cmd.vmaddr.get();
+                (if is_start { addr } else { addr + segment.cmd.vmsize.get() }, 1)
             }
         };
         ctx.symbols[id].value = value;
+        ctx.symbols[id].layout_sect = idx;
     }
 
     // A -preload image's mach header is in no segment; ___dso_handle
@@ -4688,6 +4809,18 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     {
         ctx.symbols[id].value = text.cmd.vmaddr.get();
     }
+
+    let mut changed = false;
+    for &(alias, target) in &ctx.layout_aliases {
+        let value = ctx.symbols[target].value;
+        ctx.symbols[alias].layout_sect = ctx.symbols[target].layout_sect;
+        let sym = &mut ctx.symbols[alias];
+        if sym.value != value {
+            sym.value = value;
+            changed |= sym.is_defined() && sym.is_extern() && !sym.is_private_extern();
+        }
+    }
+    changed
 }
 
 /// The address the segments are laid out from: -image_base (or
@@ -4756,9 +4889,24 @@ pub fn set_osec_offsets<E: Target>(ctx: &mut Context<E>) {
 
     // The fixup builders leave a text relocation's alignment alone.
     ctx.text_reloc_ranges = text_reloc_ranges(ctx);
+    // Unlike the boundary symbols themselves, their aliases can
+    // appear in the export trie. Give them their addresses first.
+    if !ctx.layout_aliases.is_empty() {
+        fix_synthetic_symbols(ctx);
+    }
     build_linkedit_tables(ctx);
-    ctx.output_size = layout_segment(ctx, linkedit, fileoff, 0);
-    place_linkedit(ctx);
+    loop {
+        ctx.output_size = layout_segment(ctx, linkedit, fileoff, 0);
+        place_linkedit(ctx);
+        if !fix_synthetic_symbols(ctx) || ctx.args.without_dyld() {
+            break;
+        }
+        // Only an alias of a __LINKEDIT boundary can change here.
+        // Its new address may take a different number of ULEB bytes.
+        let trie = chunks::export_trie::encode_export_trie(ctx, &sorted_globals(ctx));
+        ctx.export_trie.hdr.size = trie.len() as u64;
+        ctx.export_trie.contents = trie;
+    }
 
     ctx.tls_begin = crate::tls::tls_begin(ctx);
 }
@@ -5335,11 +5483,10 @@ fn sorted_globals<E: Target>(ctx: &Context<E>) -> Vec<SymbolId> {
             sym.is_extern()
                 && !sym.is_private_extern()
                 && matches!(sym.file(), Some(FileId::Obj(_)))
-                && (sym.input_section())
-                    .is_none_or(|isec| ctx.isecs[ctx.isecs.resolve(isec as usize)].is_alive())
+                && crate::dead_strip::is_live_definition(ctx, sym)
         })
         .collect();
-    globals.par_sort_unstable_by_key(|&id| chunks::symtab::name_sort_key(ctx.symbols[id].name()));
+    globals.par_sort_by_cached_key(|&id| chunks::symtab::name_sort_key(ctx.symbols[id].name()));
     globals
 }
 
@@ -5389,7 +5536,7 @@ pub fn check_entry_point<E: Target>(ctx: &Context<E>) {
     if !ctx.args.has_entry_point() {
         return;
     }
-    match ctx.symbols.lookup(&ctx.args.entry) {
+    match ctx.entry_symbol() {
         Some(id) if ctx.symbols[id].is_imported() || ctx.symbols[id].is_defined() => {}
         _ => {
             error!(
@@ -5404,10 +5551,7 @@ pub fn check_entry_point<E: Target>(ctx: &Context<E>) {
 /// that LC_MAIN will name, which scan_relocations makes with the stubs
 /// of the branch targets.
 pub fn add_entry_stub<E: Target>(ctx: &mut Context<E>) {
-    if !ctx.args.has_entry_point() {
-        return;
-    }
-    if let Some(id) = ctx.symbols.lookup(&ctx.args.entry)
+    if let Some(id) = ctx.entry_symbol()
         && ctx.symbols[id].is_imported()
     {
         ctx.symbols[id].add_flags(NEEDS_STUB);
@@ -5471,7 +5615,7 @@ pub fn show_stats<E: Target>(ctx: &Context<E>) {
     if ctx.args.perf {
         ctx.timers.print(&mut std::io::stderr());
         eprintln!(
-            "  objects: {} alive of {}; dylibs: {}; output: {} bytes",
+            "  objects: {} alive of {}; dylibs: {}; output: {} bytes; workers: {}",
             ctx.objs
                 .iter()
                 .enumerate()
@@ -5480,6 +5624,28 @@ pub fn show_stats<E: Target>(ctx: &Context<E>) {
             ctx.objs.len() - 1,
             ctx.dylibs.len(),
             ctx.output_size,
+            rayon::current_num_threads(),
         );
     }
+}
+
+#[test]
+fn weak_redirects_commit_only_independent_pairs() {
+    let mut isecs = InputSections::default();
+    for _ in 0..6 {
+        isecs.push(InputSection::new(0, 1, 0, 1, &[]));
+    }
+    isecs[0u32].replacement = 1;
+    let snapshot = |v: &InputSections| v.iter().map(|s| s.replacement).collect::<Vec<_>>();
+    let before = snapshot(&isecs);
+    // Conflicts and chains need the ordered fallback. Neither may
+    // leave a partial redirect behind, even on an unrelated member.
+    for pair in [(1, 3), (2, 3), (2, 0)] {
+        assert!(!redirect_weak_defs(&mut isecs, &[vec![(0, 2), (4, 5)], vec![pair]]));
+        assert_eq!(snapshot(&isecs), before);
+    }
+    assert!(redirect_weak_defs(&mut isecs, &[vec![(0, 2), (4, 5)], vec![(1, 2), (3, 2)]]));
+    assert_eq!(isecs.resolve(0), 2);
+    assert_eq!(isecs.resolve(3), 2);
+    assert_eq!(isecs.resolve(4), 5);
 }

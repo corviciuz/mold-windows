@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::arch::Target;
 use crate::chunks::{ChunkHeader, ChunkId, OutputSectionId};
 use crate::context::Context;
-use crate::input_files::{DylibFile, FileId, NameSource};
+use crate::input_files::{DylibFile, FileId, NameSource, ObjectOrigin};
 use crate::macho::*;
 use crate::symbol::SymbolId;
 
@@ -130,7 +130,10 @@ fn dependency_inputs<E: Target>(ctx: &Context<E>) -> Vec<Vec<u8>> {
         .iter()
         .enumerate()
         .filter(|&(i, o)| {
-            o.is_reachable && !ctx.is_internal(i) && !ctx.is_bundle_hook(i) && !o.is_lto_obj()
+            o.is_reachable
+                && !ctx.is_internal(i)
+                && !ctx.is_bundle_hook(i)
+                && o.origin != ObjectOrigin::LtoOutput
         })
         .map(|(_, o)| o.mf.parent.map_or(o.mf.name.as_path(), |p| p.name.as_path()))
         .collect();
@@ -266,17 +269,22 @@ impl<'a> TraceInputs<'a> {
         // the global symbols the loaded ones define.
         let mut members: hashbrown::HashMap<&Path, (bool, bool, Vec<&[u8]>)> =
             hashbrown::HashMap::new();
-        for obj in &ctx.objs {
-            let Some(archive) = obj.mf.parent else { continue };
+        for (i, archive, loaded) in ctx.archive_members() {
             let entry = members.entry(archive.name.as_path()).or_default();
-            if !obj.is_reachable {
+            if !loaded {
                 entry.1 = true;
                 continue;
             }
             entry.0 = true;
+            let obj = &ctx.objs[i];
             for (msym, &sym) in obj.mach_syms.iter().zip(&obj.symbols) {
                 if msym.is_extern() && !msym.is_stab() && matches!(msym.ty(), N_SECT | N_ABS) {
                     entry.2.push(ctx.symbols[sym].name());
+                }
+            }
+            for &(alias, _) in &obj.aliases {
+                if ctx.symbols[alias].is_extern() {
+                    entry.2.push(ctx.symbols[alias].name());
                 }
             }
         }
@@ -375,7 +383,10 @@ impl<'a> TraceInputs<'a> {
             })
             .collect();
         dylibs.extend(self.lazy.iter().map(|&(i, d)| dylib_entry(i, d, vec!["lazy-load"])));
+        // An archive of bitcode, or of objects defining only locals,
+        // is in "archives" but has no symbols to list here.
         let archives: Vec<Value> = (self.archives.iter())
+            .filter(|(_, syms)| !syms.is_empty())
             .map(|(path, syms)| {
                 json!({ "path": path, "arch": E::NAME, "imported-symbols": json_names(syms) })
             })
@@ -434,7 +445,7 @@ fn output_leaf<E: Target>(ctx: &Context<E>) -> String {
 fn trace_path(path: &Path) -> String {
     let (path, _) = crate::filetype::split_fat_arch(mold_common::path::path_bytes(path));
     let path = Path::new(mold_common::bytes::os_str(path));
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = crate::repro::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     path.to_string_lossy().into_owned()
 }
 
@@ -450,10 +461,7 @@ fn own_exports<E: Target>(ctx: &Context<E>) -> Vec<&'static [u8]> {
             matches!(sym.file(), Some(FileId::Obj(obj)) if !ctx.is_internal(obj as usize))
                 && sym.is_extern()
                 && !sym.is_private_extern()
-                && sym
-                    .input_section()
-                    .is_none_or(|isec| ctx.isecs[ctx.isecs.resolve(isec as usize)].is_alive())
-                && !ctx.indirect_aliases.iter().any(|&(alias, _)| alias == id)
+                && crate::dead_strip::is_live_definition(ctx, sym)
         })
         .map(|id| ctx.symbols[id].name())
         .collect();
@@ -482,7 +490,7 @@ fn dylib_imports<E: Target>(ctx: &Context<E>) -> Vec<Vec<&'static [u8]>> {
 
 /// -trace_symbol_layout prints, or -trace_symbol_layout_file writes,
 /// the output section each symbol the map lists (see is_map_symbol)
-/// went to, in symbol order: "symbol '_x', mapped to __TEXT/__text". A
+/// went to, by name: "symbol '_x', mapped to __TEXT/__text". A
 /// file that can't be written is a warning, ending with a blank line as
 /// ld-prime's does, and the trace goes nowhere then. A -r link reports
 /// nothing.
@@ -506,16 +514,20 @@ pub fn trace_symbol_layout<E: Target>(ctx: &Context<E>) {
         None if args.trace_symbol_layout => Box::new(std::io::stdout().lock()),
         None => return,
     };
-    for sym in &ctx.symbols.syms {
-        let Some(isec) = sym.input_section() else { continue };
-        if !is_map_symbol(sym) {
-            continue;
-        }
-        let Some(chunk) = ctx.isecs[ctx.isecs.resolve(isec as usize)].output_section() else {
-            continue;
-        };
-        let hdr = ctx.chunk_header(chunk);
-        let line = [b"symbol '", sym.name(), b"', mapped to ", hdr.segname, b"/", hdr.sectname];
+    let mut entries: Vec<_> = ctx
+        .symbols
+        .syms
+        .par_iter()
+        .filter_map(|sym| {
+            let isec = sym.input_section()?;
+            let chunk = ctx.isecs[ctx.isecs.resolve(isec as usize)].output_section()?;
+            let hdr = ctx.chunk_header(chunk);
+            is_map_symbol(sym).then_some((sym.name(), hdr.segname, hdr.sectname))
+        })
+        .collect();
+    entries.par_sort_unstable();
+    for (name, seg, sect) in entries {
+        let line = [b"symbol '", name, b"', mapped to ", seg, b"/", sect];
         let _ = out.write_all(&line.concat());
         let _ = out.write_all(b"\n");
     }
@@ -658,7 +670,8 @@ fn subsec_labels<E: Target>(ctx: &Context<E>) -> Vec<Label> {
             is_map_symbol(sym).then_some(((isec as u32, sym.value, isec != own), sym.name()))
         })
         .collect();
-    labels.par_sort_by_key(|&(place, _)| place);
+    // Keep the survivor first, with aliases at the same place by name.
+    labels.par_sort_unstable();
     labels.into_iter().map(|((isec, value, _), name)| (isec, value, name)).collect()
 }
 

@@ -37,6 +37,7 @@ use mold_common::bits::align_to;
 use rayon::prelude::*;
 
 use crate::arch::Target;
+use crate::chunks::output_section::{layout_group, place_members};
 use crate::chunks::{ChunkId, OutputSection, OutputSectionId};
 use crate::context::Context;
 use crate::input_files::FileId;
@@ -238,11 +239,21 @@ impl Reach {
 /// of B - and A the first member within reach of C, before which
 /// thunks are out of the batch's reach.
 fn create_thunks<E: Target>(ctx: &mut Context<E>, reach: &mut Reach) {
+    // A single batch advances D by much less than a whole section,
+    // so use smaller groups here than in the initial layout.
+    const GROUP_SIZE: usize = 512;
     let id = reach.osec;
-    let members = std::mem::take(&mut ctx.output_sections[id.index()].members);
-    for &m in &members {
-        ctx.isecs[m].offset = UNPLACED;
-    }
+    let members = &ctx.output_sections[id.index()].members;
+    let groups: Vec<_> = members
+        .par_chunks(GROUP_SIZE)
+        .map(|m| {
+            for &id in m {
+                ctx.isecs[id].set_offset(UNPLACED);
+            }
+            layout_group(&ctx.isecs, m)
+        })
+        .collect();
+    let mut starts = Vec::new();
 
     let distance = E::BRANCH_RANGE / 2;
     let n = members.len();
@@ -253,30 +264,50 @@ fn create_thunks<E: Target>(ctx: &mut Context<E>, reach: &mut Reach) {
     let mut t = 0;
 
     while b < n {
-        // Move D forward as far as a thunk there stays within reach of B.
+        // Move D forward as far as a thunk there stays within reach
+        // of B. Place B itself immediately so we know its offset. Skip
+        // whole groups that fit and lay them out in parallel before
+        // examining the branches, handling partial groups one member
+        // at a time.
+        let fits = |end| {
+            align_to(end, THUNK_ALIGN) + MAX_THUNK_SIZE
+                <= ctx.isecs[members[b]].offset() as u64 + distance
+        };
         while d < n {
+            if b != d && d.is_multiple_of(GROUP_SIZE) {
+                let end = groups[d / GROUP_SIZE].end(offset);
+                if fits(end) {
+                    let next = (d + GROUP_SIZE).min(n);
+                    starts.push((&members[d..next], offset));
+                    offset = end;
+                    d = next;
+                    continue;
+                }
+            }
             let isec = &ctx.isecs[members[d]];
             let start = isec.align_offset(offset);
             let end = start + isec.size as u64;
-            if b != d
-                && align_to(end, THUNK_ALIGN) + MAX_THUNK_SIZE
-                    > ctx.isecs[members[b]].offset as u64 + distance
-            {
+            if b != d && !fits(end) {
                 break;
             }
-            ctx.isecs[members[d]].offset = start as u32;
+            isec.set_offset(start as u32);
             offset = end;
             d += 1;
         }
+        starts.par_iter().for_each(|&(m, start)| {
+            place_members(&ctx.isecs, m, start);
+        });
+        starts.clear();
 
-        let c = batch_end(ctx, &members, b, d);
+        let c = batch_end(ctx, members, b, d);
 
         // Unmark the symbols of the thunks out of reach of C, so that
         // they can take new entries.
-        let c_offset = if c == d { offset } else { ctx.isecs[members[c]].offset as u64 };
-        a += members[a..b]
-            .partition_point(|&m| (ctx.isecs[m].offset as u64) < c_offset.saturating_sub(distance));
-        while t < thunks.len() && thunks[t].offset < ctx.isecs[members[a]].offset as u64 {
+        let c_offset = if c == d { offset } else { ctx.isecs[members[c]].offset() as u64 };
+        a += members[a..b].partition_point(|&m| {
+            (ctx.isecs[m].offset() as u64) < c_offset.saturating_sub(distance)
+        });
+        while t < thunks.len() && thunks[t].offset < ctx.isecs[members[a]].offset() as u64 {
             for &sym in &thunks[t].syms {
                 ctx.symbols[sym].unmark();
             }
@@ -287,11 +318,11 @@ fn create_thunks<E: Target>(ctx: &mut Context<E>, reach: &mut Reach) {
         // the section's end is known closely enough: once all of it is
         // placed, only the thunks of the batches left, this one's
         // included, still go in, at its end.
-        let b_offset = ctx.isecs[members[b]].offset as u64;
+        let b_offset = ctx.isecs[members[b]].offset() as u64;
         reach.backward = reach.before.is_some_and(|before| before + c_offset <= distance);
         reach.forward = d == n
             && reach.after.is_some_and(|after| {
-                let batches = batches_left(ctx, &members, b);
+                let batches = batches_left(ctx, members, b);
                 offset + batches * (MAX_THUNK_SIZE + THUNK_ALIGN) + after - b_offset <= distance
             });
 
@@ -313,21 +344,21 @@ fn create_thunks<E: Target>(ctx: &mut Context<E>, reach: &mut Reach) {
             ctx.symbols[sym].unmark();
         }
     }
+
     let osec = &mut ctx.output_sections[id.index()];
     osec.hdr.size = offset;
     osec.thunks = thunks;
-    osec.members = members;
 }
 
 /// The end of the batch that starts at member `b`: it takes the members
 /// that end within BATCH_SIZE bytes of it, one at least, and none at D
 /// or beyond.
 fn batch_end<E: Target>(ctx: &Context<E>, members: &[InputSectionId], b: usize, d: usize) -> usize {
-    let limit = ctx.isecs[members[b]].offset as u64 + BATCH_SIZE;
+    let limit = ctx.isecs[members[b]].offset() as u64 + BATCH_SIZE;
     b + 1
         + members[b + 1..d].partition_point(|&m| {
             let isec = &ctx.isecs[m];
-            (isec.offset as u64 + isec.size as u64) < limit
+            (isec.offset() as u64 + isec.size as u64) < limit
         })
 }
 
@@ -348,39 +379,33 @@ fn batches_left<E: Target>(ctx: &Context<E>, members: &[InputSectionId], b: usiz
 /// may be out of reach and that no thunk still within reach covers (a
 /// symbol claims its entry with mark()). A thunk entry jumps to its
 /// symbol, so a branch with an addend never gets one; applying it
-/// reports it if it is out of reach. mold scans each batch's members
-/// with par_iter and dedups with the symbol's atomic mark the same way.
+/// reports it if it is out of reach.
 fn scan_batch<E: Target>(
     ctx: &Context<E>,
     batch: &[InputSectionId],
     reach: &Reach,
 ) -> Vec<SymbolId> {
-    let mut syms: Vec<SymbolId> = batch
+    // Collect candidates in branch order. Earlier thunks have already
+    // marked the targets they cover. Deduplicate this batch after the
+    // scan, so the first branch wins regardless of which worker saw it.
+    let mut syms: Vec<_> = batch
         .par_iter()
-        .fold(Vec::new, |mut syms, &id| {
+        .with_min_len(128)
+        .flat_map_iter(|&id| {
             let isec = &ctx.isecs[id];
             let file = &ctx.objs[isec.file as usize];
-            for rel in isec.rels(file) {
-                if !rel.is_func_call::<E>() || rel.addend != 0 {
-                    continue;
+            let offset = isec.offset() as u64;
+            isec.rels(file).iter().filter_map(move |rel| {
+                if !rel.is_func_call::<E>() || rel.addend(file) != 0 {
+                    return None;
                 }
-                let Some(sym) = rel.sym(file) else {
-                    continue;
-                };
-                let p = isec.offset as u64 + rel.offset as u64;
-                if requires_thunk(ctx, reach, p, sym) && ctx.symbols[sym].mark() {
-                    syms.push(sym);
-                }
-            }
-            syms
+                let sym = rel.sym(file)?;
+                let p = offset + rel.offset as u64;
+                (!ctx.symbols[sym].is_marked() && requires_thunk(ctx, reach, p, sym)).then_some(sym)
+            })
         })
-        .reduce(Vec::new, |mut syms, mut other| {
-            syms.append(&mut other);
-            syms
-        });
-    // Deterministic entry order regardless of which thread claimed
-    // each symbol.
-    syms.par_sort_unstable();
+        .collect();
+    syms.retain(|&id| ctx.symbols[id].mark());
     syms
 }
 
@@ -398,11 +423,12 @@ fn requires_thunk<E: Target>(ctx: &Context<E>, reach: &Reach, p: u64, id: Symbol
                 let target = &ctx.isecs[ctx.isecs.resolve(target as usize)];
                 match target.output_section() {
                     Some(ChunkId::Output(osec)) if osec == reach.osec => {
-                        if target.offset == UNPLACED {
+                        let offset = target.offset();
+                        if offset == UNPLACED {
                             Side::After
                         } else {
                             let distance = (E::BRANCH_RANGE / 2) as i64;
-                            let t = target.offset as u64 + sym.value;
+                            let t = offset as u64 + sym.value;
                             return !(-distance..distance).contains(&(t.wrapping_sub(p) as i64));
                         }
                     }

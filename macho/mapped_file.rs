@@ -7,22 +7,37 @@
 //! keeps lifetimes out of every data structure that refers to file
 //! contents.
 
-use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
+
+use hashbrown::HashMap;
 
 use mold_common::archive_file::Member;
 use mold_common::bytes::os_str;
+use mold_common::error::strerror;
 use mold_common::fatal;
+use mold_common::mapped_file::read_contents;
+use mold_common::mem::{leak, leak_bytes};
 
 /// Opens are memoized by path: a file named twice (a library on the
 /// command line and in an auto-link option, an archive listed
-/// repeatedly) gets one mapping, which also lets downstream caches key
-/// by data address.
-static FILE_CACHE: Mutex<Option<HashMap<PathBuf, &'static MappedFile>>> = Mutex::new(None);
+/// repeatedly) gets one mapping. Keep the exact spelling for traces
+/// and debug info even when two threads open equivalent paths.
+type Files = HashMap<&'static OsStr, &'static MappedFile>;
+static FILE_CACHE: LazyLock<Mutex<Files>> = LazyLock::new(Mutex::default);
+
+/// The files actually opened, including external members of thin archives.
+pub fn files() -> Vec<&'static MappedFile> {
+    FILE_CACHE.lock().unwrap().values().copied().collect()
+}
+
+/// Keep option files such as -filelist in the same cache for --repro.
+pub fn read(path: &Path) -> io::Result<&'static [u8]> {
+    MappedFile::open_impl(path, true).map(MappedFile::data)
+}
 
 /// The contents of the files opened so far, by file_id: a file reached
 /// by another path shares them, and so do the caches keyed by data
@@ -33,7 +48,7 @@ static FILE_CACHE: Mutex<Option<HashMap<PathBuf, &'static MappedFile>>> = Mutex:
 /// is read by the first to open it while those opening it by another
 /// path wait.
 type Contents = HashMap<FileId, &'static OnceLock<&'static [u8]>>;
-static CONTENTS: Mutex<Option<Contents>> = Mutex::new(None);
+static CONTENTS: LazyLock<Mutex<Contents>> = LazyLock::new(Mutex::default);
 
 /// A file is known by its device and inode, size and modification time
 /// (the inode of a file deleted since may be another's).
@@ -56,38 +71,6 @@ fn file_id(path: &Path, _md: &Metadata) -> io::Result<FileId> {
     std::fs::canonicalize(path)
 }
 
-// Files up to this size are read into malloc'ed memory rather than
-// mmap'ed. mmap(2) takes the process's address space lock, so with tens
-// of thousands of input files, the calls serialize at a few microseconds
-// each no matter how many threads make them. read(2) takes no such lock,
-// but copying costs memory bandwidth in proportion to the file size, so
-// large files are still mmap'ed.
-const READ_THRESHOLD: u64 = 32 * 1024;
-
-/// The `size` bytes of an open file, read or mapped.
-fn read_contents(file: &File, size: u64, path: &Path) -> &'static [u8] {
-    let display = path.display();
-    if size == 0 {
-        &[]
-    } else if size <= READ_THRESHOLD {
-        let mut buf = Vec::with_capacity(size as usize);
-        file.take(size)
-            .read_to_end(&mut buf)
-            .unwrap_or_else(|e| fatal!("{display}: read failed: {e}"));
-        if buf.len() as u64 != size {
-            fatal!("{display}: file is shorter than its reported size");
-        }
-        Vec::leak(buf)
-    } else {
-        // SAFETY: the mapping outlives every reference (it is
-        // leaked), and linkers conventionally assume inputs are
-        // not modified during the link.
-        let map = unsafe { memmap2::Mmap::map(file) }
-            .unwrap_or_else(|e| fatal!("{display}: mmap failed: {e}"));
-        Box::leak(Box::new(map))
-    }
-}
-
 // MappedFile represents an input file that is either mmap'ed or read into
 // memory. Either way, its contents are accessible through `data()`.
 #[derive(Debug)]
@@ -97,37 +80,53 @@ pub struct MappedFile {
     pub(crate) data: &'static [u8],
     /// The archive this file is a member of.
     pub parent: Option<&'static Self>,
-    /// The modification time to note for the file in debug stabs when
-    /// it is not the one of a file on disk: an archive member's, as
-    /// its header records it, or 0 for the object LTO compiled in
-    /// memory.
-    pub mtime: Option<u64>,
+    /// A thin archive stores the path of an external object. The
+    /// debugger and the build system need the file itself.
+    pub thin_member: Option<&'static Self>,
+    /// Modification time for the N_OSO debug note. Zero for objects
+    /// that only exist in memory.
+    pub mtime: u64,
+}
+
+/// Seconds since the Unix epoch, as recorded in the debug map.
+pub fn modification_time(metadata: &Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
 }
 
 impl MappedFile {
+    pub fn from_bytes(name: PathBuf, data: &'static [u8], mtime: u64) -> &'static Self {
+        leak(Self { name, data, parent: None, thin_member: None, mtime })
+    }
+
     /// A path that is not a regular file (a framework directory, say)
     /// reads as not found.
-    fn open_impl(path: &Path) -> io::Result<&'static Self> {
-        if let Some(&mf) = FILE_CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(path) {
+    fn open_impl(path: &Path, option_file: bool) -> io::Result<&'static Self> {
+        if let Some(&mf) = FILE_CACHE.lock().unwrap().get(path.as_os_str()) {
             return Ok(mf);
         }
-        let file = File::open(path)?;
+        let input = crate::repro::input_path(path);
+        let mut file = File::open(&input)?;
         let metadata = file.metadata()?;
-        if !metadata.is_file() {
+        let data = if metadata.is_file() {
+            let id = file_id(&input, &metadata)?;
+            let cell: &'static OnceLock<&'static [u8]> =
+                CONTENTS.lock().unwrap().entry(id).or_insert_with(|| leak(OnceLock::new()));
+            *cell.get_or_init(|| read_contents(&file, &metadata, path))
+        } else if option_file {
+            // Options such as -exported_symbols_list also accept /dev/null
+            // and pipes. Their reported size is not the number of bytes.
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)?;
+            leak_bytes(buf)
+        } else {
             return Err(io::Error::from(io::ErrorKind::NotFound));
-        }
-        let id = file_id(path, &metadata)?;
-        let cell: &'static OnceLock<&'static [u8]> = CONTENTS
-            .lock()
-            .unwrap()
-            .get_or_insert_with(HashMap::new)
-            .entry(id)
-            .or_insert_with(|| Box::leak(Box::new(OnceLock::new())));
-        let data = *cell.get_or_init(|| read_contents(&file, metadata.len(), path));
-        let mf: &'static Self =
-            Box::leak(Box::new(Self { name: path.to_path_buf(), data, parent: None, mtime: None }));
-        FILE_CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_path_buf(), mf);
-        Ok(mf)
+        };
+        let mf = Self::from_bytes(path.to_path_buf(), data, modification_time(&metadata));
+        Ok(FILE_CACHE.lock().unwrap().entry(mf.name.as_os_str()).or_insert(mf))
     }
 
     /// Opens a file, returning `None` if it doesn't exist. Any other
@@ -136,7 +135,7 @@ impl MappedFile {
     /// found".
     pub fn open(path: impl AsRef<Path>) -> Option<&'static Self> {
         let path = path.as_ref();
-        match Self::open_impl(path) {
+        match Self::open_impl(path, false) {
             Ok(mf) => Some(mf),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => fatal!("cannot open {}: {e}", path.display()),
@@ -145,46 +144,45 @@ impl MappedFile {
 
     /// Opens a file, handing any failure to the caller to word.
     pub fn try_open(path: impl AsRef<Path>) -> io::Result<&'static Self> {
-        Self::open_impl(path.as_ref())
+        Self::open_impl(path.as_ref(), false)
     }
 
     /// Opens a file that must exist.
     pub fn must_open(path: impl AsRef<Path>) -> &'static Self {
         let path = path.as_ref();
-        Self::open_impl(path).unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()))
+        Self::open_impl(path, false)
+            .unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()))
     }
 
-    /// Returns a view of a slice of this fat file.
-    pub fn slice(&'static self, name: PathBuf, start: usize, size: usize) -> &'static Self {
-        assert!(start <= self.size() && size <= self.size() - start);
-        Box::leak(Box::new(Self {
-            name,
-            data: &self.data[start..start + size],
-            parent: Some(self),
-            mtime: None,
-        }))
+    /// A member goes by "archive(member)" in traces and diagnostics.
+    fn member_name(&self, name: &[u8]) -> PathBuf {
+        let mut path = OsString::from(&self.name);
+        path.push("(");
+        path.push(os_str(name));
+        path.push(")");
+        path.into()
     }
 
-    /// Returns a member of this archive, named "archive(member)" as ld64
-    /// reports it, with the modification time its header records.
-    pub fn member(&'static self, member: &Member) -> &'static Self {
-        let mut name = OsString::from(&self.name);
-        name.push("(");
-        name.push(os_str(member.name));
-        name.push(")");
-        Box::leak(Box::new(Self {
-            name: PathBuf::from(name),
-            data: member.data,
-            parent: Some(self),
-            mtime: Some(member.date),
-        }))
+    /// Open a thin member in the task that parses it. Defer errors to
+    /// the reader so it reports the first missing member in input order.
+    pub fn open_member(&'static self, entry: Member) -> Result<&'static Self, String> {
+        let name = self.member_name(entry.name);
+        let parent = Some(self);
+        let member = if self.data.starts_with(b"!<thin>\n") {
+            let path = self.name.with_file_name(os_str(entry.name));
+            let file = Self::try_open(&path)
+                .map_err(|e| format!("cannot open {}: {}", path.display(), strerror(&e)))?;
+            Self { name, parent, thin_member: Some(file), ..*file }
+        } else {
+            Self { name, data: entry.data, parent, thin_member: None, mtime: entry.date }
+        };
+        Ok(leak(member))
     }
 
     /// A file the linker made in memory, under the name of the input it
     /// stands for (see mergeable::synthesize_object).
     pub fn synthesized(name: PathBuf, data: Vec<u8>) -> &'static Self {
-        let data = Vec::leak(data);
-        Box::leak(Box::new(Self { name, data, parent: None, mtime: None }))
+        Self::from_bytes(name, leak_bytes(data), 0)
     }
 
     pub fn size(&self) -> usize {
@@ -203,16 +201,18 @@ impl MappedFile {
 /// that can't be mapped - a directory - or an empty one.
 pub fn unreadable_file(path: &Path, e: &std::io::Error) -> String {
     let p = path.display();
-    let found = std::fs::metadata(path).ok().filter(|_| e.kind() == std::io::ErrorKind::NotFound);
+    let found = std::fs::metadata(crate::repro::input_path(path))
+        .ok()
+        .filter(|_| e.kind() == std::io::ErrorKind::NotFound);
     match found {
         Some(md) if md.len() == 0 => "file is empty".to_string(),
         Some(_) => {
             let e = std::io::Error::from_raw_os_error(libc::EINVAL);
-            let errno = mold_common::error::strerror(&e);
+            let errno = strerror(&e);
             format!("cannot map {p}: {errno}")
         }
         None => {
-            let errno = mold_common::error::strerror(e);
+            let errno = strerror(e);
             format!("cannot open {p}: {errno}")
         }
     }

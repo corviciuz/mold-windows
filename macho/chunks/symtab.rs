@@ -34,6 +34,7 @@ use crate::context::Context;
 use crate::input_files::{
     FileId, LocalSymbol, ObjectFile, SymtabBlock, should_write_to_local_symtab,
 };
+use crate::input_sections::InputSection;
 use crate::macho::*;
 use crate::symbol::{Symbol, SymbolId};
 
@@ -256,8 +257,8 @@ impl StabPlan {
                 }
                 ent.value.set(addr.1);
             }
-            // A nameless entry gets the empty string after the string
-            // table's leading space.
+            // The string table starts " \0". Offset 0 would name a
+            // closing N_SO " " and lldb would miss the unit's end.
             ent.stroff.set(match stab.shared_strx(strx_of) {
                 Some(strx) => strx,
                 None if stab.name.is_empty() => 1,
@@ -359,19 +360,20 @@ fn plan_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize, cwd: &Path) ->
     if !obj.is_reachable {
         return StabPlan::default();
     }
-    if obj.mach_syms.iter().any(|n| n.n_type == N_OSO) {
+    if obj.mach_syms[obj.local_range()].iter().any(|n| n.n_type == N_OSO) {
         return copy_object_stabs(ctx, obj_idx);
     }
     if !obj.has_debug_info {
         return StabPlan::default();
     }
 
-    let mut plan = StabPlan { fixed: object_stabs_opening(ctx, obj, cwd), ..Default::default() };
+    let mut plan = StabPlan::default();
     // The symbols' notes, in symbol-table order. ld-prime lists a
     // unit's notes by address instead, but no reader depends on that:
     // dsymutil and lldb map each unit's notes by name, and an N_FUN pair
     // stays together either way.
-    for (msym, &sym_id) in obj.mach_syms.iter().zip(&obj.symbols) {
+    for (i, msym) in obj.mach_syms.iter().enumerate() {
+        let sym_id = obj.symbols[i];
         let sym = &ctx.symbols[sym_id];
         // A tentative definition gets its note in each object that
         // declares it. A global with an assembler-local name (Swift's
@@ -384,8 +386,14 @@ fn plan_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize, cwd: &Path) ->
         {
             continue;
         }
-        plan.syms.extend(symbol_stabs(ctx, obj, sym_id, msym, common));
+        plan.syms.extend(symbol_stabs(ctx, obj, i, common));
     }
+    // An N_OSO makes dsymutil open the file even when it has no
+    // symbols to map. Avoid that, and reading its DWARF here, too.
+    if plan.syms.is_empty() {
+        return plan;
+    }
+    plan.fixed = object_stabs_opening(ctx, obj, cwd);
     plan.closed = true;
     plan.len = plan.fixed.len() + plan.syms.iter().map(|s| s.len()).sum::<usize>() + 1;
     plan
@@ -395,12 +403,10 @@ fn plan_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize, cwd: &Path) ->
 /// copied through: the address-bearing entries rebased to their
 /// subsections' output addresses, and those of dead subsections or ones
 /// coalesced away dropped. An N_GSYM names its symbol instead, with no
-/// address, and goes as the symbol does (see copy_global_stab). Each
-/// unit's N_SO and N_OSO entries go through even if none of its notes
-/// does, and dsymutil then maps nothing from that object.
+/// address, and goes as the symbol does (see copy_global_stab).
 fn copy_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize) -> StabPlan {
     let obj = &ctx.objs[obj_idx];
-    let mut out = Vec::new();
+    let mut out: Vec<Stab> = Vec::new();
     // Entries whose value is an address in the object (sect
     // says which section); an N_FUN with an empty name holds the
     // function's size instead.
@@ -411,37 +417,50 @@ fn copy_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize) -> StabPlan {
                 N_FUN | N_BNSYM | N_ENSYM | N_STSYM | N_LCSYM | N_SLINE | N_ECOMM | N_ECOML
             )
     };
-    // The object's own local symbols by name, for the notes that
-    // name them.
-    let r = obj.local_range();
-    let locals: hashbrown::HashMap<&[u8], (SymbolId, &MachSym)> = obj.mach_syms[r.clone()]
-        .iter()
-        .zip(&obj.symbols[r])
-        .filter(|(n, _)| !n.is_stab())
-        .map(|(n, &id)| (ctx.symbols[id].name(), (id, n)))
-        .collect();
+    // Any local of the same name can share a note's string. Prefer a
+    // demoted private external, as only it can also own an N_GSYM.
+    let mut locals = hashbrown::HashMap::new();
+    for i in obj.local_range() {
+        let n = &obj.mach_syms[i];
+        if n.is_stab() || n.is_extern() {
+            continue;
+        }
+        let name = ctx.symbols[obj.symbols[i]].name();
+        if n.n_type & N_PEXT != 0 {
+            locals.insert(name, i);
+        } else {
+            locals.entry(name).or_insert(i);
+        }
+    }
     let mut skip_size = false;
-    let mut in_unit = false;
-    for (msym, &sym_id) in obj.mach_syms.iter().zip(&obj.symbols) {
-        if !msym.is_stab() {
+    let mut unit_start = None;
+    // N_BNSYM, N_FUN and N_ENSYM carry the same address. Translate it
+    // once, including when the whole function was discarded.
+    let mut last_input = (0, 0);
+    let mut last_output = None;
+    for i in obj.local_range() {
+        let msym = &obj.mach_syms[i];
+        // Only -add_ast_path on this link supplies Swift modules.
+        // An earlier link's paths may no longer exist.
+        if !msym.is_stab() || msym.n_type == N_AST {
             continue;
         }
         let mut ent = *msym;
-        let name = ctx.symbols[sym_id].name();
-        // A closing N_SO before the first unit (ld-prime's -r outputs
-        // open their stabs with one) closes nothing: it is not copied.
-        if msym.n_type == N_SO && name.is_empty() {
-            if !std::mem::replace(&mut in_unit, false) {
-                continue;
+        let name = ctx.symbols[obj.symbols[i]].name();
+        if msym.n_type == N_SO {
+            if name.is_empty() {
+                // ld-prime's -r outputs start with a closing N_SO.
+                let Some(start) = unit_start.take() else { continue };
+                // The -r link combined several units. Drop the opening
+                // notes of each one that lost all its symbols.
+                if out[start..].iter().all(|s| matches!(s.ent.n_type, N_SO | N_OSO)) {
+                    out.truncate(start);
+                    continue;
+                }
+            } else {
+                unit_start.get_or_insert(out.len());
             }
-        } else {
-            in_unit = true;
         }
-        // The string table starts " \0": offset 1 is the empty
-        // name (a closing N_SO, an N_FUN size entry); offset 0
-        // would read as the name " ", and lldb then never sees
-        // the unit's end.
-        ent.stroff.set(if name.is_empty() { 1 } else { 0 });
         // -reproducible (or ZERO_AR_DATE) zeroes the modification time
         // the earlier link wrote, as it does an object's own.
         if msym.n_type == N_OSO && ctx.args.zero_ar_date {
@@ -452,22 +471,30 @@ fn copy_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize) -> StabPlan {
             continue;
         }
         if addressed(msym) {
-            let Some((isec, off)) = noted_subsec(ctx, obj, msym.sect, msym.value.get()) else {
+            let (sect, addr) = (msym.sect, msym.value.get());
+            if last_input != (sect, addr) {
+                last_input = (sect, addr);
+                last_output =
+                    obj.find_symbol_subsec(&ctx.isecs, sect, addr).and_then(|(id, off)| {
+                        let isec = noted_subsec(ctx, id)?;
+                        Some((isec.sect_idx(ctx), isec.addr(ctx) + off))
+                    });
+            }
+            let Some((sect, addr)) = last_output else {
                 // Dead code: drop the note, and a function's size
                 // entry with it.
                 skip_size = msym.n_type == N_FUN;
                 continue;
             };
-            let isec = &ctx.isecs[isec];
-            ent.value.set(isec.addr(ctx) + off);
-            ent.sect = isec.sect_idx(ctx);
+            ent.value.set(addr);
+            ent.sect = sect;
         } else if msym.n_type == N_FUN && skip_size {
             skip_size = false;
             continue;
         }
         let name_of = match msym.n_type {
             N_FUN | N_STSYM | N_LCSYM if !name.is_empty() => {
-                locals.get(name).map(|&(id, _)| id).or_else(|| ctx.symbols.lookup(name))
+                locals.get(name).map(|&i| obj.symbols[i]).or_else(|| ctx.symbols.lookup(name))
             }
             _ => None,
         };
@@ -488,43 +515,46 @@ fn copy_global_stab<E: Target>(
     obj_idx: usize,
     name: &'static [u8],
     ent: MachSym,
-    locals: &hashbrown::HashMap<&[u8], (SymbolId, &MachSym)>,
+    locals: &hashbrown::HashMap<&[u8], usize>,
 ) -> Option<Stab> {
-    let obj = &ctx.objs[obj_idx];
-    if let Some(&(id, msym)) = locals.get(name) {
-        let sect = if msym.ty() == N_ABS {
-            0
-        } else {
-            let (isec, _) = noted_subsec(ctx, obj, msym.sect, msym.value.get())?;
-            ctx.isecs[isec].sect_idx(ctx)
-        };
-        let ent = MachSym { n_type: N_STSYM, sect, ..ent };
-        return Some(Stab { name, ent, value_of: Some(id), name_of: Some(id) });
+    if let Some(id) = ctx.symbols.lookup(name) {
+        let sym = &ctx.symbols[id];
+        let own = matches!(sym.file(), Some(FileId::Obj(o)) if o as usize == obj_idx);
+        if own || is_still_common(ctx, id) {
+            return crate::dead_strip::is_live_definition(ctx, sym).then(|| {
+                let ent = MachSym { sect: 0, value: U64::new(0), ..ent };
+                Stab { name, ent, value_of: None, name_of: Some(id) }
+            });
+        }
     }
-    let id = ctx.symbols.lookup(name)?;
-    let own = matches!(ctx.symbols[id].file(), Some(FileId::Obj(o)) if o as usize == obj_idx);
-    (own || is_still_common(ctx, id)).then(|| {
-        let ent = MachSym { sect: 0, value: U64::new(0), ..ent };
-        Stab { name, ent, value_of: None, name_of: Some(id) }
-    })
+    let obj = &ctx.objs[obj_idx];
+    let i = *locals.get(name)?;
+    let msym = &obj.mach_syms[i];
+    if msym.n_type & N_PEXT == 0 {
+        return None;
+    }
+    let id = obj.symbols[i];
+    let sect = if msym.ty() == N_ABS {
+        if !crate::dead_strip::is_live_definition(ctx, &ctx.symbols[id]) {
+            return None;
+        }
+        0
+    } else {
+        let (isec, _) = obj.symbol_subsec(&ctx.isecs, i)?;
+        noted_subsec(ctx, isec)?.sect_idx(ctx)
+    };
+    let ent = MachSym { n_type: N_STSYM, sect, ..ent };
+    Some(Stab { name, ent, value_of: Some(id), name_of: Some(id) })
 }
 
-/// The live subsection holding an object's symbol or note at
-/// `sect`/`value`, with the offset in it, unless it was coalesced
-/// away (see is_coalesced_away): ld-prime notes the survivor's
-/// symbols only.
-fn noted_subsec<E: Target>(
-    ctx: &Context<E>,
-    obj: &ObjectFile,
-    sect: u8,
-    value: u64,
-) -> Option<(usize, u64)> {
-    let (isec, off) = obj.find_symbol_subsec(&ctx.isecs, sect, value)?;
+/// The live subsection holding a symbol or note, unless it was
+/// coalesced away. ld-prime notes the survivor's symbols only.
+fn noted_subsec<E: Target>(ctx: &Context<E>, isec: usize) -> Option<&InputSection> {
     if is_coalesced_away(ctx, isec) {
         return None;
     }
-    let isec = ctx.isecs.resolve(isec);
-    ctx.isecs[isec].is_alive().then_some((isec, off))
+    let isec = &ctx.isecs[ctx.isecs.resolve(isec)];
+    isec.is_alive().then_some(isec)
 }
 
 /// Whether a subsection gave way to another input's copy: a weak
@@ -570,15 +600,15 @@ pub(crate) fn object_stabs_opening<E: Target>(
         let name = leak_bytes(name.to_vec());
         out.push(Stab::new(name, MachSym { n_type: N_SO, ..Default::default() }, None));
     }
-    let path = match obj.mf.parent {
-        Some(parent) if parent.name.is_absolute() => obj.mf.name.clone(),
-        Some(_) | None if obj.mf.name.is_absolute() => obj.mf.name.clone(),
-        // An object ThinLTO compiled in memory has no name, here either.
-        None if obj.mf.name.as_os_str().is_empty() => std::path::PathBuf::new(),
-        _ => cwd.join(&obj.mf.name),
+    // A debugger opens a thin archive member directly.
+    let mf = obj.mf.thin_member.unwrap_or(obj.mf);
+    let path = if mf.name.as_os_str().is_empty() {
+        // An object ThinLTO compiled in memory has no name.
+        std::path::PathBuf::new()
+    } else {
+        cwd.join(&mf.name)
     };
-    let path = crate::filetype::without_fat_arch(path_bytes(&path));
-    let mut oso_name = path.clone();
+    let mut oso_name = crate::filetype::without_fat_arch(path_bytes(&path));
     // -oso_prefix strips a leading path from every N_OSO, so
     // debug builds relocated to another machine (or built in a
     // sandbox) can still find their objects relative to a
@@ -596,17 +626,7 @@ pub(crate) fn object_stabs_opening<E: Target>(
     // an archive member's is its header's, and the LTO object's 0
     // unless -object_path_lto wrote it out. ZERO_AR_DATE, set to
     // anything, or -reproducible zeroes them all.
-    let mtime = if ctx.args.zero_ar_date {
-        0
-    } else if let Some(date) = obj.mf.mtime {
-        date
-    } else {
-        std::fs::metadata(mold_common::bytes::os_str(&path))
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs())
-    };
+    let mtime = if ctx.args.zero_ar_date { 0 } else { mf.mtime };
     out.push(Stab::new(
         leak_bytes(oso_name),
         MachSym {
@@ -629,10 +649,11 @@ pub(crate) fn object_stabs_opening<E: Target>(
 fn symbol_stabs<E: Target>(
     ctx: &Context<E>,
     obj: &ObjectFile,
-    sym_id: SymbolId,
-    msym: &MachSym,
+    i: usize,
     common: bool,
 ) -> Option<SymbolStabs> {
+    let msym = &obj.mach_syms[i];
+    let sym_id = obj.symbols[i];
     let sym = &ctx.symbols[sym_id];
     let global = SymbolStabs { sym: sym_id, size: 0, sect: 0, n_type: N_GSYM };
     let Some(isec) = sym.input_section().map(|i| i as usize) else {
@@ -640,8 +661,9 @@ fn symbol_stabs<E: Target>(
     };
     // The symbol has moved to the survivor if its subsection was
     // coalesced away; its own is the one to look at.
-    if msym.ty() == N_SECT && noted_subsec(ctx, obj, msym.sect, msym.value.get()).is_none() {
-        return None;
+    if msym.ty() == N_SECT {
+        let (original, _) = obj.symbol_subsec(&ctx.isecs, i)?;
+        noted_subsec(ctx, original)?;
     }
     let isec = &ctx.isecs[ctx.isecs.resolve(isec)];
     let hdr = isec.hdr(&ctx.objs[isec.file as usize]);
@@ -679,38 +701,40 @@ pub const STAB_END: MachSym =
 /// stubs. -x drops them all, the demoted private externals too, as ld64
 /// lists no local symbol under it. (ld-prime lists them by address, the
 /// names at one address by rank, a subsection's own name last.)
-fn plan_local_symbols<E: Target>(ctx: &Context<E>, pexts: &[usize]) -> Vec<NamedEntry> {
+fn plan_local_symbols<E: Target>(ctx: &Context<E>, classes: &[SymbolClass]) -> Vec<NamedEntry> {
     if ctx.args.strip_locals {
         return Vec::new();
     }
     let per_obj: Vec<Vec<LocalSymbol>> =
         ctx.objs.par_iter().enumerate().map(|(i, obj)| obj.populate_symtab(ctx, i)).collect();
-    let mut ents: Vec<NamedEntry> = Vec::with_capacity(per_obj.iter().map(Vec::len).sum());
+    let pexts =
+        crate::symbol::symbols_in_file_order(ctx, |id| classes[id as usize] == SymbolClass::Pext);
+    let synthetic = linker_locals(ctx);
+    let nlocals = per_obj.iter().map(Vec::len).sum::<usize>();
+    let mut ents = Vec::with_capacity(nlocals + pexts.len() + synthetic.len());
     ents.extend(per_obj.into_iter().flatten().map(|l| (l.name, l.msym, l.sym)));
 
     // Private external symbols resolve globally but appear as locals
     // (with N_PEXT still set) in the output.
-    for &i in pexts {
-        let sym = &ctx.symbols[i];
-        let id = Some(i as SymbolId);
+    ents.par_extend(pexts.par_iter().map(|&id| {
+        let sym = &ctx.symbols[id];
+        let id = Some(id);
         let (ent, id) = match (sym.file(), sym.input_section()) {
             (_, Some(isec)) => {
                 let isec = &ctx.isecs[ctx.isecs.resolve(isec as usize)];
                 (MachSym { n_type: N_SECT | N_PEXT, ..local_msym(isec.sect_idx(ctx), 0) }, id)
             }
-            // A hidden __mh_execute_header (an export list that omits
-            // it, or -no_exported_symbols) sits in the first section,
-            // the mach header.
-            (Some(FileId::Obj(o)), None) if ctx.is_internal(o as usize) => {
-                (MachSym { n_type: N_SECT | N_PEXT, ..local_msym(1, 0) }, id)
+            // A hidden __mh_execute_header or layout alias.
+            (_, None) if sym.layout_sect != 0 => {
+                (MachSym { n_type: N_SECT | N_PEXT, ..local_msym(sym.layout_sect, 0) }, id)
             }
             (_, None) => (MachSym { n_type: N_ABS | N_PEXT, ..local_msym(0, sym.value) }, None),
         };
         // A demoted weak definition keeps N_WEAK_DEF.
         let desc = if sym.is_weak_def() { N_WEAK_DEF } else { 0 };
-        ents.push((local_symbol_name(sym.name()), MachSym { desc: U16::new(desc), ..ent }, id));
-    }
-    ents.extend(linker_locals(ctx));
+        (local_symbol_name(sym.name()), MachSym { desc: U16::new(desc), ..ent }, id)
+    }));
+    ents.extend(synthetic);
     ents
 }
 
@@ -810,10 +834,8 @@ pub fn create_output_symtab<E: Target>(
     drop(t);
 
     // Local symbols, then the debugger's notes: N_AST paths and stabs.
-    let pexts: Vec<usize> =
-        (0..classes.len()).into_par_iter().filter(|&i| classes[i] == SymbolClass::Pext).collect();
     let t = ctx.timer("symtab-locals");
-    let locals = plan_local_symbols(ctx, &pexts);
+    let locals = plan_local_symbols(ctx, &classes);
     drop(t);
 
     // Debug stabs (see plan_stabs).
@@ -825,7 +847,7 @@ pub fn create_output_symtab<E: Target>(
     // Undefined (imported) symbols, sorted by name.
     let mut undefs: Vec<usize> =
         (0..classes.len()).into_par_iter().filter(|&i| classes[i] == SymbolClass::Undef).collect();
-    undefs.par_sort_unstable_by_key(|&i| name_sort_key(ctx.symbols[i].name()));
+    undefs.par_sort_by_cached_key(|&i| name_sort_key(ctx.symbols[i].name()));
 
     // Every range's size is known now: the entries and their names are
     // allocated once, and each range is filled in parallel. The names
@@ -879,11 +901,12 @@ pub fn create_output_symtab<E: Target>(
     undefs.par_iter().enumerate().for_each(|(k, &id)| {
         entry_of[id].store((nlocal + nglobals + k) as u32, Ordering::Relaxed);
     });
-    data.output_sym_indices = entry_of.into_iter().map(AtomicU32::into_inner).collect();
+    let indices: Vec<u32> = entry_of.into_iter().map(AtomicU32::into_inner).collect();
     data.strx_of = strx_of.into_iter().map(AtomicU32::into_inner).collect();
     data.set_stabs(ctx, planned, stabs_start, strtab_end);
 
-    make_indirect_aliases(ctx, &mut data);
+    make_indirect_aliases(ctx, &mut data, &indices);
+    data.output_sym_indices = indices;
     drop(t);
 
     data
@@ -903,7 +926,7 @@ fn indexed_imports<E: Target>(ctx: &Context<E>) -> Vec<bool> {
         .copied()
         .chain(ctx.objc_stubs.msgsend_sym)
         .chain(ctx.stub_helper.dyld_stub_binder)
-        .chain(ctx.indirect_aliases.iter().map(|&(_, target)| target));
+        .chain(ctx.indirect_aliases.values().copied());
     for id in slots {
         indexed[id as usize] = true;
     }
@@ -923,7 +946,7 @@ enum SymbolClass {
 /// Classifies every symbol (see SymbolClass) in one parallel pass,
 /// instead of a full scan over millions of slots for each class. An
 /// import is listed if live code or data uses it (dead stripping
-/// refreshes which do, see dead_strip::mark_live_references) or the
+/// refreshes which do, see dead_strip::sweep) or the
 /// image points at it by index (`indexed`), as mold-rust lists the
 /// imports it uses. (ld-prime also lists, unbound, the imports only
 /// bitcode or code its own dead stripping removed referred to, and the
@@ -948,10 +971,9 @@ fn classify_symbols<E: Target>(ctx: &Context<E>, indexed: &[bool]) -> Vec<Symbol
             if sym.is_extern()
                 && sym.is_private_extern()
                 && matches!(sym.file(), Some(FileId::Obj(o)) if ctx.objs[o as usize].is_reachable)
-                && match sym.input_section() {
-                    Some(isec) => ctx.isecs[ctx.isecs.resolve(isec as usize)].is_alive(),
-                    None => !ctx.indirect_aliases.iter().any(|&(a, _)| a == i as u32),
-                }
+                && crate::dead_strip::is_live_definition(ctx, sym)
+                && (sym.input_section().is_some()
+                    || !ctx.indirect_aliases.contains_key(&(i as u32)))
             {
                 // A private external becomes a local, and a label
                 // is not emitted (clang's __OBJC_LABEL_PROTOCOL_$_X is
@@ -974,15 +996,13 @@ fn global_entry<E: Target>(ctx: &Context<E>, i: SymbolId) -> NamedEntry {
         (_, Some(isec)) => {
             (N_SECT | N_EXT, ctx.isecs[ctx.isecs.resolve(isec as usize)].sect_idx(ctx), 0)
         }
-        // A synthesized symbol with no section (__mh_execute_header)
-        // sits in the first section: the mach header. Nothing slides
-        // a -static image without -pie, and there it is absolute, in no
-        // section. (ld-prime keeps the section number.)
-        (Some(FileId::Obj(o)), None) if ctx.is_internal(o as usize) => {
+        // Nothing slides a -static image without -pie, and there a
+        // layout symbol is absolute. (ld-prime keeps the section number.)
+        (_, None) if sym.layout_sect != 0 => {
             if ctx.args.static_link && !ctx.args.pie {
                 (N_ABS | N_EXT, 0, REFERENCED_DYNAMICALLY)
             } else {
-                (N_SECT | N_EXT, 1, REFERENCED_DYNAMICALLY)
+                (N_SECT | N_EXT, sym.layout_sect, REFERENCED_DYNAMICALLY)
             }
         }
         (_, None) => (N_ABS | N_EXT, 0, 0),
@@ -1036,26 +1056,29 @@ fn msym_library_ordinal<E: Target>(ctx: &Context<E>, sym: &Symbol) -> u8 {
     }
 }
 
-/// Makes each alias of an imported symbol an N_INDR entry whose value
-/// is the string-table offset of the name it stands for: the string of
-/// the import's own entry. (ld-prime writes the name again after the
-/// alias's.) The slot is detached from the symbol so copy_symtab leaves
-/// `value` alone.
-fn make_indirect_aliases<E: Target>(ctx: &Context<E>, data: &mut SymtabSection) {
+/// Makes each alias of an imported or undefined symbol an N_INDR
+/// entry. Its value is the string-table offset of its target's name,
+/// shared with the target's own entry. Detach the slot from the
+/// symbol so copy_symtab leaves `value` alone.
+pub(crate) fn make_indirect_aliases<E: Target>(
+    ctx: &Context<E>,
+    data: &mut SymtabSection,
+    indices: &[u32],
+) {
     let (stabs_start, nstabs) = (data.stabs_start, data.nstabs);
     let entry = |index: u32| {
         let index = index as usize;
         if index < stabs_start { index } else { index - nstabs }
     };
-    for &(alias, target) in &ctx.indirect_aliases {
-        let a = data.output_sym_indices[alias as usize];
-        let t = data.output_sym_indices[target as usize];
+    for (&alias, &target) in &ctx.indirect_aliases {
+        let a = indices[alias as usize];
+        let t = indices[target as usize];
         if a == u32::MAX || t == u32::MAX {
             continue;
         }
         let target_strx = data.entries[entry(t)].0.stroff;
         let ent = &mut data.entries[entry(a)];
-        ent.0.n_type = N_INDR | N_EXT;
+        ent.0.n_type = N_INDR | (ent.0.n_type & !N_TYPE);
         ent.0.sect = 0;
         ent.0.desc.set(0);
         ent.0.value.set(target_strx.get() as u64);

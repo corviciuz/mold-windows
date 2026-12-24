@@ -63,6 +63,7 @@ pub fn construct<E: Target>(ctx: &mut Context<E>) {
     let mut b = Builder::new(ctx);
     b.add_object_entries();
     let selrefs = b.add_objc_entries();
+    b.add_linker_aliases();
     b.add_object_fixups();
     b.add_objc_fixups(&selrefs);
     b.add_objc_placeholders();
@@ -267,8 +268,17 @@ impl<'a, E: Target> Builder<'a, E> {
                 continue;
             }
             let debug = self.add_debug_record(obj);
+            // Group the object's symbols by subsection once. Scanning
+            // all symbols for each entry's label and aliases would be
+            // quadratic. Keep aliases in symbol table order.
+            let mut syms: Vec<usize> = (0..obj.sym_subsecs.len())
+                .filter(|&i| obj.sym_subsecs[i] != crate::symbol::NONE)
+                .collect();
+            syms.sort_by_key(|&i| obj.sym_subsecs[i]);
             for &id in &obj.subsecs {
-                self.add_isec_entry(obj, id, debug);
+                let start = syms.partition_point(|&i| obj.sym_subsecs[i] < id);
+                let len = syms[start..].partition_point(|&i| obj.sym_subsecs[i] == id);
+                self.add_isec_entry(obj, id, debug, &syms[start..start + len]);
             }
             self.add_absolute_entries(obj_idx);
             self.add_tentative_defs(obj_idx, debug);
@@ -306,7 +316,7 @@ impl<'a, E: Target> Builder<'a, E> {
 
     /// A live subsection's entry (its records', if it is a list of
     /// them), and those of its aliases.
-    fn add_isec_entry(&mut self, obj: &ObjectFile, id: u32, debug: u16) {
+    fn add_isec_entry(&mut self, obj: &ObjectFile, id: u32, debug: u16, syms: &[usize]) {
         let ctx = self.ctx;
         let isec = &ctx.isecs[id];
         if !isec.is_alive() {
@@ -314,7 +324,10 @@ impl<'a, E: Target> Builder<'a, E> {
         }
         let hdr = isec.hdr(obj);
         if isec.replacement != NO_REPLACEMENT {
-            return self.add_folded_function(obj, id, debug);
+            if isec.is_icf_removed() {
+                self.add_folded_function(obj, id, debug, syms);
+            }
+            return;
         }
         if !has_entries(hdr) {
             return;
@@ -324,7 +337,7 @@ impl<'a, E: Target> Builder<'a, E> {
         // aliases.
         let literal = merges_by_content(hdr);
         let record = crate::input_files::is_record_list(hdr, obj.subsections_via_symbols);
-        let label = if record { None } else { isec.label_index(ctx) };
+        let label = if record { None } else { isec.label_index(ctx, syms.iter().copied()) };
         let (content_type, custom) = self.content_type(hdr);
         let mut entry = match label {
             Some(i) => named_entry(ctx, obj, i, content_type, debug),
@@ -354,7 +367,7 @@ impl<'a, E: Target> Builder<'a, E> {
             self.sym_entry.insert(obj.symbols[i], To::Entry(entry_idx));
         }
         if !record && !literal {
-            self.add_aliases(obj, id, label, entry_idx, debug);
+            self.add_aliases(obj, id, label, entry_idx, debug, syms);
         }
     }
 
@@ -365,15 +378,14 @@ impl<'a, E: Target> Builder<'a, E> {
     /// an exported Swift function folded so. Its other symbols are
     /// aliases of that alias; its target is filled in once every entry
     /// is made.
-    fn add_folded_function(&mut self, obj: &ObjectFile, id: u32, debug: u16) {
+    fn add_folded_function(&mut self, obj: &ObjectFile, id: u32, debug: u16, syms: &[usize]) {
         let ctx = self.ctx;
-        let Some(label) = ctx.isecs[id as usize].label_index(ctx) else { return };
+        let Some(label) = ctx.isecs[id as usize].label_index(ctx, syms.iter().copied()) else {
+            return;
+        };
         let sym_id = obj.symbols[label];
-        // (A losing copy of a weak definition, whose symbol is the
-        // winner's, which may be the folded one, has no entry at all.)
-        if !ctx.folded_subsec_names.contains(&sym_id)
-            || ctx.symbols[sym_id].input_section() != Some(id)
-        {
+        // Another object's definition may have won this label.
+        if ctx.symbols[sym_id].input_section() != Some(id) {
             return;
         }
         let (scope, kind) = linkage(ctx, &obj.mach_syms[label], sym_id);
@@ -383,7 +395,7 @@ impl<'a, E: Target> Builder<'a, E> {
         let idx = self.push_entry(alias, None);
         self.folded.push((idx, id));
         self.sym_entry.insert(sym_id, To::Entry(idx));
-        self.add_aliases(obj, id, Some(label), idx, debug);
+        self.add_aliases(obj, id, Some(label), idx, debug, syms);
     }
 
     /// The bytes of a subsection: the image's where the link put it
@@ -392,13 +404,14 @@ impl<'a, E: Target> Builder<'a, E> {
         if matches!(hdr.section_type(), S_ZEROFILL | S_GB_ZEROFILL | S_THREAD_LOCAL_ZEROFILL) {
             return Content::None;
         }
+        let offset = isec.offset();
         match isec.output_section() {
-            Some(chunk) if isec.offset != u32::MAX => {
+            Some(chunk) if offset != u32::MAX => {
                 let out = self.ctx.chunk_header(chunk);
                 if out.is_zerofill() {
                     Content::None
                 } else {
-                    Content::Image(out.fileoff + isec.offset as u64)
+                    Content::Image(out.fileoff + offset as u64)
                 }
             }
             _ => Content::Pool(isec.contents()),
@@ -415,24 +428,20 @@ impl<'a, E: Target> Builder<'a, E> {
         label: Option<usize>,
         entry: u32,
         debug: u16,
+        syms: &[usize],
     ) {
         let ctx = self.ctx;
         let isec = &ctx.isecs[id];
         let start = isec.input_addr as u64;
         let end = start + isec.size as u64;
-        let syms = (0..obj.mach_syms.len()).filter(|&i| {
-            let n = &obj.mach_syms[i];
-            Some(i) != label
-                && !n.is_stab()
-                && n.ty() == N_SECT
-                && n.sect as u32 == isec.shndx + 1
-                && (start..end.max(start + 1)).contains(&n.value.get())
-                && !crate::input_sections::is_private_label(ctx.symbols[obj.symbols[i]].name())
-        });
-        for i in syms {
+        for &i in syms {
             let sym_id = obj.symbols[i];
             let sym = &ctx.symbols[sym_id];
-            if sym.input_section() != Some(id) {
+            if Some(i) == label
+                || sym.input_section() != Some(id)
+                || obj.mach_syms[i].value.get() >= end.max(start + 1)
+                || crate::input_sections::is_private_label(sym.name())
+            {
                 continue;
             }
             let (scope, kind) = linkage(ctx, &obj.mach_syms[i], sym_id);
@@ -449,6 +458,34 @@ impl<'a, E: Target> Builder<'a, E> {
         }
     }
 
+    /// The aliases defined by -alias or N_INDR have no label in the
+    /// target's subsection. Emit them once all the definitions are
+    /// known, before any relocation needs to name one.
+    fn add_linker_aliases(&mut self) {
+        let ctx = self.ctx;
+        for &(id, target) in &ctx.mergeable_record.aliases {
+            let sym = &ctx.symbols[id];
+            if !sym.is_defined() || !crate::dead_strip::is_live_definition(ctx, sym) {
+                continue;
+            }
+            let scope = if !sym.is_extern() {
+                scope::LOCAL
+            } else if sym.is_private_extern() {
+                scope::HIDDEN
+            } else {
+                scope::GLOBAL
+            };
+            let kind = if sym.is_weak_def() { kind::WEAK_DEF_ALIAS } else { kind::ALIAS };
+            let mut alias = OutEntry::new(scope, kind, ctype::NONE);
+            alias.name = Some(sym.name());
+            alias.no_dead_strip = sym.no_dead_strip();
+            let (to, off) = self.sym_target(target);
+            alias.fixups.push(OutFixup::new(0, to, fk::ALIAS_OF, off));
+            let idx = self.push_entry(alias, None);
+            self.sym_entry.insert(id, To::Entry(idx));
+        }
+    }
+
     /// The absolute symbols an object defines, each an entry whose
     /// eight bytes are its value.
     fn add_absolute_entries(&mut self, obj_idx: usize) {
@@ -459,6 +496,7 @@ impl<'a, E: Target> Builder<'a, E> {
             if n.is_stab()
                 || n.ty() != N_ABS
                 || sym.file() != Some(FileId::Obj(obj_idx as u32))
+                || !crate::dead_strip::is_live_definition(ctx, sym)
                 || self.sym_entry.contains_key(&sym_id)
             {
                 continue;
@@ -580,12 +618,13 @@ impl<'a, E: Target> Builder<'a, E> {
             return None;
         }
         let ctx = self.ctx;
+        let addend = r.addend(&ctx.objs[obj]);
         let (slot, off) = match r.target() {
             RelocTarget::Sym(idx) => {
                 let sym = &ctx.symbols[ctx.objs[obj].symbols[idx as usize]];
-                (sym.input_section()?, sym.value as i64 + r.addend)
+                (sym.input_section()?, sym.value as i64 + addend)
             }
-            RelocTarget::Section(slot) => (slot, r.addend),
+            RelocTarget::Section(slot) => (slot, addend),
         };
         let stand_in = ctx.isecs.resolve(slot as usize) as u32;
         self.stand_ins.contains_key(&stand_in).then_some((stand_in, off))
@@ -621,8 +660,8 @@ impl<'a, E: Target> Builder<'a, E> {
         let next = rels[i + 1..].iter().find(same);
         let prev = rels[..i].iter().rev().find(same);
         let (kind, scale, second) = match r.ty {
-            _ if off != 0 || r.is_subtracted => (0, 0, 0),
-            0 if r.size == 8 && !r.is_pcrel => (fk::PTR64_TO_GOT, 0, 0),
+            _ if off != 0 || r.is_subtracted() => (0, 0, 0),
+            0 if r.size == 8 && !r.is_pcrel() => (fk::PTR64_TO_GOT, 0, 0),
             ARM64_RELOC_PAGE21 if arm64 => match next {
                 Some(n) if n.ty == ARM64_RELOC_PAGEOFF12 && is_add_x(insn(n)) => {
                     match n.offset.checked_sub(r.offset).and_then(|d| u8::try_from(d / 4).ok()) {
@@ -658,15 +697,16 @@ impl<'a, E: Target> Builder<'a, E> {
 
     /// The entry a relocation refers to, and the offset there.
     fn reloc_target(&self, obj: usize, rel: &Reloc) -> (To, i64) {
+        let addend = rel.addend(&self.ctx.objs[obj]);
         match rel.target() {
             RelocTarget::Sym(idx) => {
                 let id = self.ctx.objs[obj].symbols[idx as usize];
-                self.other_got_slot(id, rel.addend).unwrap_or_else(|| self.sym_target(id))
+                self.other_got_slot(id, addend).unwrap_or_else(|| self.sym_target(id))
             }
             // The offset the relocation's addend has in the subsection
             // is the entry's if it is a record of it.
-            RelocTarget::Section(isec) => match self.isec_target_at(isec, rel.addend) {
-                Some((to, off)) => (to, off - rel.addend),
+            RelocTarget::Section(isec) => match self.isec_target_at(isec, addend) {
+                Some((to, off)) => (to, off - addend),
                 None => fatal!(
                     "{}: -make_mergeable: a relocation refers to a section with no entry",
                     self.ctx.objs[obj].mf.name.display()
@@ -722,7 +762,7 @@ impl<'a, E: Target> Builder<'a, E> {
                 continue;
             }
             let (target, off) = self.reloc_target(obj, r);
-            let addend = r.addend + off;
+            let addend = r.addend(file) + off;
             // UNSIGNED, which both targets number 0: a pointer, or a
             // thread-local variable's offset in the template.
             if r.ty == 0 {
@@ -741,7 +781,8 @@ impl<'a, E: Target> Builder<'a, E> {
             if r.ty == E::RELOC_SUBTRACTOR && i + 1 < rels.len() {
                 let (to, to_off) = self.reloc_target(obj, &rels[i + 1]);
                 let kind = if rels[i + 1].size == 8 { fk::DIFF64 } else { fk::DIFF32 };
-                let mut f = OutFixup::new(r.offset, to, kind, rels[i + 1].addend + to_off - off);
+                let mut f =
+                    OutFixup::new(r.offset, to, kind, rels[i + 1].addend(file) + to_off - off);
                 f.from = Some(target);
                 out.push(f);
                 i += 2;
@@ -892,7 +933,15 @@ impl<'a, E: Target> Builder<'a, E> {
         let hdr = &obj.sect_hdrs[sect];
         let data = obj.mf.data();
         let contents = &data[hdr.offset.get() as usize..][..hdr.size.get() as usize];
-        let rels = E::read_relocs(&obj.mf.name, &obj.sect_hdrs, hdr, contents, hdr.relocs(data));
+        let mut large_addends = Vec::new();
+        let rels = E::read_relocs(
+            &obj.mf.name,
+            &obj.sect_hdrs,
+            hdr,
+            contents,
+            hdr.relocs(data),
+            &mut large_addends,
+        );
         let mut out = Vec::new();
         for (k, bytes) in contents.as_chunks::<32>().0.iter().enumerate() {
             let start = (k * 32) as u32;
@@ -902,7 +951,10 @@ impl<'a, E: Target> Builder<'a, E> {
             entry.dds_if_refs_live = true;
             entry.content = Content::Pool(bytes);
             for r in rels.iter().filter(|r| (start..start + 32).contains(&r.offset)) {
-                let Some((to, addend)) = self.unwind_target(obj, r) else { continue };
+                let addend = r.addend_from(&large_addends);
+                let Some((to, addend)) = self.unwind_target(obj, r.target(), addend) else {
+                    continue;
+                };
                 let kind = if r.size == 4 { fk::PTR32 } else { fk::PTR64 };
                 entry.fixups.push(OutFixup::new(r.offset - start, to, kind, addend));
             }
@@ -918,25 +970,30 @@ impl<'a, E: Target> Builder<'a, E> {
     /// the addend there; none for a subsection of the object not kept
     /// as an entry of its own (dead, or folded into another, whose own
     /// record stays).
-    fn unwind_target(&self, obj: &ObjectFile, r: &Reloc) -> Option<(To, i64)> {
+    fn unwind_target(
+        &self,
+        obj: &ObjectFile,
+        target: RelocTarget,
+        addend: i64,
+    ) -> Option<(To, i64)> {
         let ctx = self.ctx;
         let local = |addr: u64| {
             let (isec, off) = obj.find_subsec(&ctx.isecs, addr)?;
             let entry = self.isec_entry.get(&(isec as u32))?;
             Some((*entry, off as i64))
         };
-        match r.target() {
+        match target {
             RelocTarget::Sym(idx) => {
                 let n = &obj.mach_syms[idx as usize];
                 if !n.is_stab() && n.ty() == N_SECT {
                     let (to, off) = local(n.value.get())?;
-                    return Some((to, off + r.addend));
+                    return Some((to, off + addend));
                 }
                 let (to, off) = self.sym_target(obj.symbols[idx as usize]);
-                Some((to, r.addend + off))
+                Some((to, addend + off))
             }
             RelocTarget::Section(s) => {
-                local(obj.sect_hdrs[s as usize].addr.get().wrapping_add_signed(r.addend))
+                local(obj.sect_hdrs[s as usize].addr.get().wrapping_add_signed(addend))
             }
         }
     }
@@ -1287,7 +1344,7 @@ fn arm64_fixup(data: &[u8], r: &Reloc, target: To, addend: i64) -> Option<OutFix
         }
         // A 32-bit reference to a GOT slot from data, relative to the
         // field (whose contents the assembler leaves to no use).
-        ARM64_RELOC_POINTER_TO_GOT if r.is_pcrel => PCREL32_TO_GOT,
+        ARM64_RELOC_POINTER_TO_GOT if r.is_pcrel() => PCREL32_TO_GOT,
         ARM64_RELOC_POINTER_TO_GOT => PTR64_TO_GOT,
         _ => return None,
     };

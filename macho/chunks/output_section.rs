@@ -14,6 +14,7 @@
 //! after them as the section's tail (see Tail).
 
 use mold_common::bits::align_to;
+use mold_common::layout::Group;
 use rayon::prelude::*;
 
 use crate::arch::Target;
@@ -22,7 +23,7 @@ use crate::chunks::symtab::{NamedEntry, local_msym};
 use crate::chunks::{ChunkHeader, ChunkId, OutputSectionId};
 use crate::context::Context;
 use crate::input_files::{DataField, data_blob_pointers, is_listed_out};
-use crate::input_sections::{InputSection, InputSectionId, Reloc};
+use crate::input_sections::{InputSection, InputSectionId, InputSections, Reloc};
 use crate::macho::DYLD_CACHE_ADJ_V2_POINTER_64;
 use crate::symbol_moves::MoveOption;
 use crate::thunks::Thunk;
@@ -97,20 +98,38 @@ pub(crate) fn append_tail(osec: &mut OutputSection, p2align: u32, tail: Tail, ta
     osec.hdr.size = osec.tail_off + tail_size;
 }
 
-/// Lays out an output section's members, each at its alignment after
-/// the one before, and returns their offsets, in member order, and the
-/// section's size, for compute_section_sizes to record. mold's layout,
-/// which records the offsets itself.
-pub fn layout<E: Target>(ctx: &Context<E>, osec: &OutputSection) -> (Vec<u64>, u64) {
-    let mut offs = Vec::with_capacity(osec.members.len());
-    let mut off = 0;
-    for &id in &osec.members {
-        let isec = &ctx.isecs[id];
+pub(crate) fn layout_group(isecs: &InputSections, members: &[InputSectionId]) -> Group {
+    let mut group = Group::default();
+    for &id in members {
+        let isec = &isecs[id];
+        // Aligning zero gives the residue we must preserve.
+        group.append(isec.size as u64, 1 << isec.p2align, isec.align_offset(0));
+    }
+    group
+}
+
+pub(crate) fn place_members(
+    isecs: &InputSections,
+    members: &[InputSectionId],
+    mut off: u64,
+) -> u64 {
+    for &id in members {
+        let isec = &isecs[id];
         off = isec.align_offset(off);
-        offs.push(off);
+        isec.set_offset(off as u32);
         off += isec.size as u64;
     }
-    (offs, off)
+    off
+}
+
+/// Assigns member offsets and returns the output section's size.
+/// Preserve each member's input address modulo its alignment.
+pub fn layout(isecs: &InputSections, members: &[InputSectionId]) -> u64 {
+    mold_common::layout::assign_offsets(
+        members,
+        |m| layout_group(isecs, m),
+        |m, start| place_members(isecs, m, start),
+    )
 }
 
 /// Runs `f` in parallel on each member's bytes in `buf`, the output
@@ -126,7 +145,7 @@ fn for_each_member<E: Target>(
 ) {
     let members = &osec.members;
     let offset = |i: usize| match members.get(i) {
-        Some(&m) => ctx.isecs[m].offset as usize,
+        Some(&m) => ctx.isecs[m].offset() as usize,
         None => osec.hdr.size as usize,
     };
 
@@ -163,7 +182,7 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: OutputSectionId, buf: &mut [u8]
         }
         let own = &mut slice[..data.len()];
         own.copy_from_slice(data);
-        let base = osec.hdr.addr + isec.offset as u64;
+        let base = osec.hdr.addr + isec.offset() as u64;
         let rels = isec.rels(&ctx.objs[isec.file as usize]);
         E::apply_reloc_alloc(ctx, rels, m as usize, base, own);
     });
@@ -199,7 +218,7 @@ fn write_data_blobs<E: Target>(ctx: &Context<E>, id: OutputSectionId, buf: &mut 
         .iter()
         .filter(|b| ctx.isecs[b.isec as usize].output_section() == Some(ChunkId::Output(id)))
     {
-        let mut at = ctx.isecs[b.isec as usize].offset as usize;
+        let mut at = ctx.isecs[b.isec as usize].offset() as usize;
         for f in &b.fields {
             match f {
                 DataField::Bytes(bytes) => {
@@ -223,7 +242,7 @@ pub(crate) fn pointer_relocs<'a, E: Target>(
     ctx: &'a Context<E>,
     isec: &'a InputSection,
 ) -> impl Iterator<Item = (u64, &'a Reloc)> + 'a {
-    let base = ctx.chunk_header(isec.output_section().unwrap()).addr + isec.offset as u64;
+    let base = ctx.chunk_header(isec.output_section().unwrap()).addr + isec.offset() as u64;
     let rels = isec.rels(&ctx.objs[isec.file as usize]).iter();
     rels.filter(|rel| E::is_absrel(rel)).map(move |rel| (base + rel.offset as u64, rel))
 }
@@ -343,4 +362,41 @@ pub fn island_symbols<E: Target>(
             })
         })
         .collect()
+}
+
+#[test]
+fn grouped_layout_matches_serial_layout() {
+    // Mix zero-sized members and nonzero alignment residues across
+    // group boundaries. The input order need not be the output order.
+    let mut isecs = InputSections::default();
+    for i in 0..20017u32 {
+        let mut s = InputSection::new(0, 1, (i % 11) as u8, i % 29, &[]);
+        s.input_addr = i * 37;
+        if i % 5 == 0 {
+            s.flags = InputSection::flags_alive_no_modulus();
+        }
+        isecs.push(s);
+    }
+    let members: Vec<_> = (0..isecs.len() as u32).rev().collect();
+    let size = layout(&isecs, &members);
+    let mut off = 0;
+    for &id in &members {
+        let s = &isecs[id];
+        off = s.align_offset(off);
+        assert_eq!(s.offset() as u64, off);
+        off += s.size as u64;
+    }
+    assert_eq!(size, off);
+
+    // Thunk batches can start after padding and earlier thunks.
+    for chunk in members.chunks(512).take(3) {
+        let group = layout_group(&isecs, chunk);
+        for start in 0..2048 {
+            let end = chunk.iter().fold(start, |off, &id| {
+                let s = &isecs[id];
+                s.align_offset(off) + s.size as u64
+            });
+            assert_eq!(group.end(start), end);
+        }
+    }
 }

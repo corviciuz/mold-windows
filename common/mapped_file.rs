@@ -8,13 +8,13 @@
 //! contents.
 
 use std::borrow::Cow;
+use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(not(windows))]
 use rayon::prelude::*;
 
 use crate::error::strerror;
@@ -29,6 +29,7 @@ static FILE_POOL: Mutex<Vec<&'static MappedFile>> = Mutex::new(Vec::new());
 
 /// The files that are memory-mapped, for [`drop_mappings`].
 static MMAPPED_FILES: Mutex<Vec<&'static MappedFile>> = Mutex::new(Vec::new());
+static READ_ONLY_MAPS: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
 
 /// The file IDs of the memory-mapped files, for [`is_mmapped`].
 static MMAPPED_INODES: Mutex<Vec<FileId>> = Mutex::new(Vec::new());
@@ -49,20 +50,42 @@ pub fn file_pool() -> Vec<&'static MappedFile> {
 /// mappings are discarded, so this must be the last use of the input data.
 pub fn drop_mappings() {
     let files = std::mem::take(&mut *MMAPPED_FILES.lock().unwrap());
+    let maps = std::mem::take(&mut *READ_ONLY_MAPS.lock().unwrap());
     #[cfg(windows)]
-    let _ = files;
+    {
+        // Leave private, possibly dirty ELF mappings alone. Trimming
+        // those could cause writes to the paging file.
+        let _ = files;
+        drop_read_only_maps(&maps);
+    }
     #[cfg(not(windows))]
-    files.par_iter().for_each(|mf| {
+    files.par_iter().map(|mf| mf.data()).chain(maps).for_each(|data| {
         // SAFETY: the range is a whole mapping of the file that lives for
         // the rest of the process; MADV_DONTNEED only discards the pages,
         // which are faulted in again if they are ever read.
         unsafe {
-            libc::madvise(
-                mf.data().as_ptr() as *mut libc::c_void,
-                mf.data().len(),
-                libc::MADV_DONTNEED,
-            )
+            libc::madvise(data.as_ptr() as *mut libc::c_void, data.len(), libc::MADV_DONTNEED)
         };
+    });
+}
+
+#[cfg(windows)]
+fn drop_read_only_maps(maps: &[&[u8]]) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualUnlock(addr: *const libc::c_void, size: usize) -> i32;
+    }
+
+    // Trimming the working set stops scaling at a few workers. On a
+    // large Chrome DLL, going from 8 to 32 workers more than doubled
+    // the CPU time for this step for a small saving in elapsed time.
+    maps.par_chunks(maps.len().div_ceil(8).max(1)).for_each(|chunk| {
+        for data in chunk {
+            // SAFETY: each range is a complete, read-only mapping.
+            // On unlocked pages VirtualUnlock trims the working set
+            // and sets ERROR_NOT_LOCKED. The view remains valid.
+            unsafe { VirtualUnlock(data.as_ptr().cast(), data.len()) };
+        }
     });
 }
 
@@ -85,6 +108,43 @@ pub fn is_mmapped(path: &Path) -> bool {
 // need to be backed by huge pages; with 4 KiB pages, faulting them in
 // costs more than the mmap calls did. mimalloc does that by default.
 const READ_THRESHOLD: u64 = 32 * 1024;
+
+/// Reads a small input into memory. A larger file is mapped by the
+/// caller, read-only for Mach-O and COFF and privately writable for ELF.
+fn read_small_file(file: &File, metadata: &Metadata, path: &Path) -> Option<&'static mut [u8]> {
+    let size = metadata.len();
+    if size == 0 {
+        return Some(&mut []);
+    }
+    if size > READ_THRESHOLD || !metadata.is_file() {
+        return None;
+    }
+
+    let mut buf = Vec::with_capacity(size as usize);
+    file.take(size)
+        .read_to_end(&mut buf)
+        .unwrap_or_else(|e| fatal!("{}: read failed: {}", path.display(), strerror(&e)));
+    if buf.len() as u64 != size {
+        fatal!("{}: file is shorter than its reported size", path.display());
+    }
+    Some(Vec::leak(buf))
+}
+
+/// Read an input that the linker never modifies. On Windows a private
+/// writable mapping would reserve commit space for a copy of every page
+/// in the input, even if the linker only reads the symbol table.
+pub fn read_contents(file: &File, metadata: &Metadata, path: &Path) -> &'static [u8] {
+    if let Some(buf) = read_small_file(file, metadata, path) {
+        return buf;
+    }
+
+    let len = isize::try_from(metadata.len())
+        .unwrap_or_else(|_| fatal!("{}: file is too large to map", path.display()));
+    let data = sys::map_file_read_only(file, len as usize)
+        .unwrap_or_else(|e| fatal!("{}: mmap failed: {}", path.display(), strerror(&e)));
+    READ_ONLY_MAPS.lock().unwrap().push(data);
+    data
+}
 
 // MappedFile represents an input file that is either mmap'ed or read into
 // memory. Either way, its contents are accessible through `data`.
@@ -114,27 +174,15 @@ pub struct MappedFile {
 
 impl MappedFile {
     fn open_impl(path: &Path) -> io::Result<&'static Self> {
-        let (file, size) = sys::open_for_read(path)?;
+        let (file, _size) = sys::open_for_read(path)?;
 
         let display = path.display();
         let metadata =
             file.metadata().unwrap_or_else(|e| fatal!("{display}: fstat failed: {}", strerror(&e)));
 
-        // True if `data` is a memory mapping of the file rather than a copy of
-        // its contents in anonymous memory.
         let mut is_mmapped = false;
-        let data: &'static [SyncUnsafeCell<u8>] = if size == 0 {
-            &[]
-        } else if size <= READ_THRESHOLD && metadata.is_file() {
-            let mut buf = Vec::with_capacity(size as usize);
-            (&file)
-                .take(size)
-                .read_to_end(&mut buf)
-                .unwrap_or_else(|e| fatal!("{display}: read failed: {}", strerror(&e)));
-            if buf.len() as u64 != size {
-                fatal!("{display}: file is shorter than its reported size");
-            }
-            SyncUnsafeCell::from_mut(Vec::leak(buf))
+        let data = if let Some(buf) = read_small_file(&file, &metadata, path) {
+            SyncUnsafeCell::from_mut(buf)
         } else {
             // C++ mold maps inputs MAP_PRIVATE with write permission so it
             // can redirect ordinary relocation records in place without
@@ -143,7 +191,7 @@ impl MappedFile {
             // SAFETY: the mapping is private and lives for the rest of the
             // process. Input files are not expected to change while the
             // linker runs.
-            let map_len = usize::try_from(size)
+            let map_len = usize::try_from(metadata.len())
                 .unwrap_or_else(|_| fatal!("{display}: file is too large to map"));
             let map = sys::map_file_copy(&file, map_len)
                 .unwrap_or_else(|e| fatal!("{display}: mmap failed: {}", strerror(&e)));

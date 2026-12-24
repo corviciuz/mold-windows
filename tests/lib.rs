@@ -1,13 +1,15 @@
 //! Runs mold's shell tests in parallel for Cargo's test harness.
 //!
-//! The tests are shell scripts, in elf/ and macho/, so that they exercise
+//! The tests are shell scripts in elf/, macho/ and coff/. They exercise
 //! mold with the real compilers, binutils and loaders of each target. The
 //! runner owns test discovery, target selection, scheduling, timeouts and
 //! reporting. The ELF tests run for the host and, under QEMU, for each
 //! cross target whose toolchain is installed (see elf.rs). The Mach-O
 //! tests, which drive Apple's toolchain, run on macOS for the host, for
-//! x86_64 under Rosetta and on simulator devices (see macho.rs).
+//! x86_64 under Rosetta and on simulator devices (see macho.rs). The
+//! COFF tests are PowerShell scripts run on Windows with MSVC.
 
+#[cfg(windows)]
 pub mod coff;
 pub mod elf;
 #[cfg(target_os = "macos")]
@@ -127,7 +129,7 @@ fn usage() -> ! {
          installed, and the Mach-O tests for macOS (arm64, and x86_64 under Rosetta) and the \
          arm64 iOS simulator; --all adds the other simulators. --native runs the targets the \
          host runs directly, --triple one cross or simulator target (e.g. aarch64-linux-gnu \
-         or arm64-apple-tvos-simulator)."
+         or arm64-apple-tvos-simulator). Windows runs the COFF tests."
     );
     std::process::exit(2);
 }
@@ -208,10 +210,18 @@ fn matches_patterns(name: &str, patterns: &[String]) -> bool {
 
 /// The scripts in `dir` that the patterns select, by name.
 fn selected_scripts(dir: &Path, patterns: &[String]) -> io::Result<Vec<(String, PathBuf)>> {
+    selected_scripts_ext(dir, patterns, &[if cfg!(windows) { "ps1" } else { "sh" }])
+}
+
+fn selected_scripts_ext(
+    dir: &Path,
+    patterns: &[String],
+    exts: &[&str],
+) -> io::Result<Vec<(String, PathBuf)>> {
     let mut scripts = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.extension() != Some(OsStr::new("sh")) {
+        if !path.extension().and_then(OsStr::to_str).is_some_and(|e| exts.contains(&e)) {
             continue;
         }
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -264,6 +274,7 @@ fn replace_file_link(source: &Path, destination: &Path) -> io::Result<()> {
 /// with ./mold and the compiler's -B. option (upstream LLVM defaults to
 /// ld.lld on FreeBSD, so overriding only ld is not enough), and
 /// ld64.mold, the name under which mold acts as the Mach-O linker.
+/// Windows tests invoke the COFF driver as mold-link.exe.
 fn prepare_work_dir(mold: &Path) -> io::Result<PathBuf> {
     let mold = std::path::absolute(mold)?;
     let profile_dir = mold.parent().ok_or_else(|| {
@@ -282,11 +293,13 @@ fn prepare_work_dir(mold: &Path) -> io::Result<PathBuf> {
         "ld64.mold.exe",
         "lld-link.exe",
         "mold-link.exe",
+        "mold-lib.exe",
         "link.exe",
+        "lib.exe",
     ];
     #[cfg(not(windows))]
     const LINKER_NAMES: &[&str] =
-        &["mold", "ld", "ld.lld", "ld64.mold", "lld-link", "mold-link"];
+        &["mold", "ld", "ld.lld", "ld64.mold", "lld-link", "mold-link", "mold-lib"];
     for name in LINKER_NAMES {
         replace_file_link(&mold, &work_dir.join(name))?;
     }
@@ -384,7 +397,7 @@ fn run_process(root: &Path, job: &TestJob, timeout: Duration) -> Result<Outcome,
         }
         cmd
     } else {
-        Command::new(&job.script)
+        coff::powershell(&job.script)
     };
     command.current_dir(root).stdout(Stdio::from(log)).stderr(Stdio::from(stderr));
     for (name, value) in &job.target.env {
@@ -424,6 +437,14 @@ fn run_process(root: &Path, job: &TestJob, timeout: Duration) -> Result<Outcome,
                 unsafe {
                     libc::kill(-(child.id() as i32), libc::SIGKILL);
                 }
+                // Kill the program under test and the compiler or
+                // linker as well as their parent PowerShell process.
+                #[cfg(windows)]
+                let _ = Command::new("taskkill.exe")
+                    .args(["/F", "/T", "/PID", &child.id().to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
                 #[cfg(not(unix))]
                 let _ = child.kill();
                 let _ = child.wait();

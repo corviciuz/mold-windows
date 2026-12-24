@@ -54,15 +54,19 @@ mod tests {
 
     #[test]
     fn clean_paths() {
-        let sep = std::path::MAIN_SEPARATOR;
-        assert_eq!(path_clean("a/./b/../c"), format!("a{sep}c"));
-        assert_eq!(path_clean("/a/../.."), format!("{sep}"));
-        assert_eq!(path_clean("../a"), format!("..{sep}a"));
-        assert_eq!(path_clean("../../a/b"), format!("..{sep}..{sep}a{sep}b"));
-        assert_eq!(path_clean("a/../../b"), format!("..{sep}b"));
-        assert_eq!(path_clean("a/b/../../../c"), format!("..{sep}c"));
-        assert_eq!(path_clean(".."), "..");
-        assert_eq!(path_clean("/.."), format!("{sep}"));
+        for (input, expected) in [
+            ("a/./b/../c", "a/c"),
+            ("/a/../..", "/"),
+            ("../a", "../a"),
+            ("../../a/b", "../../a/b"),
+            ("a/../../b", "../b"),
+            ("a/b/../../../c", "../c"),
+            ("..", ".."),
+            ("/..", "/"),
+        ] {
+            let expected = expected.replace('/', std::path::MAIN_SEPARATOR_STR);
+            assert_eq!(path_clean(input), expected, "{input}");
+        }
     }
 
     #[cfg(windows)]

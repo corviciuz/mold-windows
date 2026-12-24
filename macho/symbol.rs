@@ -1,6 +1,8 @@
 //! Symbols and the global symbol table.
 
 use mold_common::error;
+use mold_common::parallel::atomic_or;
+use mold_common::symbol_map::{Bins, SymbolMap};
 use rayon::prelude::*;
 
 use crate::arch::Target;
@@ -78,13 +80,13 @@ pub struct Symbol {
     /// The NEEDS_* flags scan_relocations sets, in parallel, and then
     /// turns into stubs and GOT slots - mold's flags.
     flags: std::sync::atomic::AtomicU8,
-    /// The boolean attributes, packed into one atomic word as mold
-    /// keeps its Symbol bits: the eight is_* bits, read with plain
-    /// loads and written through &mut without an atomic operation, plus
-    /// the MARK bit that parallel passes set with a compare-and-swap
-    /// (thunk creation dedups its entries that way, in the scan itself).
+    /// The mark used for thunk targets shares this word with the
+    /// symbol attributes updated during parallel resolution.
     bits: std::sync::atomic::AtomicU16,
     pub common_p2align: u8,
+    /// Output section number for a layout symbol or its alias, which
+    /// slides with the image but has no input section. Zero otherwise.
+    pub layout_sect: u8,
 }
 
 // Symbol is loaded in every resolution and layout scan, so its width
@@ -100,6 +102,12 @@ pub const NONE: u32 = u32::MAX;
 pub const NEEDS_GOT: u8 = 1 << 0;
 pub const NEEDS_STUB: u8 = 1 << 1;
 
+impl Default for Symbol {
+    fn default() -> Self {
+        Self::new(b"")
+    }
+}
+
 impl Symbol {
     pub(crate) fn new(name: &'static [u8]) -> Self {
         Self {
@@ -112,6 +120,7 @@ impl Symbol {
             flags: std::sync::atomic::AtomicU8::new(0),
             bits: std::sync::atomic::AtomicU16::new(0),
             common_p2align: 0,
+            layout_sect: 0,
         }
     }
 
@@ -176,6 +185,7 @@ const F_REFERENCED_DYNAMICALLY: u16 = 1 << 10;
 /// Defined as an alternate entry point (N_ALT_ENTRY): a label inside
 /// another's subsection, which names none.
 const F_ALT_ENTRY: u16 = 1 << 11;
+const F_COMMAND_LINE_ALIAS: u16 = 1 << 12;
 
 macro_rules! sym_flag {
     ($get:ident, $set:ident, $bit:expr, $doc:expr) => {
@@ -198,6 +208,12 @@ macro_rules! sym_flag {
 
 impl Symbol {
     sym_flag!(is_extern, set_extern, F_EXTERN, "An external (global) symbol.");
+    sym_flag!(
+        is_command_line_alias,
+        set_command_line_alias,
+        F_COMMAND_LINE_ALIAS,
+        "A name defined by -alias or -alias_list."
+    );
     sym_flag!(is_weak_def, set_weak_def, F_WEAK_DEF, "A weak definition.");
     sym_flag!(
         is_imported,
@@ -259,10 +275,7 @@ impl Symbol {
     /// for the cache line, as in mold.
     #[inline]
     pub fn add_flags(&self, flags: u8) {
-        use std::sync::atomic::Ordering::Relaxed;
-        if self.flags.load(Relaxed) & flags != flags {
-            self.flags.fetch_or(flags, Relaxed);
-        }
+        atomic_or(&self.flags, flags);
     }
 
     #[inline]
@@ -270,11 +283,21 @@ impl Symbol {
         self.flags.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Atomically sets the transient mark; true if it was clear (the
-    /// caller won the race to claim this symbol).
+    /// Records a live reference while sweeping subsections in parallel.
+    #[inline]
+    pub fn mark_used(&self) {
+        if !self.is_used() {
+            self.bits.fetch_or(F_USED, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Returns true when this symbol first claims a thunk entry.
     #[inline]
     pub fn mark(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
+        if self.is_marked() {
+            return false;
+        }
         self.bits.fetch_or(F_MARK, Relaxed) & F_MARK == 0
     }
     #[inline]
@@ -511,6 +534,7 @@ impl Symbol {
     /// image (its header and layout boundaries), so their values slide.
     pub fn is_absolute<E: Target>(&self, ctx: &Context<E>) -> bool {
         self.input_section().is_none()
+            && self.layout_sect == 0
             && matches!(self.file(), Some(FileId::Obj(obj)) if !ctx.is_internal(obj as usize))
     }
 
@@ -719,6 +743,7 @@ impl Clone for Symbol {
                 self.bits.load(std::sync::atomic::Ordering::Relaxed),
             ),
             common_p2align: self.common_p2align,
+            layout_sect: self.layout_sect,
         }
     }
 }
@@ -793,18 +818,95 @@ impl Default for SymbolAux {
     }
 }
 
+/// List each selected symbol once, in the order of its defining file
+/// and its position in that file's symbol table. An earlier reference
+/// in another file doesn't affect the order of the definitions.
+pub(crate) fn symbols_in_file_order<E: Target>(
+    ctx: &Context<E>,
+    select: impl Fn(SymbolId) -> bool + Sync,
+) -> Vec<SymbolId> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    let wanted: Vec<_> = (0..ctx.symbols.syms.len() as SymbolId)
+        .into_par_iter()
+        .map(|id| AtomicBool::new(select(id)))
+        .collect();
+    let mut ids: Vec<_> = ctx
+        .objs
+        .par_iter()
+        .enumerate()
+        .filter(|(_, obj)| obj.is_reachable)
+        .flat_map_iter(|(i, obj)| {
+            let owner = Some(FileId::Obj(i as u32));
+            let wanted = &wanted;
+            obj.symbols.iter().copied().filter(move |&id| {
+                let slot = &wanted[id as usize];
+                if !slot.load(Relaxed) || ctx.symbols[id].file() != owner {
+                    return false;
+                }
+                // Only the defining file clears the flag. A symbol can
+                // occur more than once in that file.
+                slot.store(false, Relaxed);
+                true
+            })
+        })
+        .collect();
+
+    // Linker-defined names and aliases without a symbol table entry,
+    // then dylib exports by library, then dynamic lookups. Order the
+    // names in each group as in a dylib's export table.
+    let mut rest: Vec<_> = wanted
+        .into_par_iter()
+        .enumerate()
+        .filter_map(|(i, w)| w.into_inner().then_some(i as SymbolId))
+        .collect();
+    rest.par_sort_unstable_by_key(|&id| {
+        let sym = &ctx.symbols[id];
+        let file = match sym.file() {
+            Some(FileId::Obj(i)) => i as usize,
+            Some(FileId::Dylib(d)) if d != u32::MAX => ctx.objs.len() + d as usize,
+            _ => usize::MAX,
+        };
+        (file, sym.name())
+    });
+    ids.extend(rest);
+    ids
+}
+
+/// An undefined symbol has no defining file. Use its first reference
+/// in a live object, then any command-line or alias targets by name.
+pub(crate) fn references_in_order<E: Target>(
+    ctx: &Context<E>,
+    select: impl Fn(SymbolId) -> bool + Sync,
+) -> Vec<SymbolId> {
+    let mut wanted: Vec<_> =
+        (0..ctx.symbols.syms.len() as SymbolId).into_par_iter().map(&select).collect();
+    if !wanted.contains(&true) {
+        return Vec::new();
+    }
+    let mut ids = Vec::new();
+    for obj in ctx.objs.iter().filter(|obj| obj.is_reachable) {
+        for &id in &obj.symbols[obj.global_range()] {
+            if std::mem::take(&mut wanted[id as usize]) {
+                ids.push(id);
+            }
+        }
+    }
+    let n = ids.len();
+    ids.extend(wanted.iter().enumerate().filter_map(|(i, &keep)| keep.then_some(i as SymbolId)));
+    ids[n..].sort_unstable_by_key(|&id| ctx.symbols[id].name());
+    ids
+}
+
 /// All symbols in this link. Global symbols are interned by name so that
 /// all references to one name share a slot; local symbols get anonymous
 /// slots of their own.
 ///
-/// The name map is sharded by a hash of the name, following mold's
-/// symbol table: keys carry their xxh3 hash, computed in parallel
-/// while files are staged, the maps hash by passing that value
-/// through, and gather resolves a whole link's worth of names
-/// with the shards processed in parallel.
-#[derive(Debug)]
+/// Names are interned in parallel. Global IDs depend on the worker
+/// schedule and must not determine output order.
+#[derive(Debug, Default)]
 pub struct SymbolTable {
-    shards: Vec<ShardMap>,
+    names: SymbolMap<SymbolId>,
     pub syms: Vec<Symbol>,
     /// The symbols' synthetic-slot indices, for only those that take a
     /// slot (see Symbol::aux), grown by aux_mut - mold's sparse
@@ -812,99 +914,19 @@ pub struct SymbolTable {
     aux: Vec<SymbolAux>,
 }
 
-pub const NUM_SHARDS: usize = 64;
-
-/// The hash of a symbol table key, which the sharded table and its
-/// callers share. Computed once per name, at staging time when
-/// possible.
-pub fn hash_key(key: &[u8]) -> u64 {
-    xxhash_rust::xxh3::xxh3_64(key)
-}
-
-fn shard_of(hash: u64) -> usize {
-    (hash % NUM_SHARDS as u64) as usize
-}
-
-/// A map key that hashes by its precomputed hash and compares by the
-/// name, as in mold.
-#[derive(Clone, Copy, Debug)]
-struct Key {
-    hash: u64,
-    key: &'static [u8],
-}
-
-impl PartialEq for Key {
-    fn eq(&self, other: &Self) -> bool {
-        self.hash == other.hash && self.key == other.key
-    }
-}
-impl Eq for Key {}
-
-impl std::hash::Hash for Key {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash);
-    }
-}
-
-/// A key for lookups, which needn't outlive the lookup (mold's Query).
-struct Query<'a> {
-    hash: u64,
-    key: &'a [u8],
-}
-
-impl std::hash::Hash for Query<'_> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash);
-    }
-}
-
-impl hashbrown::Equivalent<Key> for Query<'_> {
-    fn equivalent(&self, key: &Key) -> bool {
-        self.hash == key.hash && self.key == key.key
-    }
-}
-
-#[derive(Default)]
-struct PassThroughHasher(u64);
-
-impl std::hash::Hasher for PassThroughHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("keys hash by their precomputed hash")
-    }
-    fn write_u64(&mut self, hash: u64) {
-        self.0 = hash;
-    }
-}
-
-type ShardMap = hashbrown::HashMap<Key, SymbolId, std::hash::BuildHasherDefault<PassThroughHasher>>;
-
-impl Default for SymbolTable {
-    fn default() -> Self {
-        Self {
-            shards: (0..NUM_SHARDS).map(|_| ShardMap::default()).collect(),
-            syms: Vec::new(),
-            aux: Vec::new(),
-        }
-    }
-}
-
 impl SymbolTable {
     /// Returns the symbol for a global name, creating it if needed.
     pub fn intern(&mut self, name: &'static [u8]) -> SymbolId {
-        let hash = hash_key(name);
-        *self.shards[shard_of(hash)].entry(Key { hash, key: name }).or_insert_with(|| {
-            self.syms.push(Symbol::new(name));
-            (self.syms.len() - 1) as u32
-        })
+        self.names.intern(&mut self.syms, name, || name, Self::new_global)
+    }
+
+    fn new_global(_: &mut (), index: usize, name: &'static [u8]) -> (SymbolId, Symbol) {
+        (index as SymbolId, Symbol::new(name))
     }
 
     /// Returns the symbol for a global name if it exists.
     pub fn lookup(&self, name: &[u8]) -> Option<SymbolId> {
-        let hash = hash_key(name);
-        self.shards[shard_of(hash)].get(&Query { hash, key: name }).copied()
+        self.names.lookup(name)
     }
 
     /// Creates an anonymous slot for a file-local symbol.
@@ -925,116 +947,10 @@ impl SymbolTable {
         &mut self.aux[*aux_idx as usize]
     }
 
-    /// Interns every (name, precomputed-hash) pair at once, returning
-    /// ids aligned with the batch. Names are binned by shard without
-    /// touching their bytes, the shards resolve their bins in
-    /// parallel, new symbols take contiguous id ranges per shard, and
-    /// one serial scatter hands the ids back. Ids depend only on
-    /// input order and the hash, so links stay deterministic.
-    pub fn gather(&mut self, batch: &[(&'static [u8], u64)]) -> Vec<SymbolId> {
-        let mut bins: Vec<Vec<u32>> = vec![Vec::new(); NUM_SHARDS];
-        for (i, &(_, hash)) in batch.iter().enumerate() {
-            bins[shard_of(hash)].push(i as u32);
-        }
-
-        enum Resolved {
-            Old(SymbolId),
-            New(u32),
-        }
-        /// A shard's resolutions, and the names it saw for the first time
-        /// with their hashes.
-        type ShardResult = (Vec<(u32, Resolved)>, Vec<(&'static [u8], u64)>);
-        let results: Vec<ShardResult> = self
-            .shards
-            .par_iter_mut()
-            .zip(bins)
-            .map(|(shard, bin)| {
-                // Names first seen in this batch, with their hash, so
-                // the insert pass below never re-hashes them; final ids
-                // are assigned once the shards' ranges are known.
-                let mut news: Vec<(&'static [u8], u64)> = Vec::new();
-                let mut newmap: ShardMap = ShardMap::default();
-                let mut out = Vec::with_capacity(bin.len());
-                for i in bin {
-                    let (name, hash) = batch[i as usize];
-                    let key = Key { hash, key: name };
-                    if let Some(&id) = shard.get(&key) {
-                        out.push((i, Resolved::Old(id)));
-                        continue;
-                    }
-                    let idx = *newmap.entry(key).or_insert_with(|| {
-                        news.push((name, hash));
-                        (news.len() - 1) as u32
-                    });
-                    out.push((i, Resolved::New(idx as u32)));
-                }
-                (out, news)
-            })
-            .collect();
-
-        let mut bases = Vec::with_capacity(NUM_SHARDS);
-        let mut base = self.syms.len();
-        for (_, news) in &results {
-            bases.push(base);
-            base += news.len();
-        }
-
-        // Initialize the new symbols into their prefix-summed ranges in
-        // parallel - the same disjoint-range contract integrate uses for
-        // local symbols - so a debug link's millions of new globals are
-        // constructed on all cores, not pushed one at a time.
-        let old_len = self.syms.len();
-        let total_new = base - old_len;
-        crate::input_files::reserve_arena(&mut self.syms, total_new);
-        {
-            struct SlotPtr(*mut Symbol);
-            unsafe impl Sync for SlotPtr {}
-            let ptr = SlotPtr(self.syms.as_mut_ptr());
-            let ptr = &ptr;
-            results.par_iter().zip(&bases).for_each(|((_, news), &b)| {
-                for (k, &(name, _)) in news.iter().enumerate() {
-                    // SAFETY: [b, b+news.len()) ranges are disjoint
-                    // across shards and lie within the reserved space.
-                    unsafe { ptr.0.add(b + k).write(Symbol::new(name)) };
-                }
-            });
-            // SAFETY: every slot in old_len..old_len+total_new was
-            // written exactly once above.
-            unsafe { self.syms.set_len(old_len + total_new) };
-        }
-
-        // Insert the new names with their final ids, reusing the hash
-        // computed during staging (no re-hash here).
-        self.shards.par_iter_mut().zip(&results).zip(&bases).for_each(
-            |((shard, (_, news)), &b)| {
-                for (k, &(name, hash)) in news.iter().enumerate() {
-                    shard.insert(Key { hash, key: name }, (b + k) as u32);
-                }
-            },
-        );
-
-        // Scatter each batch entry's resolved id in parallel; every
-        // batch index appears in exactly one shard's output list, so
-        // the writes are disjoint.
-        let mut ids = vec![0u32; batch.len()];
-        {
-            struct IdPtr(*mut u32);
-            unsafe impl Sync for IdPtr {}
-            let ptr = IdPtr(ids.as_mut_ptr());
-            let ptr = &ptr;
-            results.par_iter().zip(&bases).for_each(|((out, _), &b)| {
-                for &(i, ref r) in out {
-                    let v = match r {
-                        Resolved::Old(id) => *id,
-                        Resolved::New(k) => (b + *k as usize) as u32,
-                    };
-                    // SAFETY: each batch index i is produced by exactly
-                    // one shard, so these writes never overlap.
-                    unsafe { *ptr.0.add(i as usize) = v };
-                }
-            });
-        }
-        ids
+    /// Intern the global names and fill their slots. IDs are private to this link.
+    pub fn gather(&mut self, bins: Vec<Bins<&mut SymbolId>>, num_locals: usize) {
+        self.names
+            .gather(&mut self.syms, bins, num_locals, Self::new_global, |slot, id| *slot = id);
     }
 }
 
@@ -1071,6 +987,46 @@ impl std::ops::IndexMut<usize> for SymbolTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gather(
+        table: &mut SymbolTable,
+        names: &[&'static [u8]],
+        batch_size: usize,
+    ) -> Vec<SymbolId> {
+        let mut ids = vec![NONE; names.len()];
+        let batches = names
+            .chunks(batch_size)
+            .zip(ids.chunks_mut(batch_size))
+            .map(|(names, ids)| {
+                let mut bins = Bins::new();
+                for (&name, slot) in names.iter().zip(ids) {
+                    bins.record(name, slot);
+                }
+                bins
+            })
+            .collect();
+        table.gather(batches, 0);
+        ids
+    }
+
+    #[test]
+    fn gather_preserves_existing_ids_and_interns_duplicates() {
+        let mut table = SymbolTable::default();
+        let a = table.intern(b"a");
+        let names: [&[u8]; 5] = [b"b", b"a", b"c", b"b", b"d"];
+        let ids = gather(&mut table, &names, 2);
+        assert_eq!(ids[1], a);
+        assert_eq!(ids[0], ids[3]);
+        let len = table.syms.len();
+        let local = table.add_local(b"b");
+        assert_ne!(local, ids[0]);
+        assert_eq!(gather(&mut table, &names, 3), ids);
+        for (name, id) in names.into_iter().zip(ids) {
+            assert_eq!(table.lookup(name), Some(id));
+            assert_eq!(table[id].name(), name);
+        }
+        assert_eq!(table.syms.len(), len + 1);
+    }
 
     /// C++ template instantiations produce symbol names tens of
     /// thousands of bytes long (ClickHouse's exceed 65535); the cached

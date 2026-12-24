@@ -32,11 +32,9 @@
 //!  - A file may be a "universal" file, which holds the same program built
 //!    for several architectures. The linker reads the slice of the target.
 //!
-//! .dylibs are loaded one by one in command line order, which decides the
-//! order of the output's load commands for them. Object files and archive
-//! members are queued and parsed in parallel, and then added to the link
-//! in command line order, which decides which definition wins in symbol
-//! resolution.
+//! The workers read objects and expand archives in parallel. We then load
+//! the files in command line order, which decides the order of the output's
+//! load commands and which definition wins in symbol resolution.
 //!
 //! Before all that, the option parser calls detect_machine_type and
 //! infer_platform, which read the first object files for the target
@@ -45,9 +43,10 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use mold_common::archive_file::members;
 use mold_common::bytes::display;
 use mold_common::path::path_bytes;
+use mold_common::symbol_map::Bins;
+use mold_common::worker_local::WorkerLocal;
 use mold_common::{error, fatal, warn};
 use rayon::prelude::*;
 
@@ -55,8 +54,7 @@ use crate::arch::Target;
 use crate::cmdline::{Args, InputArg, LibraryKind, LibraryName, parse_triple, triple_arch};
 use crate::context::Context;
 use crate::filetype::{self, FileType, get_file_type};
-use crate::input_files;
-use crate::input_files::PlatformVersion;
+use crate::input_files::{self, PlatformVersion, StagedObject};
 use crate::macho::*;
 use crate::mapped_file::{MappedFile, unreadable_file};
 use crate::mergeable::MergedLibrary;
@@ -77,7 +75,7 @@ pub fn detect_machine_type(args: &Args) -> &'static str {
             }
             FileType::LlvmBitcode => {
                 let plugin = crate::lto::load_plugin(args.lto_library.as_deref());
-                let triple = crate::lto::target_triple(&plugin, mf.data(), &mf.name);
+                let triple = crate::lto::target_triple(&plugin, mf);
                 return triple_arch(triple.split('-').next().unwrap_or_default(), &triple);
             }
             _ => {}
@@ -136,7 +134,7 @@ pub fn infer_platform(args: &mut Args) {
     }
     if let Some(mf) = bitcode {
         let plugin = crate::lto::load_plugin(args.lto_library.as_deref());
-        let triple = crate::lto::target_triple(&plugin, mf.data(), &mf.name);
+        let triple = crate::lto::target_triple(&plugin, mf);
         (_, args.platform, args.platform_minos) = parse_triple(&triple);
     } else if !args.relocatable && !args.preload {
         fatal!("Missing -platform_version option");
@@ -153,7 +151,7 @@ pub(crate) fn under_root(root: &Path, path: &Path) -> PathBuf {
 
 /// Reads all input files: finds the file each input names, loads the
 /// dylibs in command line order and parses the objects and archive
-/// members in parallel (see load_pending).
+/// members in parallel (see Input::read).
 pub fn read_input_files<E: Target>(ctx: &mut Context<E>) {
     warn_duplicate_libraries(ctx);
     // -add_linker_option's options are read first, as the command
@@ -170,42 +168,65 @@ pub fn read_input_files<E: Target>(ctx: &mut Context<E>) {
     let paths: Vec<Option<PathBuf>> = inputs.iter().map(|arg| find_input(ctx, arg)).collect();
     let namings = library_namings(&ctx.args, &inputs, &paths);
 
-    // Read the stubs among the inputs ahead, in parallel (see
-    // prefetch_stubs).
-    let stubs: Vec<&'static MappedFile> = inputs
-        .iter()
-        .zip(&paths)
-        .filter(|(arg, _)| !matches!(arg, InputArg::Library(LibraryKind::Force, _)))
-        .filter_map(|(_, path)| MappedFile::open(path.as_ref()?))
-        .filter(|mf| get_file_type(mf) == FileType::Tapi)
-        .collect();
-    prefetch_stubs(ctx, &stubs);
-
-    // A library only -possible-l and the like name is a hint: one not
-    // found is mentioned only if symbols stay undefined.
-    for (arg, path) in inputs.iter().zip(&paths) {
-        if let (InputArg::Library(LibraryKind::Possible, name), None) = (arg, path) {
+    // -possible-l and the like are hints. Load them in the auto-link
+    // round, mentioning a missing one only if symbols stay undefined.
+    let mut jobs = Vec::with_capacity(inputs.len());
+    for ((arg, path), rc) in inputs.iter().zip(paths).zip(namings) {
+        if let (InputArg::Library(LibraryKind::Possible, name), None) = (arg, &path) {
             let framework = matches!(name, LibraryName::Framework(_));
             ctx.autolink_misses.push(missing_hint(framework, name.as_os_str().as_encoded_bytes()));
         }
-    }
-
-    let mut queue: Vec<PendingObject> = Vec::new();
-    for ((arg, path), rc) in inputs.iter().zip(paths).zip(namings) {
-        let (Some(path), Some(mut rc)) = (path, rc) else { continue };
-        // A library only -possible-l and the like name is a hint, which
-        // loads with the auto-linked ones.
+        let (Some(path), Some(rc)) = (path, rc) else { continue };
         if rc.autolinked {
             ctx.possible_files.push(path);
-            continue;
+        } else {
+            jobs.push((arg, path, rc));
         }
+    }
+
+    // Start parsing each object as soon as it is found. Collect the
+    // results in command line order for priorities, diagnostics and libLTO.
+    let t = ctx.timer("stage");
+    let seen = Prefetched::default();
+    let opened: Vec<std::io::Result<Input>> = rayon::scope(|scope| {
+        jobs.par_iter()
+            .map(|(arg, path, _)| {
+                let mf = MappedFile::try_open(path)?;
+                let mut file = Input::read::<E>(&ctx.args, mf);
+                match file.slice {
+                    Some((archive, FileType::Archive)) => {
+                        file.members = Some(read_members::<E>(&ctx.args, archive));
+                    }
+                    Some((stub, FileType::Tapi))
+                        if !matches!(arg, InputArg::Library(LibraryKind::Force, _)) =>
+                    {
+                        prefetch_stub(ctx, scope, &seen, stub);
+                    }
+                    _ => {}
+                }
+                Ok(file)
+            })
+            .collect()
+    });
+    drop(t);
+
+    let count = opened.iter().flatten().map(|f| f.members.as_ref().map_or(1, Vec::len)).sum();
+    let mut queue = Vec::with_capacity(count);
+    for ((arg, path, mut rc), file) in jobs.into_iter().zip(opened) {
         rc.sub_reexport = sub_reexport(ctx, arg, &path);
-        match MappedFile::try_open(&path) {
-            Ok(mf) if mf.size() == 0 => error!("file is empty in '{}'", path.display()),
-            Ok(mf) if matches!(arg, InputArg::BundleLoader(_)) => {
-                load_bundle_loader(ctx, mf, rc, &mut queue)
+        match file {
+            Ok(file) if file.original.size() == 0 => {
+                error!("file is empty in '{}'", path.display())
             }
-            Ok(mf) => read_file(ctx, mf, rc, &mut queue),
+            Ok(file) if matches!(arg, InputArg::BundleLoader(_)) => {
+                load_bundle_loader(ctx, file, rc, &mut queue)
+            }
+            Ok(file) => {
+                if matches!(arg, InputArg::Library(..)) {
+                    ctx.named_libraries.insert(&file.original.name);
+                }
+                register_file(ctx, file, rc, &mut queue);
+            }
             Err(e) => error!("{}", unreadable_file(&path, &e)),
         }
     }
@@ -213,7 +234,7 @@ pub fn read_input_files<E: Target>(ctx: &mut Context<E>) {
     add_merged_dependencies(ctx);
     collect_indirect_files(ctx, &mut queue);
     add_bundle_hook(ctx, &mut queue);
-    load_pending(ctx, queue);
+    load_objects(ctx, queue);
 }
 
 /// ld64 warns, once, about the libraries given more than once by the
@@ -226,19 +247,11 @@ fn warn_duplicate_libraries<E: Target>(ctx: &Context<E>) {
         return;
     }
     let mut seen = std::collections::HashSet::new();
-    let mut seen_files = std::collections::HashSet::new();
     let mut dups = std::collections::BTreeSet::new();
     for arg in &ctx.args.inputs {
         let name = match arg {
             InputArg::Library(_, LibraryName::Framework(_)) => continue,
             InputArg::Library(kind, name) if !seen.insert((kind, name)) => name.as_os_str(),
-            InputArg::File(path) | InputArg::Listed(path)
-                if !seen_files.insert(path)
-                    && MappedFile::open(path)
-                        .is_some_and(|mf| get_file_type(mf) == FileType::Archive) =>
-            {
-                path.as_os_str()
-            }
             _ => continue,
         };
         dups.insert(format!("'{}'", name.display()));
@@ -337,7 +350,7 @@ fn file_exists(path: &Path) -> bool {
     if let Some(&found) = shard.lock().unwrap().get_or_insert_with(Found::new).get(path) {
         return found;
     }
-    let found = path.exists();
+    let found = crate::repro::input_path(path).exists();
     shard.lock().unwrap().get_or_insert_with(Found::new).insert(path.to_path_buf(), found);
     found
 }
@@ -484,7 +497,7 @@ fn find_framework<E: Target>(
             for dir in &ctx.args.framework_paths {
                 let mut path = dir.join(&framework).join(subdir).join(name);
                 if let Some(suffix) = suffix {
-                    path = std::fs::canonicalize(&path).unwrap_or(path);
+                    path = crate::repro::canonicalize(&path).unwrap_or(path);
                     path.as_mut_os_string().push(mold_common::bytes::os_str(suffix));
                 }
                 for path in with_image_suffixes(ctx, &path) {
@@ -534,7 +547,7 @@ fn find_library<E: Target>(ctx: &Context<E>, prober: &Prober, name: &OsStr) -> O
     // anywhere.
     // An image that links no dylib (Args::links_dylibs) looks for
     // archives only. A relocatable output looks for dylibs too, only to
-    // ignore them (read_file).
+    // ignore them (register_file).
     use LibFile::*;
     let passes: &[&[LibFile]] = if !ctx.args.links_dylibs() {
         &[&[Archive]]
@@ -638,7 +651,7 @@ fn dir_of(path: &Path) -> PathBuf {
     let bytes = mold_common::path::path_bytes(path);
     let end = memchr::memmem::find(bytes, b"(for architecture").unwrap_or(bytes.len());
     let path = Path::new(mold_common::bytes::os_str(&bytes[..end]));
-    if let Ok(real) = std::fs::canonicalize(path)
+    if let Ok(real) = crate::repro::canonicalize(path)
         && let Some(dir) = real.parent()
     {
         return dir.to_path_buf();
@@ -671,7 +684,9 @@ pub(crate) fn resolve_dylib_ref<E: Target>(
         match MappedFile::try_open(file) {
             Ok(mf) if mf.size() > 0 => return Some(mf),
             Ok(_) => fatal!("file is empty in '{}'", file.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !file.exists() => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !crate::repro::input_path(file).exists() => {}
             Err(e) => fatal!("{}", unreadable_file(file, &e)),
         }
     }
@@ -866,7 +881,7 @@ fn library_option(arg: &InputArg) -> Option<(ReaderContext, bool, &OsStr)> {
 /// libfoo. A file also given by bare path, or named by options that
 /// match no other way (`-upward_library libfoo.dylib`), takes nothing
 /// from the other namings: the first to load the file decides (see
-/// read_file). The first library or framework not found, -force_load's
+/// register_file). The first library or framework not found, -force_load's
 /// among them, stops the link, as does a naming check_naming refuses.
 fn library_namings(
     args: &Args,
@@ -945,18 +960,6 @@ fn check_naming(rc: ReaderContext, framework: bool, name: &OsStr) {
             fatal!("{} and {} cannot be used together", spell(opt), spell("merge"));
         }
     }
-}
-
-/// Reads the `stubs` on all cores (see input_files::read_stub), and the
-/// stubs of the libraries they re-export, down an SDK's umbrella trees,
-/// so that the serial loop loading them finds every stub read.
-fn prefetch_stubs<E: Target>(ctx: &Context<E>, stubs: &[&'static MappedFile]) {
-    let seen = Prefetched::default();
-    rayon::scope(|scope| {
-        for &mf in stubs {
-            prefetch_stub(ctx, scope, &seen, mf);
-        }
-    });
 }
 
 /// The stubs prefetch_stub has taken up, by the address of their
@@ -1041,14 +1044,12 @@ fn sub_reexport<E: Target>(ctx: &Context<E>, arg: &InputArg, path: &Path) -> boo
 /// the bundle, binds to a dylib as usual and refuses another bundle.
 fn load_bundle_loader<E: Target>(
     ctx: &mut Context<E>,
-    mf: &'static MappedFile,
+    file: Input,
     rc: ReaderContext,
-    out: &mut Vec<PendingObject>,
+    out: &mut Vec<StagedObject>,
 ) {
-    let exe = match get_file_type(mf) {
-        FileType::Fat => filetype::fat_slice::<E>(&ctx.args, mf),
-        _ => Some(mf),
-    };
+    let mf = file.original;
+    let exe = file.slice.map(|(mf, _)| mf);
     match exe.filter(|exe| crate::filetype::get_macho_filetype(exe.data()) == Some(MH_EXECUTE)) {
         Some(exe) => {
             input_files::trace_file(ctx, path_bytes(&mf.name));
@@ -1057,7 +1058,7 @@ fn load_bundle_loader<E: Target>(
                 false => refuse_without_uuid(exe),
             }
         }
-        None => read_file(ctx, mf, rc, out),
+        None => register_file(ctx, file, rc, out),
     }
 }
 
@@ -1065,9 +1066,9 @@ fn load_bundle_loader<E: Target>(
 /// but that are no libraries (see load_reexports) as any input, after
 /// the command line's: ld-prime links an object named so into the
 /// output.
-fn collect_indirect_files<E: Target>(ctx: &mut Context<E>, out: &mut Vec<PendingObject>) {
+fn collect_indirect_files<E: Target>(ctx: &mut Context<E>, out: &mut Vec<StagedObject>) {
     for mf in std::mem::take(&mut ctx.indirect_files) {
-        read_file(ctx, mf, ReaderContext::default(), out);
+        register_file(ctx, Input::read::<E>(&ctx.args, mf), ReaderContext::default(), out);
     }
 }
 
@@ -1076,7 +1077,7 @@ fn collect_indirect_files<E: Target>(ctx: &mut Context<E>, out: &mut Vec<Pending
 /// classes of a library a -no_merge_* option names whether or not the
 /// option is the one to load it: `-lfoo -no_merge_library ./libfoo.dylib`
 /// adds the hook to an image that doesn't re-export libfoo.
-fn add_bundle_hook<E: Target>(ctx: &mut Context<E>, queue: &mut Vec<PendingObject>) {
+fn add_bundle_hook<E: Target>(ctx: &mut Context<E>, queue: &mut Vec<StagedObject>) {
     let reexported: Vec<&'static MappedFile> = (ctx.args.inputs.iter())
         .filter(|arg| matches!(arg, InputArg::Library(LibraryKind::NoMerge, _)))
         .filter_map(|arg| find_input(ctx, arg).and_then(MappedFile::open))
@@ -1086,51 +1087,139 @@ fn add_bundle_hook<E: Target>(ctx: &mut Context<E>, queue: &mut Vec<PendingObjec
     }
     if let Some(mf) = crate::bundle_hook::hook_object(ctx) {
         ctx.bundle_hook.obj = Some(ctx.objs.len());
-        queue.insert(0, PendingObject { mf, alive: true, hidden: false, priority: 0 });
+        queue.insert(0, input_files::stage_object::<E>(mf, &ctx.args));
     }
 }
 
-/// A parsed-input request: a file to stage as an object, with its
-/// liveness and input-order priority.
-struct PendingObject {
-    mf: &'static MappedFile,
-    alive: bool,
-    hidden: bool,
-    priority: u32,
+/// The original file supplies the name for dependency tracking. A
+/// universal file may lack a slice for the requested architecture.
+struct Input {
+    original: &'static MappedFile,
+    slice: Option<(&'static MappedFile, FileType)>,
+    object: Option<Box<StagedObject>>,
+    // Command line archives are expanded in parallel. Auto-linked ones
+    // wait until we know they were not already loaded.
+    members: Option<Vec<Member>>,
 }
 
-/// Classifies one input file. Dylib stubs and binaries are registered
-/// immediately (they are cheap and order-sensitive); objects and
-/// archive members are queued for parallel staging; bitcode is
-/// registered immediately since libLTO calls are kept on one thread.
-fn read_file<E: Target>(
+struct Member {
+    index: usize,
+    name: &'static [u8],
+    file: Result<Input, String>,
+}
+
+impl Input {
+    fn read<E: Target>(args: &Args, original: &'static MappedFile) -> Self {
+        let slice = select_slice::<E>(args, original);
+        let object = match slice {
+            Some((mf, FileType::Object)) if filetype::foreign_arch::<E>(mf).is_none() => {
+                Some(Box::new(input_files::stage_object::<E>(mf, args)))
+            }
+            _ => None,
+        };
+        Self { original, slice, object, members: None }
+    }
+
+    /// Check architecture mismatches in input order. The workers have
+    /// handled matching objects, so we need not touch their headers again.
+    fn into_object<E: Target>(
+        self,
+        ctx: &mut Context<E>,
+        rc: ReaderContext,
+    ) -> Option<StagedObject> {
+        let mut obj = if let Some(obj) = self.object {
+            *obj
+        } else {
+            let (mf, _) = self.slice?;
+            if is_foreign(ctx, mf) {
+                return None;
+            }
+            // -allow_sub_type_mismatches accepted this file with a warning.
+            input_files::stage_object::<E>(mf, &ctx.args)
+        };
+        obj.priority = ctx.next_priority();
+        obj.hidden = rc.hidden;
+        Some(obj)
+    }
+}
+
+/// Each member header gives the offset of the next one. Walk different
+/// archives in parallel and let other workers parse members as we find
+/// them, including when the entire link is a single large archive.
+fn read_members<E: Target>(args: &Args, mf: &'static MappedFile) -> Vec<Member> {
+    let members = std::sync::Mutex::new(Vec::new());
+    rayon::scope(|scope| {
+        let members = &members;
+        let entries = mold_common::archive_file::members(&mf.name, mf.data());
+        for (index, entry) in entries.enumerate() {
+            scope.spawn(move |_| {
+                let name = entry.name;
+                let file = mf.open_member(entry).map(|m| Input::read::<E>(args, m));
+                members.lock().unwrap().push(Member { index, name, file });
+            });
+        }
+    });
+    let mut members = members.into_inner().unwrap();
+    members.sort_unstable_by_key(|m| m.index);
+    members
+}
+
+/// Selects the target's slice before classifying an input file or an
+/// archive member. None means a universal file lacks that slice.
+fn select_slice<E: Target>(
+    args: &Args,
+    mf: &'static MappedFile,
+) -> Option<(&'static MappedFile, FileType)> {
+    match get_file_type(mf) {
+        FileType::Fat => {
+            let slice = filetype::fat_slice::<E>(args, mf)?;
+            Some((slice, get_file_type(slice)))
+        }
+        ty => Some((mf, ty)),
+    }
+}
+
+/// Registers a parsed file in command line order. Dylibs and bitcode
+/// affect the link immediately, even before the objects are integrated.
+fn register_file<E: Target>(
     ctx: &mut Context<E>,
-    mf: &'static MappedFile,
+    file: Input,
     rc: ReaderContext,
-    out: &mut Vec<PendingObject>,
+    out: &mut Vec<StagedObject>,
 ) {
-    // A library may be named more than once, on the command line and by
-    // auto-link options; load each file once, as its first naming says
-    // (the first that isn't a public re-export's, for a dylib). An
-    // object file, though, loads as often as it is named, as in
-    // ld-prime: twice over, its globals are duplicate definitions.
-    let ty = get_file_type(mf);
-    let object = matches!(ty, FileType::Object | FileType::LlvmBitcode);
-    if !ctx.visited_files.insert(mf.name.clone()) && !object {
-        name_again(ctx, mf, rc, out);
+    let mf = file.original;
+    let path = mf.name.as_path();
+    let first = ctx.visited_files.insert(mf.name.clone());
+    let Some((mf, ty)) = file.slice else {
+        if first {
+            input_files::warn_fat_missing_arch(ctx, mf);
+        }
         return;
+    };
+
+    // An object loads each time it is named. So does an archive in
+    // a -filelist, independently of any library option for the same
+    // file. library_namings has already combined repeated library
+    // options. An auto-link option loads an archive only if no other
+    // library option has. Apply these rules to the selected slice.
+    match ty {
+        FileType::Object | FileType::LlvmBitcode => {}
+        FileType::Archive => {
+            if rc.autolinked && !ctx.named_libraries.insert(path) {
+                return;
+            }
+        }
+        _ if !first => return,
+        _ => {}
     }
-    if !matches!(ty, FileType::Archive | FileType::Fat) {
+    if ty != FileType::Archive {
         input_files::trace_file(ctx, path_bytes(&mf.name));
     }
-    if matches!(ty, FileType::Object | FileType::Dylib) && is_foreign(ctx, mf) {
+    if ty == FileType::Dylib && is_foreign(ctx, mf) {
         return;
     }
     match ty {
-        FileType::Object => {
-            let priority = ctx.next_priority();
-            out.push(PendingObject { mf, alive: true, hidden: rc.hidden, priority });
-        }
+        FileType::Object => out.extend(file.into_object(ctx, rc)),
         // Only a dylib -make_mergeable made can be merged, which
         // ld-prime checks first, in an image that would ignore the dylib
         // too. (It takes a stub for one, then binds the stub's symbols
@@ -1153,32 +1242,15 @@ fn read_file<E: Target>(
         }
         FileType::Dylib if rc.merge => merge_dylib(ctx, mf, out),
         FileType::Tapi | FileType::Dylib => load_dylib(ctx, mf, rc),
-        FileType::Archive => collect_archive_members(ctx, mf, rc, out),
-        FileType::Fat => match filetype::fat_slice::<E>(&ctx.args, mf) {
-            Some(slice) => read_file(ctx, slice, rc, out),
-            None => input_files::warn_fat_missing_arch(ctx, mf),
-        },
+        FileType::Archive => {
+            let members = file.members.unwrap_or_else(|| read_members::<E>(&ctx.args, mf));
+            collect_archive_members(ctx, mf, members, rc, out);
+        }
         FileType::LlvmBitcode => {
-            crate::lto::read_lto_object(ctx, mf, true);
+            crate::lto::read_lto_object(ctx, mf, true, rc.hidden);
         }
         FileType::Empty => {}
         _ => refuse_file(mf),
-    }
-}
-
-/// A file named again: a library (or a universal file) is loaded once,
-/// but -force_load of an archive named before loads its members all the
-/// same.
-fn name_again<E: Target>(
-    ctx: &mut Context<E>,
-    mf: &'static MappedFile,
-    rc: ReaderContext,
-    out: &mut [PendingObject],
-) {
-    if rc.force_load && ctx.force_loaded.insert(mf.name.clone()) {
-        for p in out.iter_mut().filter(|p| p.mf.parent.is_some_and(|a| a.name == mf.name)) {
-            p.alive = true;
-        }
     }
 }
 
@@ -1187,7 +1259,7 @@ fn name_again<E: Target>(
 /// warning - an archive member too, whether the link needs it or not.
 /// -allow_sub_type_mismatches has it take one of another subtype with
 /// a warning instead.
-pub(crate) fn is_foreign<E: Target>(ctx: &Context<E>, mf: &MappedFile) -> bool {
+fn is_foreign<E: Target>(ctx: &Context<E>, mf: &MappedFile) -> bool {
     let Some(arch) = filetype::foreign_arch::<E>(mf) else { return false };
     if ctx.args.allow_sub_type_mismatches && filetype::is_subtype_mismatch::<E>(mf) {
         let name = filetype::without_fat_arch(path_bytes(&mf.name));
@@ -1345,7 +1417,7 @@ fn name_dylib<E: Target>(ctx: &mut Context<E>, idx: usize, rc: ReaderContext) {
 fn merge_dylib<E: Target>(
     ctx: &mut Context<E>,
     mf: &'static MappedFile,
-    out: &mut Vec<PendingObject>,
+    out: &mut Vec<StagedObject>,
 ) {
     let record = crate::mergeable::MergeableRecord::read(mf);
     let obj = crate::mergeable::synthesize_object::<E>(&record, &mf.name);
@@ -1353,8 +1425,9 @@ fn merge_dylib<E: Target>(
     if record.defines_classes() {
         crate::bundle_hook::note_merged_library(ctx, &record.own.install_name, synth);
     }
-    let priority = ctx.next_priority();
-    out.push(PendingObject { mf: synth, alive: true, hidden: false, priority });
+    let mut obj = input_files::stage_object::<E>(synth, &ctx.args);
+    obj.priority = ctx.next_priority();
+    out.push(obj);
     let deps = record.dependencies(&mf.name);
     ctx.merged_dependencies.extend(deps);
     let lib =
@@ -1391,84 +1464,101 @@ fn add_merged_dependencies<E: Target>(ctx: &mut Context<E>) {
 fn collect_archive_members<E: Target>(
     ctx: &mut Context<E>,
     mf: &'static MappedFile,
+    members: Vec<Member>,
     rc: ReaderContext,
-    out: &mut Vec<PendingObject>,
+    out: &mut Vec<StagedObject>,
 ) {
     let all_load = ctx.args.all_load
         && !mf.name.file_name().is_some_and(|f| f.as_encoded_bytes().starts_with(b"libclang_rt"));
     if rc.force_load {
         ctx.force_loaded.insert(mf.name.clone());
     }
-    for member in members(&mf.name, mf.data()).map(|member| mf.member(&member)) {
+    let alive = rc.force_load || all_load;
+    let load_objc = !alive && ctx.args.load_objc && !rc.autolinked;
+    for Member { name, file, .. } in members {
+        let file = file.unwrap_or_else(|msg| fatal!("{msg}"));
+        let member = file.original;
+        if let Some(file) = member.thin_member {
+            ctx.visited_files.insert(file.name.clone());
+        }
         input_files::trace_file(ctx, path_bytes(&member.name));
-        let alive = rc.force_load
-            || all_load
-            || (ctx.args.load_objc && !rc.autolinked && input_files::has_objc_sections(member));
-        match get_file_type(member) {
+        let Some((member, ty)) = file.slice else {
+            input_files::warn_fat_missing_arch(ctx, member);
+            continue;
+        };
+        match ty {
             FileType::LlvmBitcode => {
-                crate::lto::read_lto_object(ctx, member, alive);
+                if let Some(i) = crate::lto::read_lto_object(ctx, member, alive, rc.hidden)
+                    && load_objc
+                    && crate::lto::has_objc(ctx, i)
+                {
+                    ctx.objs[i].is_reachable = true;
+                }
             }
-            FileType::Object if is_foreign(ctx, member) => {}
-            _ => {
-                let priority = ctx.next_priority();
-                out.push(PendingObject { mf: member, alive, hidden: rc.hidden, priority });
+            FileType::Object => {
+                if let Some(mut obj) = file.into_object(ctx, rc) {
+                    obj.alive =
+                        alive || (load_objc && input_files::has_objc_sections(obj.sect_hdrs));
+                    out.push(obj);
+                }
             }
+            _ if filetype::get_macho_filetype(member.data()).is_some() => {
+                warn!("archive member is not an object file");
+            }
+            _ => fatal!(
+                "archive member '{}' not a mach-o file in '{}'",
+                display(name),
+                mf.name.display()
+            ),
         }
     }
 }
 
-/// Stages the queued object files in parallel and integrates them in
-/// input order - the parallel front end of the mold design.
-fn load_pending<E: Target>(ctx: &mut Context<E>, pending: Vec<PendingObject>) {
-    let relocatable = ctx.args.relocatable;
-    let kept_fdes = input_files::KeptFdes::of(&ctx.args);
+/// Feed the objects libLTO compiled back through the regular reader.
+/// ThinLTO can return a whole batch of them.
+pub fn load_lto_objects<E: Target>(ctx: &mut Context<E>, objects: Vec<&'static MappedFile>) {
+    let mut pending = Vec::with_capacity(objects.len());
+    for mf in objects {
+        if !is_foreign(ctx, mf) {
+            pending.push((mf, ctx.next_priority()));
+        }
+    }
+    let first = ctx.objs.len();
     let t = ctx.timer("stage");
-    let staged: Vec<input_files::StagedObject> = pending
-        .par_iter()
-        .map(|p| {
-            input_files::stage_object::<E>(
-                p.mf,
-                p.alive,
-                p.hidden,
-                p.priority,
-                relocatable,
-                kept_fdes,
-            )
+    let staged = pending
+        .into_par_iter()
+        .map(|(mf, priority)| {
+            let mut obj = input_files::stage_object::<E>(mf, &ctx.args);
+            obj.priority = priority;
+            obj
         })
         .collect();
     drop(t);
+    load_objects(ctx, staged);
+    for obj in &mut ctx.objs[first..] {
+        obj.origin = input_files::ObjectOrigin::LtoOutput;
+    }
+}
+
+/// Integrates the parsed objects in input order.
+fn load_objects<E: Target>(ctx: &mut Context<E>, mut staged: Vec<StagedObject>) {
+    if staged.is_empty() {
+        return;
+    }
     for obj in &staged {
         obj.warn_about_sections();
     }
 
-    // Intern every staged object's global names in one parallel batch
-    // (mold's sharded symbol table), so the serial integration loop
-    // below does no hashing. Names carry the xxh3 hashes staging
-    // computed alongside them, so nothing here touches their bytes.
-    // Each object's extern (name, hash) list is filtered in parallel -
-    // a debug link scans millions of MachSyms here - then concatenated in
-    // object order into the batch the sharded intern resolves at once.
-    let per_obj: Vec<Vec<(&'static [u8], u64)>> = staged
-        .par_iter()
-        .map(|st| {
-            let r = st.global_range();
-            st.sym_names[r.clone()]
-                .iter()
-                .zip(&st.sym_hashes[r.clone()])
-                .zip(st.mach_syms[r].iter())
-                .filter(|((_, _), msym)| !msym.is_stab() && msym.is_extern())
-                .map(|((&name, &hash), _)| (name, hash))
-                .collect()
-        })
-        .collect();
-    let counts: Vec<usize> = per_obj.iter().map(Vec::len).collect();
-    let batch = per_obj.concat();
+    // Read each name once, recording the slot that needs the ID.
     let t = ctx.timer("gather");
-    let ids = ctx.symbols.gather(&batch);
+    let bins = WorkerLocal::new(Bins::new);
+    let n: usize =
+        staged.par_iter_mut().map(|obj| obj.register_global_symbols(&mut bins.get())).sum();
+    ctx.symbols.gather(bins.into_values().collect(), n);
     drop(t);
 
     let t = ctx.timer("integrate");
-    input_files::integrate_objects(ctx, staged, ids, counts);
+    input_files::integrate_objects(ctx, staged);
     drop(t);
 }
 
@@ -1557,7 +1647,7 @@ fn load_autolinked_libraries<E: Target>(ctx: &mut Context<E>) {
     // CoreAudioTypes carries `-framework CoreAudioTypes`, whose
     // framework directory holds headers and a module map but no binary
     // (CotEditor's build printed a warning 317 times).
-    let mut queue: Vec<PendingObject> = Vec::new();
+    let mut queue: Vec<StagedObject> = Vec::new();
     for (opt, (path, log)) in pending.into_iter().zip(found) {
         ctx.processed_linker_options.insert(opt.clone());
         log.replay(ctx);
@@ -1565,7 +1655,7 @@ fn load_autolinked_libraries<E: Target>(ctx: &mut Context<E>) {
         if let Some(path) = path
             && let Some(mf) = MappedFile::open(&path)
         {
-            read_file(ctx, mf, rc, &mut queue);
+            register_file(ctx, Input::read::<E>(&ctx.args, mf), rc, &mut queue);
         }
     }
     // The libraries only -possible-l and the like name come next, once,
@@ -1577,7 +1667,7 @@ fn load_autolinked_libraries<E: Target>(ctx: &mut Context<E>) {
             Ok(mf) => {
                 let sdk = searched_in_sdk(&ctx.args, &path);
                 let rc = ReaderContext { autolinked: true, sdk, ..Default::default() };
-                read_file(ctx, mf, rc, &mut queue);
+                register_file(ctx, Input::read::<E>(&ctx.args, mf), rc, &mut queue);
             }
             Err(e) => error!("{}", unreadable_file(&path, &e)),
         }
@@ -1589,7 +1679,7 @@ fn load_autolinked_libraries<E: Target>(ctx: &mut Context<E>) {
         dylib.is_autolinked |= was_implicit && !dylib.is_implicit;
     }
     collect_indirect_files(ctx, &mut queue);
-    load_pending(ctx, queue);
+    load_objects(ctx, queue);
 }
 
 /// Looks for the libraries the auto-link options `opts` name, in
