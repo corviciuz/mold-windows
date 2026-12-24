@@ -477,10 +477,11 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
                 })
     });
 
-    // Determine whether `.idata` is needed (short imports and/or classic GNU `dlltool` `.idata$*` objects).
-    let has_imports = ctx.imports.iter().any(|imp| {
-        !imp.is_delay && (imp.needs_thunk || ctx.symbols.syms[imp.imp_sym_id as usize].is_referenced())
-    });
+    // Determine whether `.idata` is needed (short imports, import table symbols, and/or classic GNU `dlltool` `.idata$*` objects).
+    let has_imports = !ctx.idata.table_syms.is_empty()
+        || ctx.imports.iter().any(|imp| {
+            !imp.is_delay && (imp.needs_thunk || ctx.symbols.syms[imp.imp_sym_id as usize].is_referenced())
+        });
     let existing_idata = osecs.iter().position(|o| o.name == b".idata");
     ctx.idata.has_classic = existing_idata.is_some();
     if let Some(pos) = existing_idata {
@@ -1288,7 +1289,15 @@ fn assign_symbol_rvas<E: Target>(ctx: &mut Context<E>) {
                     b"__IAT_end__" => {
                         (ctx.idata.iat_rva + ctx.idata.iat_size, idata_sec_1based, idata_sec_rva)
                     }
-                    _ => (0, 0, 0),
+                    _ => {
+                        if let Some(&(_, rva)) =
+                            ctx.idata.table_sym_rvas.iter().find(|&&(id, _)| id == sym_i as u32)
+                        {
+                            (rva, idata_sec_1based, idata_sec_rva)
+                        } else {
+                            (0, 0, 0)
+                        }
+                    }
                 };
                 sym.rva = u64::from(rva);
                 sym.out_sec_idx = sec_1based;

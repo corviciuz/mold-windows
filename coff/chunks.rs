@@ -35,10 +35,18 @@ pub fn count_short_import_dlls<E: Target>(ctx: &Context<E>) -> usize {
     dlls.len()
 }
 
+fn dll_stem_lower(name: &[u8]) -> Vec<u8> {
+    let stem = match name.iter().rposition(|&b| b == b'.') {
+        Some(pos) => &name[..pos],
+        None => name,
+    };
+    stem.to_ascii_lowercase()
+}
+
 /// Builds `.idata` (Import Directory Table, ILT, IAT, Hint/Name Table, DLL names)
 /// and updates each referenced import's `iat_rva` and `SymbolKind::ImportSlot` RVA.
 pub fn build_idata<E: Target>(ctx: &mut Context<E>, idata_rva: u32) {
-    let mut by_dll: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut by_dll: BTreeMap<String, (&'static [u8], Vec<usize>)> = BTreeMap::new();
     for (idx, imp) in ctx.imports.iter().enumerate() {
         if imp.is_delay {
             continue;
@@ -46,15 +54,23 @@ pub fn build_idata<E: Target>(ctx: &mut Context<E>, idata_rva: u32) {
         let slot_sym = &ctx.symbols.syms[imp.imp_sym_id as usize];
         if slot_sym.is_referenced() || imp.needs_thunk {
             let key = String::from_utf8_lossy(imp.dll_name).to_ascii_lowercase();
-            by_dll.entry(key).or_default().push(idx);
+            by_dll.entry(key).or_insert((imp.dll_name, Vec::new())).1.push(idx);
+        }
+    }
+    if !ctx.idata.has_classic {
+        for &(_, kind) in &ctx.idata.table_syms {
+            if let crate::context::ImportTableKind::Descriptor(dll) = kind {
+                let key = String::from_utf8_lossy(dll).to_ascii_lowercase();
+                by_dll.entry(key).or_insert((dll, Vec::new()));
+            }
         }
     }
 
-    if !ctx.idata.has_classic && by_dll.is_empty() {
+    if !ctx.idata.has_classic && by_dll.is_empty() && ctx.idata.table_syms.is_empty() {
         return;
     }
 
-    for list in by_dll.values_mut() {
+    for (_, list) in by_dll.values_mut() {
         list.sort_by(|&a, &b| {
             let ia = &ctx.imports[a];
             let ib = &ctx.imports[b];
@@ -70,7 +86,24 @@ pub fn build_idata<E: Target>(ctx: &mut Context<E>, idata_rva: u32) {
     let slot_sz = if E::IS_64 { 8 } else { 4 };
     let n_dlls = by_dll.len();
     let idt_size = (n_dlls + 1) * size_of::<ImportDescriptor>();
-    let total_entries: usize = by_dll.values().map(|v| v.len() + 1).sum();
+    let mut dll_terminators: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    let mut total_entries = 0usize;
+    for &(dll_name, ref list) in by_dll.values() {
+        total_entries += list.len();
+        dll_terminators.entry(dll_stem_lower(dll_name)).or_insert(total_entries * slot_sz);
+        total_entries += 1;
+    }
+    let mut extra_entries = 0usize;
+    for &(_, kind) in &ctx.idata.table_syms {
+        if let crate::context::ImportTableKind::NullThunk(stem) = kind {
+            let key = stem.to_ascii_lowercase();
+            if !dll_terminators.contains_key(&key) {
+                dll_terminators.insert(key, (total_entries + extra_entries) * slot_sz);
+                extra_entries += 1;
+            }
+        }
+    }
+    total_entries += extra_entries;
     let ilt_offset = align_to(idt_size as u64, slot_sz as u64) as usize;
     let ilt_size = total_entries * slot_sz;
     let iat_offset = ilt_offset + ilt_size;
@@ -89,6 +122,29 @@ pub fn build_idata<E: Target>(ctx: &mut Context<E>, idata_rva: u32) {
     );
     write_import_descriptors(&mut buf, idata_rva, &dll_name_rvas);
 
+    ctx.idata.table_sym_rvas.clear();
+    if !ctx.idata.table_syms.is_empty() {
+        let mut dll_desc_rva: BTreeMap<String, u32> = BTreeMap::new();
+        for (i, key) in by_dll.keys().enumerate() {
+            dll_desc_rva.insert(key.clone(), idata_rva + (i * size_of::<ImportDescriptor>()) as u32);
+        }
+        let null_desc_rva = idata_rva + (n_dlls * size_of::<ImportDescriptor>()) as u32;
+        for &(id, kind) in &ctx.idata.table_syms {
+            let rva = match kind {
+                crate::context::ImportTableKind::Descriptor(dll) => {
+                    let key = String::from_utf8_lossy(dll).to_ascii_lowercase();
+                    dll_desc_rva[&key]
+                }
+                crate::context::ImportTableKind::NullDescriptor => null_desc_rva,
+                crate::context::ImportTableKind::NullThunk(stem) => {
+                    let slot = dll_terminators[&stem.to_ascii_lowercase()];
+                    idata_rva + (iat_offset + slot) as u32
+                }
+            };
+            ctx.idata.table_sym_rvas.push((id, rva));
+        }
+    }
+
     ctx.idata.bytes = buf;
     ctx.idata.idt_rva = idata_rva;
     ctx.idata.idt_size = idt_size as u32;
@@ -99,7 +155,7 @@ pub fn build_idata<E: Target>(ctx: &mut Context<E>, idata_rva: u32) {
 fn build_hybrid_idata<E: Target>(
     ctx: &mut Context<E>,
     idata_rva: u32,
-    by_dll: &BTreeMap<String, Vec<usize>>,
+    by_dll: &BTreeMap<String, (&'static [u8], Vec<usize>)>,
 ) {
     let tail_rva = idata_rva + ctx.idata.short_tail_off;
     let slot_sz = if E::IS_64 { 8 } else { 4 };
@@ -126,7 +182,7 @@ fn build_hybrid_idata<E: Target>(
     }
 
     let short_idt_size = (n_dlls + 1) * size_of::<ImportDescriptor>();
-    let total_entries: usize = by_dll.values().map(|v| v.len() + 1).sum();
+    let total_entries: usize = by_dll.values().map(|(_, v)| v.len() + 1).sum();
     let ilt_offset = 0usize;
     let ilt_size = total_entries * slot_sz;
     let iat_offset = ilt_offset + ilt_size;
@@ -164,7 +220,7 @@ fn build_hybrid_idata<E: Target>(
 
 fn encode_short_imports<E: Target>(
     ctx: &mut Context<E>,
-    by_dll: &BTreeMap<String, Vec<usize>>,
+    by_dll: &BTreeMap<String, (&'static [u8], Vec<usize>)>,
     idata_rva: u32,
     tail_rva: u32,
     ilt_offset: usize,
@@ -176,11 +232,10 @@ fn encode_short_imports<E: Target>(
     let mut ilt_cursor = ilt_offset;
     let mut iat_cursor = iat_offset;
 
-    for indices in by_dll.values() {
-        let first_imp = &ctx.imports[indices[0]];
+    for &(dll_name, ref indices) in by_dll.values() {
         let dll_rva = tail_rva + buf.len() as u32;
         dll_name_rvas.push((dll_rva, ilt_cursor, iat_cursor));
-        buf.extend_from_slice(first_imp.dll_name);
+        buf.extend_from_slice(dll_name);
         buf.push(0);
         if buf.len() % 2 != 0 {
             buf.push(0);

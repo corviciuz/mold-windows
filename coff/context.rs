@@ -33,6 +33,13 @@ pub struct OutputSection {
     pub bss_offset: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportTableKind {
+    Descriptor(&'static [u8]),
+    NullDescriptor,
+    NullThunk(&'static [u8]),
+}
+
 #[derive(Default)]
 pub struct IdataLayout {
     pub sec_idx: Option<usize>,
@@ -49,6 +56,8 @@ pub struct IdataLayout {
     pub idt_size: u32,
     pub iat_rva: u32,
     pub iat_size: u32,
+    pub table_syms: Vec<(SymbolId, ImportTableKind)>,
+    pub table_sym_rvas: Vec<(SymbolId, u32)>,
 }
 
 #[derive(Default)]

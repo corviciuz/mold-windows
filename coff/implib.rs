@@ -9,6 +9,160 @@ use crate::arch::Target;
 use crate::context::Context;
 use crate::pe::*;
 
+fn dll_stem(name: &[u8]) -> &[u8] {
+    match name.iter().rposition(|&b| b == b'.') {
+        Some(pos) => &name[..pos],
+        None => name,
+    }
+}
+
+fn build_descriptor_obj(
+    machine: u16,
+    sections: &[([u8; 8], u32, &[u8], &[(u32, u32, u16)])],
+    symbols: &[(&[u8], i16, u8)],
+) -> Vec<u8> {
+    let nsec = sections.len();
+    let nsym = symbols.len();
+    let mut raw_cursor = 20 + nsec * 40;
+    let mut raw_offs = Vec::with_capacity(nsec);
+    let mut rel_offs = Vec::with_capacity(nsec);
+    for &(_, _, data, rels) in sections {
+        raw_offs.push(raw_cursor as u32);
+        raw_cursor += data.len();
+        rel_offs.push(if rels.is_empty() { 0u32 } else { raw_cursor as u32 });
+        raw_cursor += rels.len() * 10;
+    }
+    let sym_off = raw_cursor as u32;
+    let mut strtab = vec![0u8; 4];
+    let mut sym_records = Vec::with_capacity(nsym * 18);
+    for &(name, sec_num, class) in symbols {
+        if name.len() <= 8 {
+            let mut short = [0u8; 8];
+            short[..name.len()].copy_from_slice(name);
+            sym_records.extend_from_slice(&short);
+        } else {
+            let off = strtab.len() as u32;
+            strtab.extend_from_slice(name);
+            strtab.push(0);
+            sym_records.extend_from_slice(&0u32.to_le_bytes());
+            sym_records.extend_from_slice(&off.to_le_bytes());
+        }
+        sym_records.extend_from_slice(&0u32.to_le_bytes()); // value
+        sym_records.extend_from_slice(&sec_num.to_le_bytes());
+        sym_records.extend_from_slice(&0u16.to_le_bytes()); // type
+        sym_records.push(class);
+        sym_records.push(0); // aux count
+    }
+    let strtab_len = strtab.len() as u32;
+    strtab[..4].copy_from_slice(&strtab_len.to_le_bytes());
+
+    let mut out = Vec::with_capacity(raw_cursor + sym_records.len() + strtab.len());
+    out.extend_from_slice(&machine.to_le_bytes());
+    out.extend_from_slice(&(nsec as u16).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // timestamp
+    out.extend_from_slice(&sym_off.to_le_bytes());
+    out.extend_from_slice(&(nsym as u32).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // opt header size
+    out.extend_from_slice(&0u16.to_le_bytes()); // characteristics
+
+    for (i, &(name, chars, data, rels)) in sections.iter().enumerate() {
+        out.extend_from_slice(&name);
+        out.extend_from_slice(&0u32.to_le_bytes()); // vsize
+        out.extend_from_slice(&0u32.to_le_bytes()); // vaddr
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&raw_offs[i].to_le_bytes());
+        out.extend_from_slice(&rel_offs[i].to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // line numbers
+        out.extend_from_slice(&(rels.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // line count
+        out.extend_from_slice(&(IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | chars).to_le_bytes());
+    }
+    for &(_, _, data, rels) in sections {
+        out.extend_from_slice(data);
+        for &(off, sym, ty) in rels {
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&sym.to_le_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&sym_records);
+    out.extend_from_slice(&strtab);
+    out
+}
+
+fn push_descriptor_members<E: Target>(
+    dll_name: &str,
+    member_bodies: &mut Vec<Vec<u8>>,
+    syms: &mut Vec<(Vec<u8>, usize)>,
+) {
+    let dll_bytes = dll_name.as_bytes();
+    let stem = dll_stem(dll_bytes);
+    let mut descriptor = Vec::with_capacity(20 + stem.len());
+    descriptor.extend_from_slice(b"__IMPORT_DESCRIPTOR_");
+    descriptor.extend_from_slice(stem);
+    let null_descriptor = b"__NULL_IMPORT_DESCRIPTOR";
+    let mut null_thunk = Vec::with_capacity(1 + stem.len() + 16);
+    null_thunk.push(b'\x7f');
+    null_thunk.extend_from_slice(stem);
+    null_thunk.extend_from_slice(b"_NULL_THUNK_DATA");
+
+    let mut dll_nul = Vec::with_capacity(dll_bytes.len() + 1);
+    dll_nul.extend_from_slice(dll_bytes);
+    dll_nul.push(0);
+
+    let nb_reloc = if E::MACHINE == IMAGE_FILE_MACHINE_ARM64 {
+        IMAGE_REL_ARM64_ADDR32NB
+    } else if E::IS_64 {
+        IMAGE_REL_AMD64_ADDR32NB
+    } else {
+        IMAGE_REL_I386_DIR32NB
+    };
+    let relocs = [(0, 3, nb_reloc), (12, 2, nb_reloc), (16, 4, nb_reloc)];
+    let desc_obj = build_descriptor_obj(
+        E::MACHINE,
+        &[
+            (*b".idata$2", 0x0030_0000, &[0u8; 20], &relocs),
+            (*b".idata$6", 0x0020_0000, &dll_nul, &[]),
+        ],
+        &[
+            (&descriptor, 1, IMAGE_SYM_CLASS_EXTERNAL),
+            (b".idata$2", 1, IMAGE_SYM_CLASS_SECTION),
+            (b".idata$6", 2, IMAGE_SYM_CLASS_STATIC),
+            (b".idata$4", 0, IMAGE_SYM_CLASS_SECTION),
+            (b".idata$5", 0, IMAGE_SYM_CLASS_SECTION),
+            (null_descriptor, 0, IMAGE_SYM_CLASS_EXTERNAL),
+            (&null_thunk, 0, IMAGE_SYM_CLASS_EXTERNAL),
+        ],
+    );
+    let desc_idx = member_bodies.len();
+    member_bodies.push(desc_obj);
+    syms.push((descriptor, desc_idx));
+
+    let null_desc_obj = build_descriptor_obj(
+        E::MACHINE,
+        &[(*b".idata$3", 0x0030_0000, &[0u8; 20], &[])],
+        &[(null_descriptor, 1, IMAGE_SYM_CLASS_EXTERNAL)],
+    );
+    let null_desc_idx = member_bodies.len();
+    member_bodies.push(null_desc_obj);
+    syms.push((null_descriptor.to_vec(), null_desc_idx));
+
+    let slot_len = if E::IS_64 { 8 } else { 4 };
+    let slot_align = if E::IS_64 { 0x0040_0000 } else { 0x0030_0000 };
+    let zero_slot = [0u8; 8];
+    let null_thunk_obj = build_descriptor_obj(
+        E::MACHINE,
+        &[
+            (*b".idata$5", slot_align, &zero_slot[..slot_len], &[]),
+            (*b".idata$4", slot_align, &zero_slot[..slot_len], &[]),
+        ],
+        &[(&null_thunk, 1, IMAGE_SYM_CLASS_EXTERNAL)],
+    );
+    let null_thunk_idx = member_bodies.len();
+    member_bodies.push(null_thunk_obj);
+    syms.push((null_thunk, null_thunk_idx));
+}
+
 fn push_ar_header(out: &mut Vec<u8>, raw_name: &[u8], body_len: usize) {
     let mut hdr = [b' '; 60];
     let nlen = raw_name.len().min(16);
@@ -147,6 +301,7 @@ pub fn build_implib_bytes<E: Target>(ctx: &Context<E>) -> Vec<u8> {
         }
     }
 
+    push_descriptor_members::<E>(&dll_name, &mut member_bodies, &mut syms);
     syms.sort_by(|a, b| a.0.cmp(&b.0));
 
     let nmembers = member_bodies.len();

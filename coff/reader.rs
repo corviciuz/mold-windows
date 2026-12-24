@@ -698,6 +698,53 @@ fn add_import<E: Target>(ctx: &mut Context<E>, mut imp: ImportMember) {
     ctx.imports.push(imp);
 }
 
+fn try_register_import_table_obj<E: Target>(ctx: &mut Context<E>, obj: &ObjectFile) -> bool {
+    if obj.sections.is_empty() || !obj.sections.iter().all(|s| s.base_name == b".idata") {
+        return false;
+    }
+    let mut defs = obj.ext_symbols.iter().filter(|s| s.sec_num > 0);
+    let Some(def) = defs.next() else {
+        return false;
+    };
+    if defs.next().is_some() {
+        return false;
+    }
+    let sec_idx = (def.sec_num - 1) as usize;
+    let Some(sec) = obj.sections.get(sec_idx) else {
+        return false;
+    };
+    let kind = match sec.name {
+        b".idata$2" if def.name.starts_with(b"__IMPORT_DESCRIPTOR_") => {
+            let Some(idata6) = obj.sections.iter().find(|s| s.name == b".idata$6") else {
+                return false;
+            };
+            let end = idata6.data.iter().position(|&b| b == 0).unwrap_or(idata6.data.len());
+            if end == 0 {
+                return false;
+            }
+            crate::context::ImportTableKind::Descriptor(&idata6.data[..end])
+        }
+        b".idata$3" if def.name == b"__NULL_IMPORT_DESCRIPTOR" => {
+            crate::context::ImportTableKind::NullDescriptor
+        }
+        b".idata$5" => {
+            let Some(stem) = def.name.strip_prefix(b"\x7f").and_then(|r| r.strip_suffix(b"_NULL_THUNK_DATA")) else {
+                return false;
+            };
+            crate::context::ImportTableKind::NullThunk(stem)
+        }
+        _ => return false,
+    };
+    let gid = ctx.symbols.get_or_intern(def.name);
+    let sym = &mut ctx.symbols.syms[gid as usize];
+    if !sym.is_strong() {
+        sym.kind = SymbolKind::DefinedSynthetic;
+        sym.file = Some(FileId::Internal);
+        ctx.idata.table_syms.push((gid, kind));
+    }
+    true
+}
+
 fn consume_parsed_non_container<E: Target>(
     ctx: &mut Context<E>,
     state: &mut ResolutionState,
@@ -706,6 +753,9 @@ fn consume_parsed_non_container<E: Target>(
 ) {
     match item {
         ParsedInput::Obj(mut obj) => {
+            if is_archive_member && try_register_import_table_obj(ctx, &obj) {
+                return;
+            }
             if ctx.args.fat_lto_objects
                 && let Some(bitcode) = obj.llvm_lto_bitcode
             {
