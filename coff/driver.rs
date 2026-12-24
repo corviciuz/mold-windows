@@ -107,6 +107,7 @@ pub fn main(argv: Vec<OsString>, link_for_target: impl Fn(&str, ParsedArgs)) {
     }
 
     parsed.machine = infer_machine(&parsed);
+    mold_common::error::checkpoint();
     if parsed.repro {
         crate::repro::init(true);
         crate::repro::set_argv(&cmdline);
@@ -131,6 +132,7 @@ pub fn main_mingw(argv: Vec<OsString>, link_for_target: impl Fn(&str, ParsedArgs
     }
 
     parsed.machine = infer_machine(&parsed);
+    mold_common::error::checkpoint();
     if parsed.repro {
         crate::repro::init(true);
         crate::repro::set_argv(&cmdline);
@@ -140,7 +142,9 @@ pub fn main_mingw(argv: Vec<OsString>, link_for_target: impl Fn(&str, ParsedArgs
 
 /// Links for the target `E`.
 pub fn link<E: Target>(parsed: ParsedArgs) {
-    if parsed.inputs.is_empty() {
+    if parsed.inputs.is_empty()
+        && !(parsed.dll && (!parsed.def_files.is_empty() || !parsed.exports.is_empty()))
+    {
         fatal!("no input files");
     }
 

@@ -40,6 +40,7 @@ struct LibArgs {
     allow_empty: bool,
     list: bool,
     ignore_env: bool,
+    time: bool,
 }
 
 fn parse_machine(s: &str) -> u16 {
@@ -64,6 +65,7 @@ fn parse_lib_args(argv: &[Cow<'static, OsStr>]) -> LibArgs {
         allow_empty: false,
         list: false,
         ignore_env: false,
+        time: false,
     };
 
     for raw in argv.iter().skip(1) {
@@ -79,7 +81,14 @@ fn parse_lib_args(argv: &[Cow<'static, OsStr>]) -> LibArgs {
             };
             let k = key.to_ascii_lowercase();
             match k.as_str() {
-                "lib" | "nologo" | "nodefaultlib" | "verbose" => {}
+                "lib" | "nologo" | "nodefaultlib" | "verbose" | "no-threads" | "stats" => {}
+                "time" | "perf" => args.time = true,
+                "threads" | "thread-count" => {
+                    let v = val.unwrap_or_else(|| fatal!("missing value for /{key}:"));
+                    if parse_u64("/threads", v) == 0 {
+                        fatal!("/threads: value must be positive");
+                    }
+                }
                 "lldignoreenv" => args.ignore_env = true,
                 "llvmlibthin" => args.thin = true,
                 "llvmlibempty" => args.allow_empty = true,
@@ -160,17 +169,33 @@ pub fn run(argv: &[Cow<'static, OsStr>]) {
     let args = parse_lib_args(argv);
     mold_common::error::checkpoint();
 
+    let timers = if args.time {
+        mold_common::perf::Timers::new()
+    } else {
+        mold_common::perf::Timers::disabled()
+    };
+
     if args.list {
         list_archives(&args);
         return;
     }
 
     if let Some(def_path) = &args.def_file {
+        let _t = timers.start("write_import_library");
         write_import_lib_from_def(&args, def_path);
+        drop(_t);
+        if args.time {
+            timers.print(&mut std::io::stdout());
+        }
         return;
     }
 
+    let _t = timers.start("write_archive");
     write_archive(&args).unwrap_or_else(|e| fatal!("{e}"));
+    drop(_t);
+    if args.time {
+        timers.print(&mut std::io::stdout());
+    }
 }
 
 fn resolve_input(path: &Path, lib_paths: &[PathBuf]) -> PathBuf {

@@ -184,6 +184,8 @@ pub struct ParsedArgs {
     pub pdb_page_size: Option<u32>,
     pub repro: bool,
     pub linkrepro_dir: Option<PathBuf>,
+    pub ignore_env: bool,
+    pub functionpadmin: bool,
     pub strip_debug: bool,
     pub output_def: Option<PathBuf>,
     pub kill_at: bool,
@@ -275,6 +277,8 @@ impl Default for ParsedArgs {
             pdb_page_size: None,
             repro: std::env::var_os("MOLD_REPRO").is_some_and(|v| !v.is_empty()),
             linkrepro_dir: None,
+            ignore_env: false,
+            functionpadmin: false,
             strip_debug: false,
             output_def: None,
             kill_at: false,
@@ -764,12 +768,13 @@ fn apply_flag(
                 }
             }
         } else if key.eq_ignore_ascii_case("functionpadmin") {
-            warn!("ignoring unsupported /functionpadmin");
+            parsed.functionpadmin = true;
+        } else if key.eq_ignore_ascii_case("lldignoreenv") {
+            parsed.ignore_env = true;
         } else if key.eq_ignore_ascii_case("swaprun")
             || key.eq_ignore_ascii_case("mapinfo")
             || key.eq_ignore_ascii_case("errorlimit")
             || key.eq_ignore_ascii_case("incremental")
-            || key.eq_ignore_ascii_case("lldignoreenv")
             || key.eq_ignore_ascii_case("errorreport")
             || key.eq_ignore_ascii_case("tlbid")
             || key.eq_ignore_ascii_case("natvis")
@@ -831,7 +836,13 @@ pub fn parse_args(args: &[Cow<'static, OsStr>]) -> ParsedArgs {
         }
     }
 
-    if let Some(lib_env) = std::env::var_os("LIB") {
+    if parsed.functionpadmin {
+        warn!("ignoring unsupported /functionpadmin");
+    }
+
+    if !parsed.ignore_env
+        && let Some(lib_env) = std::env::var_os("LIB")
+    {
         for dir in std::env::split_paths(&lib_env) {
             if !dir.as_os_str().is_empty() {
                 parsed.lib_paths.push(dir);

@@ -114,6 +114,17 @@ fn compute_addrsig<E: Target>(ctx: &mut Context<E>) {
         }
     }
 
+    // Local import slots (`__imp_<X>`) always take the address of `<X>`.
+    for &(_, target_id) in &ctx.local_imports {
+        let resolved = ctx.symbols.resolve_alias(target_id);
+        let sym = &ctx.symbols.syms[resolved as usize];
+        if sym.kind == SymbolKind::DefinedSection
+            && let Some(FileId::Obj(oi)) = sym.file
+        {
+            marks.push((oi, sym.index));
+        }
+    }
+
     for (oi, obj) in ctx.objs.iter().enumerate() {
         for &raw_idx in &obj.guard_fids {
             if let Some(&t) = obj.reloc_targets.get(raw_idx as usize)
@@ -611,6 +622,9 @@ pub fn fold_sections<E: Target>(ctx: &mut Context<E>) {
         };
         let (co, cs) = cands[cid];
         let (lo, ls) = cands[lid];
+        let c_align = ctx.objs[co as usize].sections[cs as usize].align;
+        ctx.objs[lo as usize].sections[ls as usize].align =
+            ctx.objs[lo as usize].sections[ls as usize].align.max(c_align);
         ctx.objs[co as usize].sections[cs as usize].live = false;
         ctx.objs[co as usize].sections[cs as usize].folded_into = Some((lo, ls));
 
