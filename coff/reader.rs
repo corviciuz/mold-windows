@@ -1128,22 +1128,6 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                 }
             }
 
-            let mut alias_activated = false;
-            for &(from_id, to_id) in &state.alternates {
-                if !ctx.symbols.syms[from_id as usize].is_defined() {
-                    ctx.symbols.syms[from_id as usize].kind = SymbolKind::Alias(to_id);
-                    if ctx.symbols.resolve_alias(to_id) != from_id {
-                        if !ctx.symbols.syms[to_id as usize].is_defined() {
-                            state.undef_queue.push_back(to_id);
-                        }
-                        alias_activated = true;
-                    }
-                }
-            }
-            if alias_activated {
-                continue;
-            }
-
             let mut weak_activated = false;
             for &(sym_id, target_id, chars) in &state.weak_externals {
                 if ctx.symbols.syms[sym_id as usize].kind == SymbolKind::WeakExternal {
@@ -1161,6 +1145,22 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                 }
             }
             if weak_activated {
+                continue;
+            }
+
+            let mut alias_activated = false;
+            for &(from_id, to_id) in &state.alternates {
+                if !ctx.symbols.syms[from_id as usize].is_defined() {
+                    ctx.symbols.syms[from_id as usize].kind = SymbolKind::Alias(to_id);
+                    if ctx.symbols.resolve_alias(to_id) != from_id {
+                        if !ctx.symbols.syms[to_id as usize].is_defined() {
+                            state.undef_queue.push_back(to_id);
+                        }
+                        alias_activated = true;
+                    }
+                }
+            }
+            if alias_activated {
                 continue;
             }
 
@@ -2330,13 +2330,16 @@ fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
                         }
                     }
                 }
-            } else if sym.file != Some(FileId::Lto(mod_idx as u32))
-                && sym.kind == SymbolKind::DefinedLto
-            {
-                // A weak/preempted LTO definition that resolved to another LTO module.
-                cross_set.insert(sym.name);
-                if all_thin {
-                    preserve_set.insert(sym.name);
+            } else if entry.name.starts_with(b"__imp_") {
+                // LLVM lowers dllimport calls to __imp_* after internalization; always preserve.
+                preserve_set.insert(entry.name);
+                cross_set.insert(entry.name);
+            } else if sym.file != Some(FileId::Lto(mod_idx as u32)) {
+                // Preserve overridden COMMON/weak/regular LTO defs so LLVM won't fold or inline them
+                // instead of emitting a preemptible reference to the prevailing definition.
+                preserve_set.insert(entry.name);
+                if sym.kind == SymbolKind::DefinedLto {
+                    cross_set.insert(sym.name);
                 }
             }
         }
