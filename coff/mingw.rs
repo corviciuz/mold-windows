@@ -19,44 +19,30 @@ pub fn is_pe_emulation(val: &str) -> bool {
 
 /// Returns `true` if `args` (or any `@file` response file) selects a Windows PE emulation.
 pub fn has_pe_emulation(args: &[OsString]) -> bool {
-    fn scan(items: &[OsString], depth: usize) -> bool {
-        if depth > 8 {
-            return false;
-        }
-        let mut i = 0;
-        while i < items.len() {
-            let s = items[i].to_string_lossy();
-            if s == "-m" {
-                if let Some(next) = items.get(i + 1)
-                    && is_pe_emulation(&next.to_string_lossy())
-                {
-                    return true;
-                }
-                i += 2;
-                continue;
-            }
-            if let Some(val) = s.strip_prefix("-m")
-                && is_pe_emulation(val)
+    if args.len() <= 1 {
+        return false;
+    }
+    let items = mold_common::response_file::expand_response_files(args[1..].to_vec(), false);
+    let mut i = 0;
+    while i < items.len() {
+        let s = items[i].to_string_lossy();
+        if s == "-m" {
+            if let Some(next) = items.get(i + 1)
+                && is_pe_emulation(&next.to_string_lossy())
             {
                 return true;
             }
-            if let Some(rsp) = s.strip_prefix('@')
-                && !rsp.is_empty()
-                && let Ok(bytes) = std::fs::read(rsp)
-            {
-                let inner: Vec<OsString> = String::from_utf8_lossy(&bytes)
-                    .split_whitespace()
-                    .map(OsString::from)
-                    .collect();
-                if scan(&inner, depth + 1) {
-                    return true;
-                }
-            }
-            i += 1;
+            i += 2;
+            continue;
         }
-        false
+        if let Some(val) = s.strip_prefix("-m")
+            && is_pe_emulation(val)
+        {
+            return true;
+        }
+        i += 1;
     }
-    if args.len() <= 1 { false } else { scan(&args[1..], 0) }
+    false
 }
 
 fn next_arg<'a>(args: &'a [std::borrow::Cow<'static, OsStr>], i: &mut usize, flag: &str) -> &'a OsStr {
