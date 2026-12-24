@@ -386,18 +386,28 @@ fn add_object<E: Target>(
                             sym.value = u64::from(ext.value);
                             sym.comdat_selection = obj.sections[sec_idx].comdat_selection;
                         }
-                    } else if ctx.args.force_multiple {
-                        warn!(
-                            "duplicate symbol: {} in {}",
-                            String::from_utf8_lossy(sym.name),
-                            obj.name.display()
-                        );
                     } else {
-                        error!(
-                            "duplicate symbol: {} in {}",
-                            String::from_utf8_lossy(sym.name),
-                            obj.name.display()
-                        );
+                        let prev_owner = match sym.file {
+                            Some(FileId::Obj(oi)) => ctx.objs[oi as usize].name.display().to_string(),
+                            Some(FileId::Lto(mi)) => ctx.lto_modules[mi as usize].name.display().to_string(),
+                            Some(FileId::Import(ii)) => ctx.imports[ii as usize].name.display().to_string(),
+                            _ => "<internal>".to_owned(),
+                        };
+                        if ctx.args.force_multiple {
+                            warn!(
+                                "duplicate symbol: {}\n>>> defined in {}\n>>> defined in {}",
+                                String::from_utf8_lossy(sym.name),
+                                prev_owner,
+                                obj.name.display()
+                            );
+                        } else {
+                            error!(
+                                "duplicate symbol: {}\n>>> defined in {}\n>>> defined in {}",
+                                String::from_utf8_lossy(sym.name),
+                                prev_owner,
+                                obj.name.display()
+                            );
+                        }
                     }
                 }
                 SymbolKind::DefinedAbsolute
@@ -412,18 +422,28 @@ fn add_object<E: Target>(
                         sym.index = sec_idx as u32;
                         sym.value = u64::from(ext.value);
                         sym.comdat_selection = obj.sections[sec_idx].comdat_selection;
-                    } else if ctx.args.force_multiple {
-                        warn!(
-                            "duplicate symbol: {} in {}",
-                            String::from_utf8_lossy(sym.name),
-                            obj.name.display()
-                        );
                     } else {
-                        error!(
-                            "duplicate symbol: {} in {}",
-                            String::from_utf8_lossy(sym.name),
-                            obj.name.display()
-                        );
+                        let prev_owner = match sym.file {
+                            Some(FileId::Obj(oi)) => ctx.objs[oi as usize].name.display().to_string(),
+                            Some(FileId::Lto(mi)) => ctx.lto_modules[mi as usize].name.display().to_string(),
+                            Some(FileId::Import(ii)) => ctx.imports[ii as usize].name.display().to_string(),
+                            _ => "<internal>".to_owned(),
+                        };
+                        if ctx.args.force_multiple {
+                            warn!(
+                                "duplicate symbol: {}\n>>> defined in {}\n>>> defined in {}",
+                                String::from_utf8_lossy(sym.name),
+                                prev_owner,
+                                obj.name.display()
+                            );
+                        } else {
+                            error!(
+                                "duplicate symbol: {}\n>>> defined in {}\n>>> defined in {}",
+                                String::from_utf8_lossy(sym.name),
+                                prev_owner,
+                                obj.name.display()
+                            );
+                        }
                     }
                 }
             }
@@ -818,7 +838,28 @@ fn select_entry_symbol<E: Target>(ctx: &mut Context<E>) -> Option<SymbolId> {
                 }
             };
         }
-        if E::IS_64 || is_defined(entry.as_bytes()) || in_archive(entry.as_bytes()) {
+        if is_defined(entry.as_bytes()) || in_archive(entry.as_bytes()) {
+            let name: &'static [u8] = Vec::leak(entry.clone().into_bytes());
+            return Some(ctx.symbols.get_or_intern(name));
+        }
+        // Match link.exe / origin/main: allow undecorated C++ entry names (exact/weak/alias beats mangled).
+        if !entry.starts_with('?') && ctx.symbols.lookup(entry.as_bytes()).is_none() {
+            let mut prefix = Vec::with_capacity(entry.len() + 2);
+            prefix.push(b'?');
+            prefix.extend_from_slice(entry.as_bytes());
+            prefix.push(b'@');
+            if let Some(id) = ctx
+                .symbols
+                .syms
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.is_defined() && s.name.starts_with(&prefix))
+                .map(|(i, _)| i as SymbolId)
+            {
+                return Some(id);
+            }
+        }
+        if E::IS_64 {
             let name: &'static [u8] = Vec::leak(entry.clone().into_bytes());
             return Some(ctx.symbols.get_or_intern(name));
         }
@@ -1862,9 +1903,12 @@ fn finalize_exports<E: Target>(ctx: &mut Context<E>) {
         }
     }
 
-    // Match link.exe ordering when EXPORTAS or undecorated C++ aliases are present.
+    // Match link.exe / origin/main: fill gaps starting from min(min_explicit, 65535 - count + 1)
+    // and sort automatic exports by symbol name when lowering base or using EXPORTAS.
     let mut order: Vec<usize> = (0..deduped.len()).collect();
-    if deduped.iter().any(|e| e.import_symbol.is_some()) {
+    if deduped.iter().any(|e| e.import_symbol.is_some())
+        || deduped.iter().any(|e| e.ordinal.is_some())
+    {
         order.sort_by(|&a, &b| {
             let ka = deduped[a].import_symbol.as_deref().unwrap_or(&deduped[a].name);
             let kb = deduped[b].import_symbol.as_deref().unwrap_or(&deduped[b].name);
@@ -1873,7 +1917,11 @@ fn finalize_exports<E: Target>(ctx: &mut Context<E>) {
     }
 
     let mut assigned_ordinals = vec![0u16; deduped.len()];
-    let mut next_auto: u32 = 1;
+    let count = deduped.len() as u16;
+    let mut next_auto: u32 = match used_ordinals.iter().copied().min() {
+        None => 1,
+        Some(m) => u32::from(m.min(u16::MAX.saturating_sub(count).saturating_add(1))),
+    };
     for idx in order {
         let exp = &deduped[idx];
         assigned_ordinals[idx] = if let Some(ord) = exp.ordinal {
@@ -1915,7 +1963,7 @@ fn finalize_exports<E: Target>(ctx: &mut Context<E>) {
                     Some(id)
                 }
                 _ => {
-                    error!("undefined exported symbol: {target_name}");
+                    error!("undefined symbol: {target_name}");
                     None
                 }
             }

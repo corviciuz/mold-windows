@@ -473,7 +473,9 @@ fn apply_flag(
         }
     } else if key.eq_ignore_ascii_case("entry") {
         let v = val.unwrap_or_else(|| fatal!("missing value for /entry:"));
-        parsed.entry = Some(v.to_owned());
+        if !from_directive || parsed.entry.is_none() {
+            parsed.entry = Some(v.to_owned());
+        }
     } else if key.eq_ignore_ascii_case("stack") {
         let v = val.unwrap_or_else(|| fatal!("missing value for /stack:"));
         parse_pair_u64("/stack:", v, &mut parsed.stack_reserve, &mut parsed.stack_commit);

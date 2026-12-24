@@ -147,18 +147,12 @@ pub fn gc_sections<E: Target>(ctx: &mut Context<E>) {
             mark_sym_root(id, &mut frontier);
         }
     }
-    if !ctx.args.delay_loads.is_empty() {
-        for name in [
-            b"__delayLoadHelper2".as_slice(),
-            b"___delayLoadHelper2@8",
-            b"__delayLoadHelper2@8",
-            b"___delayLoadHelper2",
-        ] {
-            if let Some(id) = ctx.symbols.lookup(name) {
-                mark_sym_root(id, &mut frontier);
-            }
-        }
-    }
+    let delay_helper_names: [&[u8]; 4] = [
+        b"__delayLoadHelper2",
+        b"___delayLoadHelper2@8",
+        b"__delayLoadHelper2@8",
+        b"___delayLoadHelper2",
+    ];
 
     for (oi, obj) in ctx.objs.iter().enumerate() {
         for (si, sec) in obj.sections.iter().enumerate() {
@@ -213,6 +207,49 @@ pub fn gc_sections<E: Target>(ctx: &mut Context<E>) {
     };
 
     run_wavefront(frontier);
+
+    // Only keep `__delayLoadHelper2` (and its deps) alive when at least one delayed import is live.
+    if !ctx.args.delay_loads.is_empty() {
+        let delay_live = ctx.objs.iter().enumerate().any(|(oi, obj)| {
+            obj.sections.iter().enumerate().any(|(si, sec)| {
+                if !sec.live || !visited[obj_offsets[oi] + si].load(Ordering::Relaxed) {
+                    return false;
+                }
+                sec.relocs.iter().any(|rel| {
+                    let sym_idx = rel.symbol_table_index.get() as usize;
+                    let Some(RelocTarget::Global(gid)) = obj.reloc_targets.get(sym_idx) else {
+                        return false;
+                    };
+                    let mut resolved = ctx.symbols.resolve_alias(*gid);
+                    if ctx.symbols.syms[resolved as usize].kind == SymbolKind::DefinedSynthetic
+                        && let Some(&(_, target_id)) =
+                            ctx.local_imports.iter().find(|&&(imp_id, _)| imp_id == resolved)
+                    {
+                        resolved = ctx.symbols.resolve_alias(target_id);
+                    }
+                    let sym = &ctx.symbols.syms[resolved as usize];
+                    matches!(sym.kind, SymbolKind::ImportSlot | SymbolKind::ImportThunk)
+                        && ctx.imports.get(sym.index as usize).is_some_and(|imp| {
+                            imp.is_delay
+                                || ctx.args.delay_loads.contains(
+                                    &String::from_utf8_lossy(imp.dll_name).to_ascii_lowercase(),
+                                )
+                        })
+                })
+            })
+        });
+        if delay_live {
+            let mut df = Vec::new();
+            for name in delay_helper_names {
+                if let Some(id) = ctx.symbols.lookup(name) {
+                    mark_sym_root(id, &mut df);
+                }
+            }
+            if !df.is_empty() {
+                run_wavefront(df);
+            }
+        }
+    }
 
     // Live-support fixed-point pass for `.pdata` sections: `.pdata` marks `.xdata`, which
     // may mark personality routines and helpers whose own `.pdata` sections must then stay live.
