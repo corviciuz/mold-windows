@@ -181,6 +181,14 @@ pub fn parse_import_object(
             let end = s.iter().position(|&b| b == b'@').unwrap_or(s.len());
             &s[..end]
         }
+        IMPORT_NAME_EXPORTAS => {
+            let exp_offset = dll_offset + dll_name.len() + 1;
+            let exp_name = cstr_at(rest, exp_offset);
+            if exp_name.is_empty() {
+                fatal!("{}: malformed IMPORT_NAME_EXPORTAS string", name.display());
+            }
+            exp_name
+        }
         _ => symbol_name,
     };
 

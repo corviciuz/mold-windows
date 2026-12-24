@@ -678,10 +678,17 @@ fn open_default_libs<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionStat
         return false;
     }
 
-    let parsed: Vec<ParsedInput> = if batch.len() >= 2 {
-        batch.par_iter().map(|path| parse_mapped_input::<E>(MappedFile::must_open(path))).collect()
+    let mapped: Vec<(&PathBuf, &'static MappedFile)> =
+        batch.iter().map(|path| (path, MappedFile::must_open(path))).collect();
+    if crate::repro::enabled() {
+        for (path, mf) in &mapped {
+            crate::repro::record(path, mf.data());
+        }
+    }
+    let parsed: Vec<ParsedInput> = if mapped.len() >= 2 {
+        mapped.par_iter().map(|(_, mf)| parse_mapped_input::<E>(mf)).collect()
     } else {
-        batch.iter().map(|path| parse_mapped_input::<E>(MappedFile::must_open(path))).collect()
+        mapped.iter().map(|(_, mf)| parse_mapped_input::<E>(mf)).collect()
     };
 
     let mut added_archive = false;
@@ -944,6 +951,11 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
 
     let mapped: Vec<&'static MappedFile> =
         input_paths.par_iter().map(MappedFile::must_open).collect();
+    if crate::repro::enabled() {
+        for (path, mf) in input_paths.iter().zip(&mapped) {
+            crate::repro::record(path, mf.data());
+        }
+    }
     let parsed: Vec<ParsedInput> = mapped.par_iter().map(|mf| parse_mapped_input::<E>(mf)).collect();
 
     for (idx, item) in parsed.into_iter().enumerate() {
@@ -1672,6 +1684,8 @@ fn finalize_exports<E: Target>(ctx: &mut Context<E>) {
                     name: exp_name,
                     ext_name,
                     forward_to: None,
+                    import_symbol: None,
+                    undecorate: false,
                     ordinal: None,
                     noname: false,
                     data,
@@ -1707,6 +1721,36 @@ fn finalize_exports<E: Target>(ctx: &mut Context<E>) {
         }
     }
 
+    // Resolve C++ undecorated export aliases before assigning automatic ordinals.
+    for exp in &mut deduped {
+        if exp.forward_to.is_some() {
+            continue;
+        }
+        let target_name = exp.ext_name.as_deref().unwrap_or(&exp.name);
+        let found_literal = ctx
+            .symbols
+            .lookup(target_name.as_bytes())
+            .map(|id| ctx.symbols.resolve_alias(id))
+            .is_some_and(|id| ctx.symbols.syms[id as usize].is_defined())
+            || (!E::IS_64
+                && ctx
+                    .symbols
+                    .lookup(format!("_{target_name}").as_bytes())
+                    .map(|id| ctx.symbols.resolve_alias(id))
+                    .is_some_and(|id| ctx.symbols.syms[id as usize].is_defined()));
+        if !found_literal && !target_name.starts_with('?') {
+            let mut prefix = Vec::with_capacity(target_name.len() + 2);
+            prefix.push(b'?');
+            prefix.extend_from_slice(target_name.as_bytes());
+            prefix.push(b'@');
+            if let Some(sym) = ctx.symbols.syms.iter().find(|s| {
+                s.is_defined() && s.name.starts_with(&prefix)
+            }) {
+                crate::def::apply_mangled_export(exp, sym.name);
+            }
+        }
+    }
+
     let mut used_ordinals: HashSet<u16> = HashSet::new();
     for exp in &deduped {
         if let Some(ord) = exp.ordinal {
@@ -1716,10 +1760,21 @@ fn finalize_exports<E: Target>(ctx: &mut Context<E>) {
         }
     }
 
+    // Match link.exe ordering when EXPORTAS or undecorated C++ aliases are present.
+    let mut order: Vec<usize> = (0..deduped.len()).collect();
+    if deduped.iter().any(|e| e.import_symbol.is_some()) {
+        order.sort_by(|&a, &b| {
+            let ka = deduped[a].import_symbol.as_deref().unwrap_or(&deduped[a].name);
+            let kb = deduped[b].import_symbol.as_deref().unwrap_or(&deduped[b].name);
+            ka.cmp(kb)
+        });
+    }
+
+    let mut assigned_ordinals = vec![0u16; deduped.len()];
     let mut next_auto: u32 = 1;
-    let mut resolved = Vec::with_capacity(deduped.len());
-    for exp in deduped {
-        let ordinal = if let Some(ord) = exp.ordinal {
+    for idx in order {
+        let exp = &deduped[idx];
+        assigned_ordinals[idx] = if let Some(ord) = exp.ordinal {
             ord
         } else {
             let assigned = next_free_ordinal(&used_ordinals, &mut next_auto)
@@ -1727,7 +1782,10 @@ fn finalize_exports<E: Target>(ctx: &mut Context<E>) {
             used_ordinals.insert(assigned);
             assigned
         };
+    }
 
+    let mut resolved = Vec::with_capacity(deduped.len());
+    for (exp, ordinal) in deduped.into_iter().zip(assigned_ordinals) {
         let sym_id = if exp.forward_to.is_some() {
             None
         } else {
@@ -1763,6 +1821,8 @@ fn finalize_exports<E: Target>(ctx: &mut Context<E>) {
 
         resolved.push(ResolvedExport {
             name: exp.name,
+            import_symbol: exp.import_symbol,
+            undecorate: exp.undecorate,
             sym_id,
             forward_to: exp.forward_to,
             ordinal,

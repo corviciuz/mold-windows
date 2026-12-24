@@ -118,8 +118,10 @@ pub fn build_manifest_xml(
     input: Option<&Path>,
 ) -> Vec<u8> {
     if let Some(in_path) = input {
-        return std::fs::read(in_path)
+        let bytes = std::fs::read(in_path)
             .unwrap_or_else(|e| fatal!("cannot open /MANIFESTINPUT file {}: {e}", in_path.display()));
+        crate::repro::record(in_path, &bytes);
+        return bytes;
     }
 
     let uac_trimmed = uac.unwrap_or("level='asInvoker' uiAccess='false'").trim();

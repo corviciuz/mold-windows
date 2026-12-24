@@ -11,10 +11,27 @@ pub struct ExportSpec {
     pub name: String,
     pub ext_name: Option<String>,
     pub forward_to: Option<String>,
+    pub import_symbol: Option<String>,
+    pub undecorate: bool,
     pub ordinal: Option<u16>,
     pub noname: bool,
     pub data: bool,
     pub private: bool,
+}
+
+/// Rewrites an undecorated C++ export (e.g. `alias=foo` resolving to `?foo@@YAHH@Z`)
+/// so the DLL exports `alias` while C++ import-library consumers link `?alias@@YAHH@Z`.
+pub fn apply_mangled_export(spec: &mut ExportSpec, decorated: &[u8]) {
+    let Ok(symbol) = std::str::from_utf8(decorated) else {
+        return;
+    };
+    let Some((_, suffix)) = symbol.split_once('@') else {
+        return;
+    };
+    let name = spec.import_symbol.as_deref().unwrap_or(&spec.name);
+    spec.undecorate = spec.import_symbol.is_none();
+    spec.import_symbol = Some(format!("?{name}@{suffix}"));
+    spec.ext_name = Some(symbol.to_owned());
 }
 
 #[derive(Debug, Default)]
@@ -55,13 +72,15 @@ pub fn parse_export_arg(s: &str) -> ExportSpec {
         name,
         ext_name,
         forward_to,
+        import_symbol: None,
+        undecorate: false,
         ordinal: None,
         noname: false,
         data: false,
         private: false,
     };
 
-    for tok in parts {
+    while let Some(tok) = parts.next() {
         let t = tok.trim();
         if t.is_empty() {
             continue;
@@ -82,6 +101,17 @@ pub fn parse_export_arg(s: &str) -> ExportSpec {
         } else if t.eq_ignore_ascii_case("CONSTANT") {
             // Legacy synonym for DATA.
             spec.data = true;
+        } else if t.eq_ignore_ascii_case("EXPORTAS") {
+            let exp_name = parts
+                .next()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| fatal!("missing EXPORTAS name in {s}"));
+            if parts.next().is_some() {
+                fatal!("EXPORTAS must be the last attribute in {s}");
+            }
+            spec.import_symbol = Some(std::mem::replace(&mut spec.name, exp_name.to_owned()));
+            break;
         } else {
             fatal!("unknown /EXPORT: attribute '{t}' in {s}");
         }
@@ -159,6 +189,7 @@ fn is_def_section_keyword(tok: &str) -> bool {
 pub fn parse_def_file(path: &Path) -> DefFile {
     let bytes = std::fs::read(path)
         .unwrap_or_else(|e| fatal!("cannot open .def file {}: {e}", path.display()));
+    crate::repro::record(path, &bytes);
     let text = String::from_utf8_lossy(&bytes);
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
     let tokens = tokenize_def(text);
@@ -251,6 +282,8 @@ pub fn parse_def_file(path: &Path) -> DefFile {
                         name: ext_name,
                         ext_name: internal_name,
                         forward_to,
+                        import_symbol: None,
+                        undecorate: false,
                         ordinal: None,
                         noname: false,
                         data: false,
@@ -277,6 +310,14 @@ pub fn parse_def_file(path: &Path) -> DefFile {
                             i += 1;
                         } else if attr.eq_ignore_ascii_case("PRIVATE") {
                             spec.private = true;
+                            i += 1;
+                        } else if attr.eq_ignore_ascii_case("EXPORTAS") {
+                            i += 1;
+                            if i >= tokens.len() || tokens[i].is_empty() {
+                                fatal!("{}: missing EXPORTAS name", path.display());
+                            }
+                            let exp_name = tokens[i].trim_end_matches(',').to_owned();
+                            spec.import_symbol = Some(std::mem::replace(&mut spec.name, exp_name));
                             i += 1;
                         } else {
                             break;
@@ -344,6 +385,18 @@ mod tests {
         let s3 = parse_export_arg("fwd=kernel32.GetTickCount,DATA");
         assert_eq!(s3.forward_to.as_deref(), Some("kernel32.GetTickCount"));
         assert!(s3.data);
+
+        let s4 = parse_export_arg("foo,DATA,@5,EXPORTAS,exported_name");
+        assert_eq!(s4.name, "exported_name");
+        assert_eq!(s4.import_symbol.as_deref(), Some("foo"));
+        assert_eq!(s4.ordinal, Some(5));
+        assert!(s4.data);
+
+        let mut s5 = parse_export_arg("alias=answer");
+        apply_mangled_export(&mut s5, b"?answer@ns@@YAHH@Z");
+        assert_eq!(s5.ext_name.as_deref(), Some("?answer@ns@@YAHH@Z"));
+        assert_eq!(s5.import_symbol.as_deref(), Some("?alias@ns@@YAHH@Z"));
+        assert!(s5.undecorate);
     }
 
     #[test]

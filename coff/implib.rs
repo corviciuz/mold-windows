@@ -57,12 +57,13 @@ pub fn build_implib_bytes<E: Target>(ctx: &Context<E>) -> Vec<u8> {
     // Collect `(symbol_name, member_idx_0based)` for linker symbol tables.
     let mut syms: Vec<(Vec<u8>, usize)> = Vec::with_capacity(exports.len() * 2);
 
+    let mut name_idx: u16 = 0;
     for (idx, exp) in exports.iter().enumerate() {
         let def_sym_name = exp
             .sym_id
             .map(|id| String::from_utf8_lossy(ctx.symbols.syms[id as usize].name).into_owned());
-        let (sym_name, name_type) = if exp.noname {
-            let s = def_sym_name.unwrap_or_else(|| {
+        let (sym_name, name_type, alias_name) = if exp.noname {
+            let s = exp.import_symbol.clone().or(def_sym_name).unwrap_or_else(|| {
                 if !E::IS_64
                     && !exp.name.starts_with('_')
                     && !exp.name.starts_with('@')
@@ -73,9 +74,13 @@ pub fn build_implib_bytes<E: Target>(ctx: &Context<E>) -> Vec<u8> {
                     exp.name.clone()
                 }
             });
-            (s, IMPORT_ORDINAL)
+            (s, IMPORT_ORDINAL, None)
+        } else if exp.undecorate && let Some(imp) = &exp.import_symbol {
+            (imp.clone(), IMPORT_NAME_UNDECORATE, None)
+        } else if let Some(imp) = &exp.import_symbol {
+            (imp.clone(), IMPORT_NAME_EXPORTAS, Some(exp.name.as_str()))
         } else if !E::IS_64 {
-            match def_sym_name {
+            let pair = match def_sym_name {
                 Some(s)
                     if s.strip_prefix('_')
                         .or_else(|| s.strip_prefix('@'))
@@ -98,16 +103,21 @@ pub fn build_implib_bytes<E: Target>(ctx: &Context<E>) -> Vec<u8> {
                     (format!("_{}", exp.name), IMPORT_NAME_NOPREFIX)
                 }
                 _ => (exp.name.clone(), IMPORT_NAME),
-            }
+            };
+            (pair.0, pair.1, None)
         } else {
-            (exp.name.clone(), IMPORT_NAME)
+            (exp.name.clone(), IMPORT_NAME, None)
         };
 
-        let mut body = Vec::with_capacity(20 + sym_name.len() + dll_name.len() + 2);
+        let alias_len = alias_name.map_or(0, |a| a.len() + 1);
+        let mut body = Vec::with_capacity(20 + sym_name.len() + dll_name.len() + 2 + alias_len);
         let imp_type = if exp.data { IMPORT_DATA } else { IMPORT_CODE };
         let flags = (imp_type & 0b11) | ((name_type & 0b111) << 2);
-        let ord_or_hint = if exp.noname { exp.ordinal } else { 0 };
-        let payload_len = sym_name.len() + 1 + dll_name.len() + 1;
+        let ord_or_hint = if exp.noname { exp.ordinal } else { name_idx };
+        if !exp.noname {
+            name_idx = name_idx.saturating_add(1);
+        }
+        let payload_len = sym_name.len() + 1 + dll_name.len() + 1 + alias_len;
 
         body.extend_from_slice(&0u16.to_le_bytes()); // sig1 = IMAGE_FILE_MACHINE_UNKNOWN
         body.extend_from_slice(&0xFFFFu16.to_le_bytes()); // sig2
@@ -121,6 +131,10 @@ pub fn build_implib_bytes<E: Target>(ctx: &Context<E>) -> Vec<u8> {
         body.push(0);
         body.extend_from_slice(dll_name.as_bytes());
         body.push(0);
+        if let Some(a) = alias_name {
+            body.extend_from_slice(a.as_bytes());
+            body.push(0);
+        }
 
         member_bodies.push(body);
 
@@ -233,6 +247,8 @@ mod tests {
         ctx.exports = vec![
             ResolvedExport {
                 name: "fn_pub".to_owned(),
+                import_symbol: None,
+                undecorate: false,
                 sym_id: None,
                 forward_to: None,
                 ordinal: 1,
@@ -242,6 +258,8 @@ mod tests {
             },
             ResolvedExport {
                 name: "fn_ord".to_owned(),
+                import_symbol: None,
+                undecorate: false,
                 sym_id: None,
                 forward_to: None,
                 ordinal: 5,
@@ -251,6 +269,8 @@ mod tests {
             },
             ResolvedExport {
                 name: "g_data".to_owned(),
+                import_symbol: None,
+                undecorate: false,
                 sym_id: None,
                 forward_to: None,
                 ordinal: 6,
@@ -260,12 +280,25 @@ mod tests {
             },
             ResolvedExport {
                 name: "fn_secret".to_owned(),
+                import_symbol: None,
+                undecorate: false,
                 sym_id: None,
                 forward_to: None,
                 ordinal: 7,
                 noname: false,
                 data: false,
                 private: true,
+            },
+            ResolvedExport {
+                name: "exported_alias".to_owned(),
+                import_symbol: Some("caller_sym".to_owned()),
+                undecorate: false,
+                sym_id: None,
+                forward_to: None,
+                ordinal: 8,
+                noname: false,
+                data: false,
+                private: false,
             },
         ];
 
@@ -291,6 +324,13 @@ mod tests {
         assert_eq!(imp.name_type, IMPORT_ORDINAL);
         assert_eq!(imp.ordinal_or_hint, 5);
         assert_eq!(imp.dll_name, b"mytest.dll");
+
+        let ea_off = ar.lookup(b"caller_sym").unwrap();
+        let (_, ea_bytes) = ar.read_member(ea_off).unwrap();
+        let ea = parse_import_object("ea".into(), ea_bytes, IMAGE_FILE_MACHINE_AMD64);
+        assert_eq!(ea.name_type, IMPORT_NAME_EXPORTAS);
+        assert_eq!(ea.symbol_name, b"caller_sym");
+        assert_eq!(ea.import_name, b"exported_alias");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

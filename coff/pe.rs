@@ -163,6 +163,7 @@ pub const IMPORT_ORDINAL: u16 = 0;
 pub const IMPORT_NAME: u16 = 1;
 pub const IMPORT_NAME_NOPREFIX: u16 = 2;
 pub const IMPORT_NAME_UNDECORATE: u16 = 3;
+pub const IMPORT_NAME_EXPORTAS: u16 = 4;
 
 // AMD64 relocation types
 pub const IMAGE_REL_AMD64_ABSOLUTE: u16 = 0x0000;

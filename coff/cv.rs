@@ -1313,9 +1313,14 @@ fn load_typeserver_pdb_inner(
     } else {
         Path::new(pdb_name).to_path_buf()
     };
-    let Ok(bytes) = std::fs::read(&candidate).or_else(|_| std::fs::read(pdb_name)) else {
-        return (Vec::new(), Vec::new());
+    let (bytes, chosen_path) = match std::fs::read(&candidate) {
+        Ok(b) => (b, candidate),
+        Err(_) => match std::fs::read(pdb_name) {
+            Ok(b) => (b, Path::new(pdb_name).to_path_buf()),
+            Err(_) => return (Vec::new(), Vec::new()),
+        },
     };
+    crate::repro::record(&chosen_path, &bytes);
     let Ok(msf) = MsfFile::parse(&bytes) else {
         return (Vec::new(), Vec::new());
     };

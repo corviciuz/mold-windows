@@ -23,5 +23,6 @@ pub mod pdb;
 pub mod pe;
 pub mod reader;
 pub mod rsrc;
+pub mod repro;
 pub mod symbol;
 pub mod x86_64;

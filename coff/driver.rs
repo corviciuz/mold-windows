@@ -98,6 +98,10 @@ pub fn main(argv: Vec<OsString>, link_for_target: impl Fn(&str, ParsedArgs)) {
     }
 
     parsed.machine = infer_machine(&parsed);
+    if parsed.repro {
+        crate::repro::init(true);
+        crate::repro::set_argv(&cmdline);
+    }
     link_for_target(parsed.machine, parsed);
 }
 
@@ -118,6 +122,10 @@ pub fn main_mingw(argv: Vec<OsString>, link_for_target: impl Fn(&str, ParsedArgs
     }
 
     parsed.machine = infer_machine(&parsed);
+    if parsed.repro {
+        crate::repro::init(true);
+        crate::repro::set_argv(&cmdline);
+    }
     link_for_target(parsed.machine, parsed);
 }
 
@@ -178,6 +186,10 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
         if let Err(e) = std::fs::write(&out_path, xml) {
             fatal!("cannot write manifest file {}: {e}", out_path.display());
         }
+    }
+
+    if ctx.args.repro {
+        crate::repro::write_repro_tar_from_saved_argv(&ctx.args, &ctx.resolved_output_path());
     }
 
     if ctx.args.verbose {

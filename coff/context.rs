@@ -79,6 +79,8 @@ pub struct MinGwLayout {
 #[derive(Clone, Debug)]
 pub struct ResolvedExport {
     pub name: String,
+    pub import_symbol: Option<String>,
+    pub undecorate: bool,
     pub sym_id: Option<SymbolId>,
     pub forward_to: Option<String>,
     pub ordinal: u16,
