@@ -1144,11 +1144,15 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
             }
 
             let mut weak_activated = false;
-            for &(sym_id, target_id, _chars) in &state.weak_externals {
+            for &(sym_id, target_id, chars) in &state.weak_externals {
                 if ctx.symbols.syms[sym_id as usize].kind == SymbolKind::WeakExternal {
                     ctx.symbols.syms[sym_id as usize].kind = SymbolKind::Alias(target_id);
                     if ctx.symbols.resolve_alias(target_id) != sym_id {
-                        if !ctx.symbols.syms[target_id as usize].is_defined() {
+                        // Respect SEARCH_NOLIBRARY (origin/main 44d73c293): only search archives for target
+                        // when the weak external allows library search.
+                        if chars != IMAGE_WEAK_EXTERN_SEARCH_NOLIBRARY
+                            && !ctx.symbols.syms[target_id as usize].is_defined()
+                        {
                             state.undef_queue.push_back(target_id);
                         }
                         weak_activated = true;
@@ -1897,11 +1901,21 @@ fn finalize_exports<E: Target>(ctx: &mut Context<E>) {
 
 /// Synthesizes local pointer slots in `.rdata` for undefined `__imp_<X>` references
 /// when `<X>` is defined locally (or via alias / import thunk).
+/// Follows origin/main 928732327: prefer a local pointer to `f` over an unresolved
+/// `/alternatename:__imp_f=__imp_g`, while letting a real `__imp_g` win.
 fn resolve_local_imports<E: Target>(ctx: &mut Context<E>) {
     let mut pairs: Vec<(SymbolId, SymbolId)> = Vec::new();
     for id in 0..ctx.symbols.syms.len() {
         let sym = &ctx.symbols.syms[id];
-        if sym.kind != SymbolKind::Undefined {
+        let is_unresolved = match sym.kind {
+            SymbolKind::Undefined => true,
+            SymbolKind::Alias(_) if sym.file.is_none() && !ctx.symbols.has_alias_cycle(id as SymbolId) => {
+                let res = ctx.symbols.resolve_alias(id as SymbolId);
+                !ctx.symbols.syms[res as usize].is_defined()
+            }
+            _ => false,
+        };
+        if !is_unresolved {
             continue;
         }
         let Some(base_name) = sym.name.strip_prefix(b"__imp_") else {
