@@ -49,7 +49,7 @@ const DEBUG_S_SYMBOLS: u32 = 0xF1;
 const DEBUG_S_LINES: u32 = 0xF2;
 const DEBUG_S_STRINGTABLE: u32 = 0xF3;
 const DEBUG_S_FILECHKSMS: u32 = 0xF4;
-const DEBUG_S_INLINEELINES: u32 = 0xF5;
+const DEBUG_S_INLINEELINES: u32 = 0xF6;
 
 // CodeView Symbol Record Kinds (`S_*`)
 const S_END: u16 = 0x0006;
@@ -87,7 +87,10 @@ const S_PROC_ID_END: u16 = 0x114F;
 const S_FILESTATIC: u16 = 0x1153;
 const S_LPROC32_DPC: u16 = 0x1155;
 const S_LPROC32_DPC_ID: u16 = 0x1156;
+const S_CALLEES: u16 = 0x115A;
+const S_CALLERS: u16 = 0x115B;
 const S_HEAPALLOCSITE: u16 = 0x115E;
+const S_INLINEES: u16 = 0x1168;
 
 /// Resolves PDB output path and initializes `ctx.debug.pdb_guid`, `pdb_age`, and `rsds_path`
 /// before PE `.rdata` layout reserves space for the `RSDS` entry.
@@ -1045,6 +1048,20 @@ fn rewrite_sym_subsection<E: Target>(
                     write_ul32(&mut rec_buf[12..16], new_id);
                 }
             }
+            S_CALLEES | S_CALLERS | S_INLINEES => {
+                if rec_buf.len() >= 8 {
+                    let count = read_ul32(&rec_buf[4..8]) as usize;
+                    for i in 0..count {
+                        let off = 8 + i * 4;
+                        if off + 4 > rec_buf.len() {
+                            break;
+                        }
+                        let old_id = read_ul32(&rec_buf[off..off + 4]);
+                        let new_id = merged.map_local_id(obj_idx, old_id).ti;
+                        write_ul32(&mut rec_buf[off..off + 4], new_id);
+                    }
+                }
+            }
             S_FILESTATIC => {
                 if rec_buf.len() >= 12 {
                     let old_ti = read_ul32(&rec_buf[4..8]);
@@ -1610,8 +1627,7 @@ fn build_section_map<E: Target>(ctx: &Context<E>) -> Vec<u8> {
 }
 
 fn build_section_contribs<E: Target>(ctx: &Context<E>) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&DBI_SC_VER60.to_le_bytes());
+    let mut entries = Vec::new();
     for (obj_idx, obj) in ctx.objs.iter().enumerate() {
         let imod = obj_idx as u16;
         for sec in &obj.sections {
@@ -1619,16 +1635,23 @@ fn build_section_contribs<E: Target>(ctx: &Context<E>) -> Vec<u8> {
                 continue;
             }
             let isect = (sec.out_sec_idx + 1) as u16;
-            out.extend_from_slice(&isect.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&(sec.out_offset as i32).to_le_bytes());
-            out.extend_from_slice(&(sec.raw_size as i32).to_le_bytes());
-            out.extend_from_slice(&sec.characteristics.to_le_bytes());
-            out.extend_from_slice(&imod.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&raw_crc32(sec.data).to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
+            entries.push((isect, sec.out_offset as i32, sec.raw_size as i32, sec.characteristics, imod, sec.data));
         }
+    }
+    // DIA/dbghelp binary-search Section Contribs by (isect, offset).
+    entries.sort_unstable_by_key(|&(isect, off, _, _, imod, _)| (isect, off, imod));
+    let mut out = Vec::with_capacity(4 + entries.len() * 28);
+    out.extend_from_slice(&DBI_SC_VER60.to_le_bytes());
+    for (isect, off, size, chars, imod, data) in entries {
+        out.extend_from_slice(&isect.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&chars.to_le_bytes());
+        out.extend_from_slice(&imod.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&raw_crc32(data).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
     }
     out
 }
