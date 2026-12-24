@@ -7,7 +7,7 @@ source "$(dirname "$0")"/common.inc
 # up to its first release. Each check links just before and at a
 # season's iOS or visionOS version.
 plats='ios-simulator tvos-simulator xros-simulator'
-[ $ARCH = arm64 ] && plats="ios tvos xros $plats"
+is_arm64 && plats="ios tvos xros $plats"
 
 sdk_name() {
   case $1 in
@@ -38,7 +38,7 @@ versions() {
   esac
 }
 
-sects() { otool -l $1 | awk '$1 == "sectname" { s = $2 } $1 == "segname" { print $2 "," s }'; }
+sects() { otool -l $1 | awk '$1 == "sectname" { s = $2 } s && $1 == "segname" { print $2 "," s; s = "" }'; }
 fmt() { dyld_info -fixup_chains $1 | grep -m1 -o 'pointer_format: *[0-9]*' | awk '{print $2}'; }
 
 for name in $plats; do
@@ -106,7 +106,7 @@ EOF
   # __unwind_info alone, so the FDEs of the functions it covers go.
   # (Clang gives code for these targets compact unwind records alone,
   # so the object has both by hand.)
-  if [ $ARCH = arm64 ]; then
+  if is_arm64; then
     insn=ret encoding=0x04000000 ra=30 cfa='0x0c, 31, 0, 0, 0'
   else
     insn=ret encoding=0x02010000 ra=16 cfa='0x0c, 7, 8, 0x90, 1'
@@ -158,7 +158,12 @@ EOF
   if [ $old != - ]; then
     link $old exe3 2> /dev/null
     sects $d/exe3 > $d/s3
-    grep -q __DATA,__const $d/s3
+    if [ "$ARCH" = arm64e ]; then
+      # Even an older request is raised to at least iOS 13.4.
+      grep -q __DATA_CONST,__const $d/s3
+    else
+      grep -q __DATA,__const $d/s3
+    fi
   fi
   link $new exe4 2> /dev/null
   sects $d/exe4 > $d/s4
@@ -179,21 +184,32 @@ EOF
   if [ $old != - ]; then
     dylib $old lib1.dylib
     sects $d/lib1.dylib > $d/s6
-    not grep -q __TEXT,__objc_methlist $d/s6
+    if [ "$ARCH" = arm64e ] && [ "$name" != ios ]; then
+      # At least tvOS 14 or simulator version 15.
+      grep -q __TEXT,__objc_methlist $d/s6
+    else
+      not grep -q __TEXT,__objc_methlist $d/s6
+    fi
   fi
   dylib $new lib2.dylib
   sects $d/lib2.dylib > $d/s7
   grep -q __TEXT,__objc_methlist $d/s7
 
   # Chains of offsets from the image from the 2021 releases; a VM
-  # address before them.
+  # address before them. arm64e simulator images always target at
+  # least version 15, so even the earlier request gets offsets.
+  before=2 after=6
+  if [ "$ARCH" = arm64e ]; then
+    before=1 after=12
+    [[ $name = *-simulator ]] && before=12
+  fi
   read old new <<< "$(versions 2021fall)"
   if [ $old != - ]; then
     link $old exe6 -fixup_chains 2> /dev/null
-    [ "$(fmt $d/exe6)" = 2 ]
+    [ "$(fmt $d/exe6)" = $before ]
   fi
   link $new exe7 -fixup_chains 2> /dev/null
-  [ "$(fmt $d/exe7)" = 6 ]
+  [ "$(fmt $d/exe7)" = $after ]
 
   # Class and superclass references go read-only after fixups from the
   # 2024 spring releases, and fold into the GOT from the fall ones.

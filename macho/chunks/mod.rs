@@ -164,6 +164,7 @@ pub enum ChunkId {
     StubHelper,
     LazyPtrs,
     Got,
+    AuthGot,
     DelayStubs,
     DelayHelper,
     LazyHelpers,
@@ -202,12 +203,13 @@ pub enum ChunkId {
 impl ChunkId {
     /// The chunks that exist at most once, in the order `pack` numbers
     /// them.
-    const UNITS: [Self; 33] = [
+    const UNITS: [Self; 34] = [
         Self::MachHeader,
         Self::Stubs,
         Self::StubHelper,
         Self::LazyPtrs,
         Self::Got,
+        Self::AuthGot,
         Self::DelayStubs,
         Self::DelayHelper,
         Self::LazyHelpers,
@@ -364,7 +366,8 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
         ChunkId::Stubs => stubs::copy_buf(ctx, buf),
         ChunkId::StubHelper => stub_helper::copy_buf(ctx, buf),
         ChunkId::LazyPtrs => lazy_ptrs::copy_buf(ctx, buf),
-        ChunkId::Got => got::copy_buf(ctx, buf),
+        ChunkId::Got => got::copy_buf(ctx, &ctx.got, buf),
+        ChunkId::AuthGot => got::copy_buf(ctx, &ctx.auth_got, buf),
         ChunkId::DelayStubs => delay_init::copy_stubs(ctx, buf),
         ChunkId::DelayHelper => delay_init::copy_helper(ctx, buf),
         ChunkId::LazyHelpers => lazy_helpers::copy_buf(ctx, buf),
@@ -1026,7 +1029,7 @@ pub fn write_mach_header<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     let hdr = MachHeader {
         magic: U32::new(MH_MAGIC_64),
         cputype: U32::new(E::CPUTYPE),
-        cpusubtype: U32::new(E::CPUSUBTYPE),
+        cpusubtype: U32::new(E::image_cpusubtype(ctx)),
         filetype: U32::new(if ctx.args.preload { MH_PRELOAD } else { ctx.args.output_type }),
         ncmds: U32::new(cmds.len() as u32),
         sizeofcmds: U32::new(cmds.iter().map(Vec::len).sum::<usize>() as u32),

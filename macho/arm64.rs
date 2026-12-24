@@ -20,7 +20,7 @@ use crate::macho::*;
 use crate::symbol::{NEEDS_GOT, NEEDS_STUB};
 
 #[derive(Clone, Copy, Default)]
-pub struct Arm64;
+pub struct Arm64<const AUTH: bool>;
 
 // The immediate fields relocations fill: B/BL's imm26, ADRP's
 // immlo:immhi, and the imm12 of ADD, LDR and STR.
@@ -54,7 +54,7 @@ fn adrp_reaches(hi: u64, lo: u64) -> bool {
 
 /// Checks that the ADRP of relocation `r` of subsection `isec`, at `p`,
 /// reaches the page of `t`, its target or the GOT slot it loads.
-fn check_adrp(ctx: &Context<Arm64>, isec: &InputSection, r: &Reloc, p: u64, t: u64) {
+fn check_adrp(ctx: &Context<impl Target>, isec: &InputSection, r: &Reloc, p: u64, t: u64) {
     if adrp_reaches(t, p) {
         return;
     }
@@ -108,7 +108,7 @@ fn write_add_ldst(loc: &mut [u8], val: u64) -> Result<(), u32> {
 
 /// Reports an LDR or STR, relocation `r` of subsection `isec`, whose
 /// target (or the GOT slot it loads) its access size doesn't divide.
-fn report_ldst_alignment(ctx: &Context<Arm64>, isec: &InputSection, r: &Reloc, size: u32) {
+fn report_ldst_alignment(ctx: &Context<impl Target>, isec: &InputSection, r: &Reloc, size: u32) {
     let target = r.target_name(ctx, &ctx.objs[isec.file as usize]);
     let target = display(&target);
     let msg = format_args!(
@@ -129,7 +129,7 @@ const NOP: u32 = 0xd503_201f;
 /// What the bl or b of a DTrace probe site becomes, if relocation `r`
 /// is one (see dtrace): a nop, or for an is-enabled test "movz x0, #0",
 /// its result false.
-fn dtrace_site_insn(ctx: &Context<Arm64>, file: &ObjectFile, r: &Reloc) -> Option<u32> {
+fn dtrace_site_insn(ctx: &Context<impl Target>, file: &ObjectFile, r: &Reloc) -> Option<u32> {
     let id = r.sym(file)?;
     match crate::dtrace::site_kind(ctx, id)? {
         SiteKind::Probe => Some(NOP),
@@ -252,7 +252,7 @@ impl LoadStore {
 /// takes. Only an UNSIGNED may be section-relative. An assembler writes
 /// other forms for `.short sym` or `.quad sym@GOT`.
 #[inline]
-fn is_supported(r: &MachRel) -> bool {
+fn is_supported<const AUTH: bool>(r: &MachRel) -> bool {
     let forms = match r.ty() {
         ARM64_RELOC_UNSIGNED => {
             reloc_form(false, 2, true)
@@ -270,6 +270,7 @@ fn is_supported(r: &MachRel) -> bool {
         | ARM64_RELOC_GOT_LOAD_PAGEOFF12
         | ARM64_RELOC_TLVP_LOAD_PAGEOFF12 => reloc_form(false, 2, true),
         ARM64_RELOC_ADDEND => reloc_form(false, 2, false),
+        ARM64_RELOC_AUTHENTICATED_POINTER if AUTH => reloc_form(false, 3, true),
         _ => 0,
     };
     has_reloc_form(r, forms)
@@ -285,12 +286,18 @@ fn is_supported(r: &MachRel) -> bool {
 /// or a store, and relaxing such a load to an add would compute
 /// something else.
 #[inline]
-fn check_reloc(file: &Path, hdr: &MachSection, rels: &[MachRel], i: usize, loc: &[u8]) {
+fn check_reloc<const AUTH: bool>(
+    file: &Path,
+    hdr: &MachSection,
+    rels: &[MachRel],
+    i: usize,
+    loc: &[u8],
+) {
     let r = &rels[i];
     let pointer32 = r.ty() == ARM64_RELOC_UNSIGNED
         && r.p2size() == 2
         && (i == 0 || rels[i - 1].ty() != ARM64_RELOC_SUBTRACTOR);
-    if !is_supported(r) || pointer32 {
+    if !is_supported::<AUTH>(r) || pointer32 {
         crate::arch::bad_reloc(file, hdr, r, "unsupported relocation");
     }
     let load = || parse_ldst(read_ul32(loc)).filter(|ls| !ls.is_store);
@@ -573,7 +580,7 @@ fn loh_adrp_ldr_got_str(h: &mut Hint) {
 /// range in the output file with the instructions. A copy folded into
 /// another subsection has its hints dropped with it.
 fn hint_insns<'a>(
-    ctx: &'a Context<Arm64>,
+    ctx: &'a Context<impl Target>,
     obj: &ObjectFile,
     addrs: &[u64],
 ) -> Option<(std::ops::Range<usize>, [HintInsn<'a>; 3])> {
@@ -600,7 +607,7 @@ fn hint_insns<'a>(
     Some((start..start + isec.size as usize, insns))
 }
 
-fn apply_hints(ctx: &Context<Arm64>, buf: &mut [u8]) {
+fn apply_hints(ctx: &Context<impl Target>, buf: &mut [u8]) {
     struct BufPtr(*mut u8);
     unsafe impl Sync for BufPtr {}
     let bufp = BufPtr(buf.as_mut_ptr());
@@ -687,7 +694,7 @@ impl HelperInsn {
     /// A load helper's last instruction, instruction k: ret, or in a
     /// site's own helper a branch back past the site's adrp (see
     /// LazyUse::Load).
-    fn ret_or_back(&self, ctx: &Context<Arm64>, k: usize, site: Option<(u32, u32)>) -> u32 {
+    fn ret_or_back(&self, ctx: &Context<impl Target>, k: usize, site: Option<(u32, u32)>) -> u32 {
         match site {
             None => 0xd65f_03c0,
             Some((isec, off)) => self.b(k, ctx.isecs[isec as usize].addr(ctx) + off as u64 + 4),
@@ -747,12 +754,32 @@ const DLOPEN_HELPER: [u32; 40] = [
     0xd65f_03c0, // ret
 ];
 
-impl Target for Arm64 {
-    const NAME: &'static str = "arm64";
+/// Jump through a GOT slot. An arm64e stub authenticates the target
+/// with the address of the slot, so it needs that address in x17.
+fn write_stub<const AUTH: bool>(buf: &mut [u8], slot: u64, pc: u64) {
+    if AUTH {
+        // adrp x17, slot@PAGE; add x17, x17, slot@PAGEOFF
+        // ldr x16, [x17]; braa x16, x17
+        write_ul32(buf, 0x9000_0011 | page_offset(slot, pc));
+        write_ul32(&mut buf[4..], 0x9100_0231 | ((slot as u32 & 0xfff) << 10));
+        write_ul32(&mut buf[8..], 0xf940_0230);
+        write_ul32(&mut buf[12..], 0xd71f_0a11);
+    } else {
+        // adrp x16, slot@PAGE; ldr x16, [x16, slot@PAGEOFF]; br x16
+        write_ul32(buf, 0x9000_0010 | page_offset(slot, pc));
+        write_ul32(&mut buf[4..], 0xf940_0210 | (bits(slot, 11, 3) as u32) << 10);
+        write_ul32(&mut buf[8..], 0xd61f_0200);
+    }
+}
+
+impl<const AUTH: bool> Target for Arm64<AUTH> {
+    const NAME: &'static str = if AUTH { "arm64e" } else { "arm64" };
+    const ARM64E: bool = AUTH;
     const CPUTYPE: u32 = CPU_TYPE_ARM64;
-    const CPUSUBTYPE: u32 = CPU_SUBTYPE_ARM64_ALL;
+    const CPUSUBTYPE: u32 =
+        if AUTH { CPU_SUBTYPE_ARM64E | CPU_SUBTYPE_PTRAUTH_ABI } else { CPU_SUBTYPE_ARM64_ALL };
     const PAGE_SIZE: u64 = 16384;
-    const STUB_SIZE: u64 = 12;
+    const STUB_SIZE: u64 = if AUTH { 16 } else { 12 };
     const STUB_HELPER_HEADER_SIZE: u64 = 24;
     const STUB_HELPER_ENTRY_SIZE: u64 = 12;
     const UNWIND_MODE_DWARF: u32 = UNWIND_ARM64_MODE_DWARF;
@@ -787,10 +814,31 @@ impl Target for Arm64 {
     const THREAD_STATE_SP_OFFSET: usize = 31 * 8;
     const THREAD_STATE_PC_OFFSET: usize = 32 * 8;
 
+    fn image_cpusubtype(ctx: &Context<Self>) -> u32 {
+        // On macOS ld-prime marks dynamic executables as arm64e.v1.
+        // Their dylibs and bundles must still be arm64e.v0.
+        let args = &ctx.args;
+        if !AUTH {
+            Self::CPUSUBTYPE
+        } else if args.kernel || args.is_kext() {
+            Self::CPUSUBTYPE | (1 << 30) // kernel ABI
+        } else if args.output_type == MH_EXECUTE
+            && !args.static_link
+            && args.platform == PLATFORM_MACOS
+        {
+            Self::CPUSUBTYPE | (1 << 24)
+        } else {
+            Self::CPUSUBTYPE
+        }
+    }
+
     fn relocatable_needs_addend(ty: u8) -> bool {
         // Instruction-patching relocations can't embed an addend; data
         // relocations keep it in the relocated bytes.
-        !matches!(ty, ARM64_RELOC_UNSIGNED | ARM64_RELOC_SUBTRACTOR)
+        !matches!(
+            ty,
+            ARM64_RELOC_UNSIGNED | ARM64_RELOC_SUBTRACTOR | ARM64_RELOC_AUTHENTICATED_POINTER
+        )
     }
 
     // No hints are applied to an image bound for the dyld shared cache
@@ -854,10 +902,7 @@ impl Target for Arm64 {
                 );
             }
 
-            // adrp x16, $ptr@PAGE; ldr x16, [x16, $ptr@PAGEOFF]; br x16
-            write_ul32(&mut ent[0..], 0x9000_0010 | page_offset(ptr_addr, ent_addr));
-            write_ul32(&mut ent[4..], 0xf940_0210 | (bits(ptr_addr, 11, 3) as u32) << 10);
-            write_ul32(&mut ent[8..], 0xd61f_0200);
+            write_stub::<AUTH>(ent, ptr_addr, ent_addr);
         }
     }
 
@@ -917,13 +962,12 @@ impl Target for Arm64 {
             let sel_addr = ctx.objc_stubs.selref_addr(ctx, i);
 
             // adrp x1, sel@PAGE; ldr x1, [x1, sel@PAGEOFF]
-            // adrp x16, _objc_msgSend@GOTPAGE; ldr x16, [...]; br x16
             write_ul32(&mut ent[0..], 0x9000_0001 | page_offset(sel_addr, ent_addr));
             write_ul32(&mut ent[4..], 0xf940_0021 | (bits(sel_addr, 11, 3) as u32) << 10);
-            write_ul32(&mut ent[8..], 0x9000_0010 | page_offset(msgsend_got, ent_addr + 8));
-            write_ul32(&mut ent[12..], 0xf940_0210 | (bits(msgsend_got, 11, 3) as u32) << 10);
-            write_ul32(&mut ent[16..], 0xd61f_0200);
-            write_ul32(&mut ent[20..], 0xd420_0020);
+            write_stub::<AUTH>(&mut ent[8..], msgsend_got, ent_addr + 8);
+            if !AUTH {
+                write_ul32(&mut ent[20..], 0xd420_0020);
+            }
             write_ul32(&mut ent[24..], 0xd420_0020);
             write_ul32(&mut ent[28..], 0xd420_0020);
         }
@@ -1227,8 +1271,29 @@ impl Target for Arm64 {
             }
 
             let r = &rels[i];
-            check_reloc(file_name, hdr, rels, i, loc);
-            if r.ty() == ARM64_RELOC_UNSIGNED {
+            check_reloc::<AUTH>(file_name, hdr, rels, i, loc);
+            if r.ty() == ARM64_RELOC_AUTHENTICATED_POINTER {
+                // The upper half goes straight into the chain. Its
+                // next and bind fields must be clear for the writer.
+                let auth = read_ul32(&loc[4..]);
+                if auth >> 31 == 0 {
+                    crate::arch::bad_reloc(
+                        file_name,
+                        hdr,
+                        r,
+                        "content should have 1 in the high bit",
+                    );
+                }
+                if auth & 0x7ff8_0000 != 0 {
+                    crate::arch::bad_reloc(
+                        file_name,
+                        hdr,
+                        r,
+                        "content should have 0's in bits 51..62",
+                    );
+                }
+                addend = read_ul32(loc) as i32 as i64;
+            } else if r.ty() == ARM64_RELOC_UNSIGNED {
                 addend = match r.p2size() {
                     2 => i32::from_le_bytes(loc[..4].try_into().unwrap()) as i64,
                     _ => i64::from_le_bytes(loc[..8].try_into().unwrap()),
@@ -1327,7 +1392,9 @@ impl Target for Arm64 {
             let p = base + r.offset as u64;
 
             match r.ty {
-                ARM64_RELOC_UNSIGNED => {
+                // The chained fixup carries the authentication data.
+                // Both kinds of rebase need the same target address here.
+                ARM64_RELOC_UNSIGNED | ARM64_RELOC_AUTHENTICATED_POINTER => {
                     isec.check_text_reloc(ctx, isec_id, rels, i, p);
                     // An imported symbol's address is written by dyld,
                     // via a bind record (an interposable export's too).

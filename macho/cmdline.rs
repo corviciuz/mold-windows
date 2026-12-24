@@ -379,9 +379,9 @@ pub struct Args {
     /// x86-64 image still falls back to classic dyld info at an
     /// unaligned pointer (see Context::use_chained_fixups).
     pub fixup_chains: bool,
-    /// -no_fixup_chains: besides turning chained fixups off, it gives an
-    /// image no dyld loads (which has no fixups unless asked for them)
-    /// classic rebase and weak-bind opcodes.
+    /// -no_fixup_chains: requests classic rebase and bind opcodes,
+    /// even for a static image. On arm64e a dynamic image gets the
+    /// original chained pointer format instead.
     pub no_fixup_chains: bool,
     /// The libLTO to load for bitcode inputs: the last -lto_library.
     pub lto_library: Option<PathBuf>,
@@ -605,6 +605,9 @@ pub struct Args {
     /// -no_compact_unwind: no __unwind_info; the image unwinds by its
     /// __eh_frame alone (GCC's driver passes it on every link).
     pub no_compact_unwind: bool,
+    /// Keep the FDEs of functions covered by compact unwind records
+    /// too (ld64's -keep_dwarf_unwind default for older unwinders).
+    pub keeps_all_fdes: bool,
     /// Warn about an FDE beyond the 16 MiB of __eh_frame an
     /// __unwind_info entry can point into (-no_warn_eh_frame_too_large
     /// silences it).
@@ -885,6 +888,11 @@ impl Args {
         self.output_type == MH_KEXT_BUNDLE
     }
 
+    /// Whether kmutil links the image into a kernel collection.
+    pub fn is_kernel_or_kext(&self) -> bool {
+        self.kernel || self.is_kext()
+    }
+
     /// Whether the image is dyld itself (MH_DYLINKER), which the kernel
     /// maps next to a main executable and starts: it loads no dylib, and
     /// slides itself by its fixups before it loads anything else.
@@ -948,15 +956,6 @@ impl Args {
     /// their __eh_frame alone and so keep every FDE.
     pub fn unwind_info(&self) -> bool {
         !self.relocatable && !self.without_dyld() && !self.no_compact_unwind
-    }
-
-    /// Whether the FDEs of the functions that have compact unwind
-    /// records reach the output too: in an image without __unwind_info
-    /// for the records, and, as ld-prime keeps them, in one for an OS
-    /// older than macOS 10.9 or iOS 7, whose unwinders ld64 still gave
-    /// the FDEs (its -keep_dwarf_unwind default).
-    pub fn keeps_all_fdes(&self) -> bool {
-        !self.unwind_info() || self.predates(&VERSION_2013_FALL)
     }
 
     /// Whether the deployment target is at or past the OS releases of
@@ -1435,6 +1434,16 @@ fn read_filelist(arg: &OsStr) -> (PathBuf, Vec<PathBuf>) {
 pub struct TargetTraits {
     pub name: &'static str,
     pub page_size: u64,
+}
+
+impl TargetTraits {
+    fn cpu_family(&self) -> &'static str {
+        if self.name == "arm64e" { "arm64" } else { self.name }
+    }
+
+    fn is_arm64(&self) -> bool {
+        self.cpu_family() == "arm64"
+    }
 }
 
 /// What the command line links: ld64's output kinds, which ld-prime
@@ -2759,7 +2768,6 @@ pub fn parse_args(
     if args.platform == 0 {
         crate::reader::infer_platform(&mut args);
     }
-    check_deployment_target(&args);
     ParsedArgs { args, st }
 }
 
@@ -2846,12 +2854,24 @@ fn apply_target_triple(args: &mut Args, triple: &str) {
     args.arch = Some(triple_arch(arch, triple));
 }
 
-/// Refuses an iOS deployment target older than 4.3, the first iOS to
-/// slide a main executable, whatever the link's options or objects
-/// name it by: ld-prime makes every image position-independent, and
-/// links for no older one, nor for its simulator (counted in iOS
-/// versions). Only a -preload image, which no iOS loads, may be.
-fn check_deployment_target(args: &Args) {
+/// An arm64e image needs a dyld that understands its chained fixups.
+/// ld-prime raises an older deployment target to the first such OS.
+fn resolve_deployment_target(target: &TargetTraits, args: &mut Args) {
+    if target.name == "arm64e" && !args.relocatable && !args.without_dyld() {
+        let first = first_chained_os(target.name, args.output_type, args.platform).unwrap_or(0);
+        if args.platform_minos < first {
+            warn!(
+                "building for arm64e {} with {} minimum deployment target is no longer supported, \
+                 increasing deployment target to {}",
+                platform_name(args.platform),
+                format_version(args.platform_minos),
+                format_version(first)
+            );
+            args.platform_minos = first;
+        }
+    }
+    // iOS 4.3 was the first to slide a main executable. Only a
+    // -preload image, which no iOS loads, may target an older one.
     if matches!(args.platform, PLATFORM_IOS | PLATFORM_IOSSIMULATOR)
         && args.platform_minos < encode_version(4, 3, 0)
         && !args.preload
@@ -2872,7 +2892,7 @@ fn check_arch_options(target: &TargetTraits, args: &mut Args, st: &ParseState) {
     let env_subtypes = std::env::var_os("LD_DYLIB_CPU_SUBTYPES_MUST_MATCH");
     let env_subtypes = env_subtypes.as_deref().map(OsStr::as_encoded_bytes);
     if let Some(list) = st.dylib_subtype_list.as_deref().or(env_subtypes) {
-        args.dylib_subtypes_must_match = names_cpu_family(list, target.name);
+        args.dylib_subtypes_must_match = names_cpu_family(list, target.cpu_family());
     }
 }
 
@@ -2908,6 +2928,11 @@ fn resolve_defaults(target: &TargetTraits, args: &mut Args, st: &ParseState) {
     args.source_version =
         st.source_version.unwrap_or(!args.predates(&VERSION_2012_FALL)).then_some(number);
 
+    // ld-prime picks the unwind and source version defaults from the
+    // requested version, but the rest from the version it records.
+    args.keeps_all_fdes = !args.unwind_info() || args.predates(&VERSION_2013_FALL);
+    resolve_deployment_target(target, args);
+
     // ld-prime signs the arm64 images a Mac runs - macOS's and the
     // simulators' - by default: Apple silicon runs no unsigned arm64
     // code. It leaves x86_64 ones unsigned (Intel Macs and Rosetta run
@@ -2916,7 +2941,7 @@ fn resolve_defaults(target: &TargetTraits, args: &mut Args, st: &ParseState) {
     // (signed if at all by whoever packages it) and firmware unsigned
     // too.
     args.adhoc_codesign = st.adhoc_codesign.unwrap_or(
-        target.name == "arm64"
+        target.is_arm64()
             && !args.without_dyld()
             && (args.platform == PLATFORM_MACOS || is_simulator(args.platform)),
     );
@@ -2931,7 +2956,7 @@ fn resolve_defaults(target: &TargetTraits, args: &mut Args, st: &ParseState) {
     // reference, see fold_objc_classrefs).
     args.objc_relative_method_lists = !args.without_dyld()
         && st.objc_relative_method_lists.unwrap_or(
-            (target.name == "arm64" || args.output_type != MH_EXECUTE)
+            (target.is_arm64() || args.output_type != MH_EXECUTE)
                 && args.targets(&VERSION_2020_FALL),
         );
     args.objc_category_merging &= !args.without_dyld();
@@ -3037,7 +3062,7 @@ fn resolve_options(target: &TargetTraits, args: &mut Args, st: &mut ParseState) 
     }
     args.objc_stubs_small = st.objc_stubs_small == Some(true);
     resolve_shared_region(target, args);
-    args.objc_stubs_small &= target.name == "arm64";
+    args.objc_stubs_small &= target.is_arm64();
 
     args.encryptable = st.encryptable.unwrap_or_else(|| encryptable_by_default(args, st.kind));
     args.segment_align = resolve_segment_align(target, args, st.segalign);
@@ -3156,14 +3181,15 @@ fn libraries_of_kind(inputs: &[InputArg], kind: LibraryKind) -> Vec<&OsStr> {
 /// whether it is position independent, emits its initializers as
 /// offsets, or may fix up read-only segments.
 fn resolve_fixups(target: &TargetTraits, args: &mut Args, st: &ParseState) {
-    // kmutil links a kext by its relocations and slides a -kernel
-    // image by its local ones: ld-prime takes neither -fixup_chains nor
-    // -no_fixup_chains for them.
-    let fixup_chains = if args.is_kext() || args.kernel { None } else { st.fixup_chains };
+    // Kernel collections use chains on arm64e and relocations on
+    // other architectures. Neither -fixup_chains nor -no_fixup_chains
+    // changes the format kmutil expects.
+    let fixup_chains = if args.is_kernel_or_kext() { None } else { st.fixup_chains };
     args.pie = resolve_pie(target, args, st.pie, fixup_chains);
     args.fixup_chains = resolve_fixup_chains(target, args, fixup_chains);
     args.no_fixup_chains = fixup_chains == Some(false);
-    args.fixup_chains_section = st.chain_starts.is_some() && args.static_link && args.fixup_chains;
+    args.fixup_chains_section =
+        st.chain_starts.is_some() && args.static_link && !args.kernel && args.fixup_chains;
     args.chain_starts_kind = st.chain_starts.unwrap_or(0);
     // ld64 binds lazily below the chained-fixups deployment targets
     // unless -bind_at_load.
@@ -3203,10 +3229,10 @@ fn resolve_pie(
             if is_new_os(target.name, MH_EXECUTE, args.platform, args.platform_minos) {
                 warn!("-no_pie is deprecated when targeting new OS versions");
             }
-            if target.name == "arm64" {
+            if target.is_arm64() {
                 warn!("-no_pie ignored for arm64*");
             }
-            target.name == "arm64"
+            target.is_arm64()
         }
         Some(pie) => pie,
         None => {
@@ -3227,15 +3253,21 @@ fn is_before_x86_64_macos_10_6(target: &TargetTraits, args: &Args) -> bool {
 /// Whether the image is laid out for chained fixups (see
 /// Args::fixup_chains).
 fn resolve_fixup_chains(target: &TargetTraits, args: &Args, fixup_chains: Option<bool>) -> bool {
-    // A static executable has no dyld: it has no chains unless
-    // -fixup_chains asks for them, which its own loader then walks
-    // (a -kernel image cannot). A kext has none either: kmutil
-    // links it into the kernel by its relocations.
-    if args.is_kext() {
-        return false;
+    if args.is_kernel_or_kext() {
+        return target.name == "arm64e";
     }
+    // A static executable has no dyld. It only gets chains when its
+    // own loader will walk them.
     if args.static_link {
         return fixup_chains == Some(true);
+    }
+    // Classic bind opcodes cannot describe how to sign a pointer.
+    // Even -no_fixup_chains gets chains on arm64e, in the older format.
+    if target.name == "arm64e" && !args.relocatable {
+        if fixup_chains == Some(false) {
+            warn!("bind opcodes are no longer supported with arm64e, switching to chained fixups");
+        }
+        return true;
     }
     // ld-prime's defaults: chained fixups from macOS 12 on arm64 and
     // from macOS 13 on x86_64 (below that, classic dyld info with
@@ -3261,16 +3293,20 @@ fn chained_fixups_by_default(target: &TargetTraits, args: &Args) -> bool {
 /// tvOS 14, the simulators 15 on either architecture, and every
 /// visionOS; firmware too, whatever its version.
 fn is_new_os(arch: &str, output_type: u32, platform: u32, minos: u32) -> bool {
-    let first = match platform {
+    first_chained_os(arch, output_type, platform).is_some_and(|v| minos >= v)
+}
+
+fn first_chained_os(arch: &str, output_type: u32, platform: u32) -> Option<u32> {
+    Some(match platform {
+        PLATFORM_MACOS if arch == "arm64e" => encode_version(11, 0, 0),
         PLATFORM_MACOS if arch == "x86_64" && output_type == MH_EXECUTE => encode_version(13, 0, 0),
         PLATFORM_MACOS => encode_version(12, 0, 0),
         PLATFORM_IOS => encode_version(13, 4, 0),
         PLATFORM_TVOS => encode_version(14, 0, 0),
         PLATFORM_IOSSIMULATOR | PLATFORM_TVOSSIMULATOR => encode_version(15, 0, 0),
         PLATFORM_VISIONOS | PLATFORM_VISIONOSSIMULATOR | PLATFORM_FIRMWARE => 0,
-        _ => return false,
-    };
-    minos >= first
+        _ => return None,
+    })
 }
 
 /// Whether an image dyld loads goes without LC_DYLD_INFO, the opcode
@@ -3362,7 +3398,7 @@ fn resolve_shared_region(target: &TargetTraits, args: &mut Args) {
         && !(is_dylib && args.debug_variant)
         && (args.add_split_seg_info
             || args.kernel
-            || (args.is_kext() && target.name == "arm64")
+            || (args.is_kext() && target.is_arm64())
             || args.is_dylinker()
             || (is_dylib && in_shared_cache_path(args.output_install_name(), args.platform)));
     if !args.shared_region {
@@ -3462,7 +3498,7 @@ fn resolve_segprots(
     let mut out: Vec<(Vec<u8>, u8, u8)> = Vec::new();
     for (name, max, init) in segprots {
         if out.iter().all(|(seen, _, _)| *seen != name) {
-            out.push((name, if target.name == "arm64" { init } else { max }, init));
+            out.push((name, if target.is_arm64() { init } else { max }, init));
         }
     }
     out
@@ -3568,7 +3604,7 @@ fn resolve_stack(target: &TargetTraits, args: &mut Args, size: Option<u64>, addr
         fatal!("-stack_size must be <= 1TB on x86_64 macOS");
     }
     if !macos_x86_64 && size > 0x2000_0000 {
-        fatal!("-stack_size must be <= 512MB on {} platforms", target.name);
+        fatal!("-stack_size must be <= 512MB on {} platforms", target.cpu_family());
     }
     if args.output_type != MH_EXECUTE || args.relocatable || args.preload {
         fatal!("-stack_size option can only be used when linking a main executable");
@@ -3626,7 +3662,7 @@ fn resolve_kext(target: &TargetTraits, args: &mut Args) {
         return;
     }
     args.undefined_dynamic_lookup = true;
-    args.text_exec |= target.name == "arm64";
+    args.text_exec |= target.is_arm64();
 }
 
 /// In an image dyld loads, __DATA_CONST is one of the standard
@@ -3727,7 +3763,7 @@ fn resolve_unaligned_pointers(
     if args.relocatable || args.without_dyld() {
         return Treatment::Suppress;
     }
-    if target.name == "arm64" && (args.fixup_chains || args.shared_region) {
+    if target.is_arm64() && (args.fixup_chains || args.shared_region) {
         if treatment == Some(Treatment::Warning) {
             match args.fixup_chains {
                 true => {
@@ -3781,7 +3817,7 @@ fn check_options(target: &TargetTraits, args: &mut Args, st: &ParseState) {
     if args.relocatable && args.dead_strip {
         fatal!("-r and -dead_strip cannot be used together");
     }
-    if st.x86_64_layout_emulation && target.name != "arm64" {
+    if st.x86_64_layout_emulation && !target.is_arm64() {
         warn!("ignoring -x86_64_layout_emulation option, it can only be used with -arch arm64");
     }
     check_dylib_use(args);

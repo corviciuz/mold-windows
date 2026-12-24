@@ -6,7 +6,7 @@ source "$(dirname "$0")"/common.inc
 # UNSIGNED, an arm64 ADDEND and the PAGE21 or PAGEOFF12 it goes with -
 # together and in order, so that a later link reads each as the input
 # had it. (ld-prime lists each subsection's by descending offset.)
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   cat <<EOF | $CC -o $t/a.o -c -xassembler -
 .text
 .globl _hp
@@ -63,11 +63,12 @@ awk -v sub_=$sub '
   $2 == sub_ || (sub_ == 1 && $2 == 10) { pending = $1 }
   END { if (pending != "") exit 1 }' $t/relocs
 [ "$(grep -c " $sub\$" $t/relocs)" = 1 ]
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   [ "$(grep -c ' 10$' $t/relocs)" = 2 ]
 fi
 
 cat <<EOF | $CC -o $t/main.o -c -xc -
+#include <ptrauth.h>
 #include <stdio.h>
 extern long g[];
 extern char h[];
@@ -77,7 +78,8 @@ int ext1, ext2;
 int ext3(void) { return 3; }
 int main() {
   printf("%d %d %d %d %d\n", g[0] == (long)&ext1, g[1] == (long)&ext2,
-         g[2] == (char *)f2 - (char *)g, hp() == h + 16, f2());
+         g[2] == (char *)ptrauth_strip(&f2, ptrauth_key_function_pointer) - (char *)g,
+         hp() == h + 16, f2());
 }
 EOF
 $CC --ld-path=$mold -o $t/exe $t/main.o $t/r.o

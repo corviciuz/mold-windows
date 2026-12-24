@@ -98,6 +98,7 @@ use crate::tapi::LdSymbols;
 
 /// The hook, built by c/build-bundle-hook.sh.
 static ARM64_OBJECT: &[u8] = include_bytes!("c/bundle-hook-arm64.o");
+static ARM64E_OBJECT: &[u8] = include_bytes!("c/bundle-hook-arm64e.o");
 static X86_64_OBJECT: &[u8] = include_bytes!("c/bundle-hook-x86_64.o");
 
 /// The table the hook reads, which mold defines.
@@ -233,7 +234,13 @@ pub fn hook_object<E: Target>(ctx: &Context<E>) -> Option<&'static MappedFile> {
     if hook.merged.is_empty() && hook.reexported.is_empty() && !debug {
         return None;
     }
-    let data = if E::CPUTYPE == CPU_TYPE_ARM64 { ARM64_OBJECT } else { X86_64_OBJECT };
+    let data = if E::ARM64E {
+        ARM64E_OBJECT
+    } else if E::CPUTYPE == CPU_TYPE_ARM64 {
+        ARM64_OBJECT
+    } else {
+        X86_64_OBJECT
+    };
     let name = "bundleForClassHook.o".into();
     Some(MappedFile::from_bytes(name, data, 0))
 }
@@ -270,9 +277,9 @@ fn add_table<E: Target>(ctx: &mut Context<E>, libraries: &[(Vec<u8>, Vec<ObjcRef
     let mut fields = vec![DataField::Bytes((count as u64).to_le_bytes().to_vec())];
     let mut name_off = 0;
     for (name, classes) in libraries {
-        let name_ptr = DataField::Ptr(ObjcRef::Isec(names, name_off));
+        let name_ptr = DataField::Ptr(ObjcRef::Isec(names, name_off), 0);
         for &cls in classes {
-            fields.extend([DataField::Ptr(cls), name_ptr.clone(), DataField::Bytes(vec![0; 8])]);
+            fields.extend([DataField::Ptr(cls, 0), name_ptr.clone(), DataField::Bytes(vec![0; 8])]);
         }
         name_off += name.len() as u64 + 1;
     }

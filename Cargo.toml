@@ -12,7 +12,7 @@ default-members = ["cli", "common", "coff", "elf", "macho", "tests"]
 [workspace.package]
 version = "3.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/rui314/mold"
 
@@ -46,6 +46,7 @@ mold-elf-loongarch64 = { path = "arch/elf-loongarch64", version = "=3.1.0" }
 mold-elf-loongarch32 = { path = "arch/elf-loongarch32", version = "=3.1.0" }
 mold-macho = { path = "macho", version = "=3.1.0" }
 mold-macho-arm64 = { path = "arch/macho-arm64", version = "=3.1.0" }
+mold-macho-arm64e = { path = "arch/macho-arm64e", version = "=3.1.0" }
 mold-macho-x86_64 = { path = "arch/macho-x86_64", version = "=3.1.0" }
 
 [profile.release]

@@ -36,7 +36,9 @@ use crate::input_sections::{
 };
 use crate::macho::*;
 use crate::mapped_file::MappedFile;
-use crate::symbol::{NEEDS_GOT, NEEDS_STUB, Symbol, SymbolId, symbols_in_file_order};
+use crate::symbol::{
+    NEEDS_FUNCTION_GOT, NEEDS_GOT, NEEDS_STUB, Symbol, SymbolId, symbols_in_file_order,
+};
 use crate::symbol_moves::{Move, MoveOption};
 
 /// Adds the object that owns what the linker synthesizes: the
@@ -2622,7 +2624,7 @@ pub fn scan_relocations<E: Target>(ctx: &mut Context<E>) {
         let unwind = ctx_ref.unwind_records.par_iter().filter_map(|rec| rec.personality());
         let cies =
             ctx_ref.fdes.par_iter().filter_map(|fde| ctx_ref.cies[fde.cie as usize].personality);
-        unwind.chain(cies).for_each(|id| ctx_ref.symbols[id].add_flags(NEEDS_GOT));
+        unwind.chain(cies).for_each(|id| ctx_ref.symbols[id].add_flags(NEEDS_FUNCTION_GOT));
     }
     // Exit if a thread-local was referred to as regular data, or the
     // reverse.
@@ -2633,6 +2635,9 @@ pub fn scan_relocations<E: Target>(ctx: &mut Context<E>) {
         let flags = ctx.symbols[id].flags();
         if flags & NEEDS_GOT != 0 {
             chunks::got::add_got_symbol(ctx, id);
+        }
+        if flags & NEEDS_FUNCTION_GOT != 0 {
+            chunks::got::add_function_got_symbol(ctx, id);
         }
         if flags & NEEDS_STUB != 0 {
             chunks::stubs::add_symbol(ctx, id);
@@ -2735,7 +2740,13 @@ fn output_section_for(
     if name == (b"__DATA", b"__objc_clsrolist") {
         return None;
     }
-    let name = map.builtin_name(name, flags);
+    let mut name = map.builtin_name(name, flags);
+    if map.auth_segments
+        && segname == b"__DATA"
+        && (map.has_auth_reloc || AUTH_SECTIONS.contains(&sectname))
+    {
+        name.0 = if name.0 == b"__DATA_CONST" { b"__AUTH_CONST" } else { b"__AUTH" };
+    }
     let out = map.renamed(args, name);
     Some(match merged_name(name) {
         Some(merged) if out == name => (renamed(args, merged), merged),
@@ -2804,6 +2815,8 @@ struct SectionMap {
     const_interpose: bool,
     const_selrefs: bool,
     shared_region: bool,
+    auth_segments: bool,
+    has_auth_reloc: bool,
     relative_methods: bool,
     text_exec: bool,
     merge_zero_fill: bool,
@@ -2942,6 +2955,8 @@ impl SectionMap {
             const_interpose: interpose_is_const(ctx),
             const_selrefs: ctx.args.const_selrefs,
             shared_region: ctx.args.shared_region,
+            auth_segments: ctx.use_auth_segments(),
+            has_auth_reloc: false,
             relative_methods: ctx.args.objc_relative_method_lists,
             text_exec: ctx.args.text_exec,
             merge_zero_fill: ctx.args.merge_zero_fill_sections,
@@ -2953,6 +2968,18 @@ impl SectionMap {
         Self { relocatable: false, ..Self::new(ctx) }
     }
 }
+
+/// The arm64e shared cache keeps these sections in __AUTH or
+/// __AUTH_CONST in full, including the entire thread-local template.
+/// Other data moves only for subsections with signed pointers.
+const AUTH_SECTIONS: &[&[u8]] = &[
+    b"__auth_ptr",
+    b"__objc_const",
+    b"__objc_data",
+    b"__thread_vars",
+    b"__thread_data",
+    b"__thread_bss",
+];
 
 /// Sections a final link places in __DATA_CONST: data that needs no
 /// writes after dyld's fixups. ld-prime's list - signed pointers
@@ -3211,22 +3238,27 @@ fn group_input_sections<E: Target>(
             let mut groups: Vec<(usize, OutputSectionFileMembers)> = Vec::new();
             let mut cache = caches.get();
             // The subsections of an input section are contiguous in the
-            // arena and go to the same output section, but for those a
-            // symbol move takes elsewhere: the last input section's
-            // (file, shndx) and group spare all but its first subsection
-            // the key's hash - on a debug link, millions of lookups.
-            let mut last: Option<((u32, u32), Option<usize>)> = None;
+            // arena and usually go to the same output section. Cache
+            // the last group to save millions of lookups on a debug
+            // link. A symbol move or a signed pointer can change it.
+            let mut last = None;
             for (i, isec) in (block * BLOCK..).zip(isecs) {
                 if !isec.is_emitted() || isec.is_placed() {
                     continue;
                 }
-                let sec = (isec.file, isec.shndx);
+                let mut map = map;
+                if map.auth_segments {
+                    let file = &objs[isec.file as usize];
+                    map.has_auth_reloc = isec.hdr(file).segname_is(b"__DATA")
+                        && isec.rels(file).iter().any(E::is_authrel);
+                }
+                let sec = (isec.file, isec.shndx, map.has_auth_reloc);
                 let mv = moves.get(&(i as u32)).copied();
                 let group = match last {
                     Some((last_sec, group)) if last_sec == sec && mv.is_none() => group,
                     _ => {
                         let hdr = isec.hdr(&objs[isec.file as usize]);
-                        let key = output_section_key(hdr, mv);
+                        let key = output_section_key(hdr, mv, map.has_auth_reloc);
                         let section = *cache
                             .sections
                             .entry(key)
@@ -3258,14 +3290,14 @@ fn group_input_sections<E: Target>(
 /// What decides an input section's output section: the raw 16-byte
 /// names, so that the hot loop does no allocation, the flags, which say
 /// whether -text_exec moves it and whether it is the standard section of
-/// its name (see is_standard_section), and the move of a moved
-/// subsection.
-type OutputSectionKey = ([u8; 16], [u8; 16], u32, Option<(MoveOption, &'static [u8])>);
+/// its name (see is_standard_section), whether it needs signing in
+/// the shared cache, and the move of a moved subsection.
+type OutputSectionKey = ([u8; 16], [u8; 16], u32, bool, Option<(MoveOption, &'static [u8])>);
 
 /// The key of the input sections with header `hdr` whose subsections
 /// the symbol move `mv` takes, if one does (mold's output_section_key).
-fn output_section_key(hdr: &MachSection, mv: Option<Move>) -> OutputSectionKey {
-    (hdr.segname, hdr.sectname, hdr.flags.get(), mv.map(|m| (m.option, m.segment)))
+fn output_section_key(hdr: &MachSection, mv: Option<Move>, auth: bool) -> OutputSectionKey {
+    (hdr.segname, hdr.sectname, hdr.flags.get(), auth, mv.map(|m| (m.option, m.segment)))
 }
 
 /// A worker's cache (mold's CachedOutputSection, in two parts, as
@@ -3442,8 +3474,11 @@ fn first_member_flags<E: Target>(
         return S_REGULAR;
     }
     let mut input = input_section_flags(seg, sect, hdr.flags.get());
-    // A kext's pointers are plain data to ld-prime, its GOT's too.
-    if ctx.args.is_kext() && input & SECTION_TYPE == S_NON_LAZY_SYMBOL_POINTERS {
+    // A kext with classic relocations treats pointer slots as data.
+    if ctx.args.is_kext()
+        && !ctx.use_chained_fixups()
+        && input & SECTION_TYPE == S_NON_LAZY_SYMBOL_POINTERS
+    {
         input &= !SECTION_TYPE;
     }
     output_section_flags(flags_name.0, flags_name.1, input, relocatable)
@@ -3875,8 +3910,11 @@ pub fn create_synthetic_sections<E: Target>(
         ctx.chunks.push(ChunkId::LazyLoadGot);
     }
 
+    chunks::got::update_shdr(ctx);
+    if !ctx.auth_got.got_syms.is_empty() {
+        ctx.chunks.push(ChunkId::AuthGot);
+    }
     if !ctx.got.got_syms.is_empty() {
-        chunks::got::update_shdr(ctx);
         ctx.chunks.push(ChunkId::Got);
     }
 
@@ -3910,7 +3948,7 @@ pub fn create_synthetic_sections<E: Target>(
     // one has only the fixups -fixup_chains or -no_fixup_chains asks
     // for (chains, or rebase and weak-bind opcodes, never an export
     // trie), or under -pie local relocations to slide by; a kext has
-    // its relocations, by which kmutil links it. Legacy LINKEDIT has
+    // its relocations, or on arm64e kernel chains. Legacy LINKEDIT has
     // dyld slide an image that slides by its local relocations; ld-prime
     // writes an export trie after them, which no load command names.
     if ctx.args.legacy_linkedit {
@@ -3951,7 +3989,7 @@ pub fn create_synthetic_sections<E: Target>(
         ctx.chunks.push(ChunkId::MergeableRecord);
     }
     ctx.chunks.push(ChunkId::Symtab);
-    if ctx.args.is_kext() || ctx.args.legacy_linkedit {
+    if (ctx.args.is_kext() && !ctx.use_chained_fixups()) || ctx.args.legacy_linkedit {
         ctx.chunks.push(ChunkId::ExternRelocs);
     }
     // (Sized once the sections are in order, see assign_indices.)

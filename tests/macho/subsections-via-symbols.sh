@@ -25,13 +25,11 @@ EOF
 cat <<EOF | $CC -o $t/c.o -c -xc -
 #include <stdio.h>
 
-void fn1();
-void fn2();
-void fn3();
-void fn4();
+// Compare the raw addresses of the labels, which are never called.
+extern char fn1[], fn2[], fn3[], fn4[];
 
 int main() {
-  printf("%lu %lu\n", (char *)fn2 - (char *)fn1, (char *)fn4 - (char *)fn3);
+  printf("%lu %lu\n", fn2 - fn1, fn4 - fn3);
 }
 EOF
 
@@ -46,7 +44,7 @@ $CC --ld-path=$mold -o $t/exe $t/a.o $t/b.o $t/c.o 2> $t/log
 # ld64 reduces it with a warning, and dyld_info rejects an unreduced one.
 grep -q 'reducing alignment of section __TEXT,__text' $t/log
 dyld_info -exports $t/exe | grep _main
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   $RUN $t/exe | grep '^4 1$'
 else
   $RUN $t/exe | grep '^1 1$'   # a one-byte nop

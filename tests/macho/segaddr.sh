@@ -22,7 +22,7 @@ _hdr: .quad __mh_execute_header
 .quad 3
 EOF
 
-if [ $ARCH = arm64 ]; then page=0x4000; else page=0x1000; fi
+if is_arm64; then page=0x4000; else page=0x1000; fi
 addr() { otool -l $1 | awk -v s=$2 '$1 == "segname" && $2 == s { getline; print $2; exit }'; }
 size() { otool -l $1 | awk -v s=$2 '$1 == "segname" && $2 == s { getline; getline; print $2; exit }'; }
 end() { printf '%#x' $(($(addr $1 $2) + $(size $1 $2))); }
@@ -129,7 +129,13 @@ _f:
 EOF
 not $CC --ld-path=$mold -shared -o $t/d.dylib $t/d.o -Wl,-no_fixup_chains \
   -Wl,-segaddr,__TEXT,0x200000000 -Wl,-segaddr,__AAA,0x100000000 2> $t/log15
-grep -q 'segment __AAA address is out of order' $t/log15
+if [ "$ARCH" = arm64e ]; then
+  # With chains __TEXT is pinned but the preferred base is ignored,
+  # so __DATA already precedes __TEXT.
+  grep -q 'segment __DATA address is out of order' $t/log15
+else
+  grep -q 'segment __AAA address is out of order' $t/log15
+fi
 
 # Overlaps are checked once the segments are placed: __BBB, after
 # __AAA, floats out of the way of __CCC. (ld-prime checks before it

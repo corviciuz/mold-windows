@@ -6,7 +6,7 @@ source "$(dirname "$0")"/common.inc
 # the indirect symbol table names its symbol if dyld binds it, and
 # INDIRECT_SYMBOL_LOCAL otherwise. Its slots are pointer-aligned
 # whatever the input says.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   cat <<EOF > $t/a.s
 .section __DATA,__got,non_lazy_symbol_pointers
 Lp1: .quad _arr+8
@@ -60,25 +60,27 @@ fi
 $CC -o $t/a.o -c $t/a.s
 
 cat <<EOF | $CC -o $t/b.o -c -xc -
+#include <ptrauth.h>
 #include <stdio.h>
 long *get1(void);
 char *get2(void);
 long *get3(void);
 int main() {
-  printf("%ld %d %ld\n", *get1(), get2() == (char *)puts + 8, *get3());
+  char *addr = (char *)ptrauth_strip(&puts, ptrauth_key_function_pointer);
+  printf("%ld %d %ld\n", *get1(), get2() == addr + 8, *get3());
 }
 EOF
 
 $CC --ld-path=$mold -o $t/exe $t/a.o $t/b.o 2> $t/log
 not grep -q 'too small' $t/log
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   $RUN $t/exe | grep -q '^2 1 2$'
 else
   $RUN $t/exe | grep -q '^2 1 3$'
 fi
 
 # The arm64 section is of non-lazy pointers, the x86-64 one regular.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   otool -Iv $t/exe > $t/indirect
   grep -A5 '(__DATA_CONST,__got)' $t/indirect > $t/got
   grep -q ' _puts$' $t/got

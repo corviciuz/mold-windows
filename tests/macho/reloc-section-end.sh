@@ -8,7 +8,7 @@ source "$(dirname "$0")"/common.inc
 # The reader rejected those as "bad relocation". A final link discards
 # the DWARF sections before reading their relocations; a -r link,
 # which Xcode's prelink of a package target is, keeps them.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   body='mov w0, #5'
 else
   body='movl $5, %eax'
@@ -34,11 +34,13 @@ EOF
 otool -rv $t/a.o | grep 'debug_info'
 
 cat <<EOF | $CC -o $t/main.o -c -xc -
+#include <ptrauth.h>
 #include <stdio.h>
 int f(void);
 extern char *end_ptr;
 int main() {
-  printf("%d %s\n", f(), end_ptr > (char *)f && end_ptr - (char *)f <= 16 ? "ok" : "bad");
+  char *start = (char *)ptrauth_strip(&f, ptrauth_key_function_pointer);
+  printf("%d %s\n", f(), end_ptr > start && end_ptr - start <= 16 ? "ok" : "bad");
 }
 EOF
 

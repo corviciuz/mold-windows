@@ -6,7 +6,8 @@
 //! relocation handling. The rest of the linker is generic over it. Each
 //! target is instantiated in a crate of its own under arch/.
 
-pub use crate::arm64::Arm64;
+pub type Arm64 = crate::arm64::Arm64<false>;
+pub type Arm64e = crate::arm64::Arm64<true>;
 pub use crate::x86_64::X86_64;
 
 use std::path::Path;
@@ -96,6 +97,7 @@ pub fn bad_reloc(file: &Path, hdr: &MachSection, r: &MachRel, what: &str) -> ! {
 
 pub trait Target: Copy + Default + Send + Sync + 'static {
     const NAME: &'static str;
+    const ARM64E: bool = false;
     const CPUTYPE: u32;
     const CPUSUBTYPE: u32;
     const PAGE_SIZE: u64;
@@ -160,6 +162,11 @@ pub trait Target: Copy + Default + Send + Sync + 'static {
     const THREAD_STATE_COUNT: u32;
     const THREAD_STATE_SP_OFFSET: usize;
     const THREAD_STATE_PC_OFFSET: usize;
+
+    /// The CPU subtype of a final image, including its ABI flags.
+    fn image_cpusubtype(_ctx: &Context<Self>) -> u32 {
+        Self::CPUSUBTYPE
+    }
 
     /// Whether re-emitting this relocation type in a relocatable output
     /// needs an explicit addend record when its addend is nonzero.
@@ -294,11 +301,19 @@ pub trait Target: Copy + Default + Send + Sync + 'static {
     /// passes::scan_relocations then creates. Runs on all cores.
     fn scan_relocations(ctx: &Context<Self>, isec: &InputSection);
 
+    /// Whether dyld must sign the pointer at this relocation.
+    fn is_authrel(rel: &Reloc) -> bool {
+        Self::ARM64E && rel.ty == crate::macho::ARM64_RELOC_AUTHENTICATED_POINTER
+    }
+
     /// Whether a relocation has the linker write a pointer, which dyld may
     /// slide or bind: an 8-byte absolute address, not a term of a
     /// SUBTRACTOR pair's difference.
     fn is_absrel(rel: &Reloc) -> bool {
-        rel.ty == Self::RELOC_UNSIGNED && rel.size == 8 && !rel.is_pcrel() && !rel.is_subtracted()
+        (rel.ty == Self::RELOC_UNSIGNED || Self::is_authrel(rel))
+            && rel.size == 8
+            && !rel.is_pcrel()
+            && !rel.is_subtracted()
     }
 
     /// Applies the relocations of one input section to `buf`, its bytes
@@ -320,7 +335,7 @@ pub trait Target: Copy + Default + Send + Sync + 'static {
 /// The canonical name of a target named on the command line, if mold
 /// links for it.
 pub fn canonical_name(name: &str) -> Option<&'static str> {
-    [Arm64::NAME, X86_64::NAME].into_iter().find(|&canonical| canonical == name)
+    [Arm64::NAME, Arm64e::NAME, X86_64::NAME].into_iter().find(|&canonical| canonical == name)
 }
 
 /// Returns the target name for a Mach-O CPU type, if we know it.

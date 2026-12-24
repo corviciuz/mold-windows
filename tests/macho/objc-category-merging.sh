@@ -93,7 +93,7 @@ grep -E '^ *name .* (pa|pb|base)$' $t/ov | head -3 | awk '{print $NF}' | tr '\n'
 # ld-prime merges the categories' properties in this order on arm64
 # (relative method lists) and the other way round on x86-64 (classic
 # lists); we match each.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   grep -q '^pa pb base $' $t/props
 else
   grep -q '^pb pa base $' $t/props
@@ -116,6 +116,15 @@ if [ $ARCH = x86_64 ]; then
   grep -q '^11 12 13 21 20 1 2 3 7 11 3$' $t/out15
   otool -s __DATA_CONST __objc_catlist $t/exe15 | tail -n +3 > $t/catlist15
   [ "$(wc -l < $t/catlist15 | tr -d ' ')" = 1 ]
+elif [ "$ARCH" = arm64e ]; then
+  # Absolute lists need a signature on the IMPs as well as on the
+  # class_ro_t pointers to the merged lists.
+  $CC --ld-path=$mold -o $t/abs $t/a.o -framework Foundation -Wl,-no_objc_relative_method_lists
+  dyld_info -fixups $t/abs > $t/fixups
+  grep -q '__objc_const .*auth-rebase .*div=0xC310 ad=1 key=DA' $t/fixups
+  grep -q '__objc_data .*auth-rebase .*div=0x0000 ad=1 key=IA' $t/fixups
+  $RUN $t/abs > $t/out_abs
+  diff $t/out $t/out_abs
 fi
 
 # -no_objc_category_merging keeps the categories (the runtime attaches

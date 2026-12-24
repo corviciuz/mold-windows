@@ -18,6 +18,9 @@ if [ -z "$TRIPLE" ]; then
   CC="cc -arch $ARCH"
   CXX="c++ -arch $ARCH"
   SWIFTC=swiftc
+  if [ "$ARCH" = arm64e ]; then
+    SWIFTC="swiftc -target arm64e-apple-macos14.0"
+  fi
   RUN=
   LLDB=lldb
 else
@@ -99,6 +102,33 @@ if [ -z "$mold" ]; then
   mold=$PWD/$TESTDIR/ld64.mold
 fi
 
+# arm64e uses the arm64 instruction set, but its stubs and their
+# signed function pointers live in sections of their own. Hand-written
+# frames must also sign the return address before saving it, as the
+# unwinder expects.
+is_arm64() {
+  [ "$ARCH" = arm64 ] || [ "$ARCH" = arm64e ]
+}
+if [ "$ARCH" = arm64e ]; then
+  STUBS=__auth_stubs
+  FUNC_GOT=__auth_got
+  FUNC_BIND=auth-bind
+  SIGN_LR=pacibsp
+  FRAME_RET=retab
+else
+  STUBS=__stubs
+  FUNC_GOT=__got
+  FUNC_BIND=bind
+  SIGN_LR=
+  FRAME_RET=ret
+fi
+
+# Keep the target and any addend or weak-import marker at the end
+# of the line when checking which library a pointer binds to.
+fixup_targets() {
+  dyld_info -fixups "$1" | sed 's/ (div=0x.*)$//'
+}
+
 # Common functions
 # Unlike shell negation, a failed assertion here reaches the ERR trap
 # even when more commands follow it. Use this for expected failures.
@@ -120,7 +150,8 @@ is_mold() {
 # (debugserver never reports the launch), so scripts run lldb only on
 # binaries of the host's own architecture.
 native_arch() {
-  [ "$ARCH" = "$(uname -m)" ]
+  local host=$(uname -m)
+  [ "$ARCH" = "$host" ] || { is_arm64 && [ "$host" = arm64 ]; }
 }
 
 # A simulator runs a program as a host process, but with the simulator's

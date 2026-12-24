@@ -27,7 +27,7 @@ grep -Eq ' DYLINKER +[0-9]+ +[0-9]+ +NOUNDEFS DYLDLINK TWOLEVEL WEAK_DEFINES BIN
 otool -l $t/dyld > $t/lc
 cmds() { awk '$1 == "cmd" { printf "%s ", $2 }' $1; }
 expected='LC_SEGMENT_64 LC_SEGMENT_64 LC_SEGMENT_64 LC_SEGMENT_64 LC_DYLD_CHAINED_FIXUPS LC_DYLD_EXPORTS_TRIE LC_SYMTAB LC_DYSYMTAB LC_ID_DYLINKER LC_UUID LC_BUILD_VERSION LC_SOURCE_VERSION LC_UNIXTHREAD LC_SEGMENT_SPLIT_INFO LC_FUNCTION_STARTS LC_DATA_IN_CODE '
-[ $ARCH = arm64 ] && expected="${expected}LC_CODE_SIGNATURE "
+is_arm64 && expected="${expected}LC_CODE_SIGNATURE "
 [ "$(cmds $t/lc)" = "$expected" ]
 grep -A2 LC_ID_DYLINKER $t/lc | grep -q 'name /usr/lib/dyld '
 
@@ -47,11 +47,15 @@ pc() { otool -l $1 | awk '{ for (i = 1; i < NF; i++) if ($i == "pc" || $i == "ri
 # the image's start; there is no import to bind, and a call to a weak
 # definition goes straight to it.
 dyld_info -fixups -exports -fixup_chains $t/dyld > $t/info
-grep -q 'pointer_format:  6 (DYLD_CHAINED_PTR_64_OFFSET)' $t/info
+if [ "$ARCH" = arm64e ]; then
+  grep -q 'pointer_format:  12 (DYLD_CHAINED_PTR_ARM64E_USERLAND24)' $t/info
+else
+  grep -q 'pointer_format:  6 (DYLD_CHAINED_PTR_64_OFFSET)' $t/info
+fi
 grep -q 'imports_count:    0' $t/info
 [ "$(grep -c ' rebase ' $t/info)" = 2 ]
 not grep -q ' bind ' $t/info
-not grep -Eq 'sectname __(stubs|got)$' $t/lc
+not grep -Eq 'sectname __(auth_)?(stubs|got)$' $t/lc
 grep -Eq '0x0*[0-9A-F]+  _exported_fn$' $t/info
 grep -Eq '0x0*[0-9A-F]+  _weak_fn \[weak-def\]$' $t/info
 grep -Eq '0x0*[0-9A-F]+  start$' $t/info

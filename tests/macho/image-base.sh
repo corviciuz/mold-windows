@@ -22,8 +22,13 @@ grep -q 'prefered load addresses (-seg1addr) are disabled with chained fixups' $
 [ "$(text $t/b.dylib)" = 0x0000000000000000 ]
 
 $CC --ld-path=$mold -o $t/c.dylib -shared $t/a.o -Wl,-seg1addr,0x200000000 \
-  -mmacosx-version-min=14.0 -Wl,-no_fixup_chains
-[ "$(text $t/c.dylib)" = 0x0000000200000000 ]
+  -mmacosx-version-min=14.0 -Wl,-no_fixup_chains 2> $t/log3
+if [ "$ARCH" = arm64e ]; then
+  grep -q 'prefered load addresses (-seg1addr) are disabled with chained fixups' $t/log3
+  [ "$(text $t/c.dylib)" = 0x0000000000000000 ]
+else
+  [ "$(text $t/c.dylib)" = 0x0000000200000000 ]
+fi
 
 $mold -arch $ARCH -static -e _main $t/a.o -image_base 0x200000000 -o $t/exe2
 [ "$(text $t/exe2)" = 0x0000000200000000 ]
@@ -88,7 +93,7 @@ cmp $t/r.o $t/r2.o
 $mold -arch $ARCH -static -e _main $t/a.o -image_base 0x200001001 -segaddr __TEXT 0x200004000 \
   -o $t/exe10 2> $t/log10
 grep -q 'base address 0x200001001 is not properly aligned. Changing it to 0x20000[24]000' $t/log10
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   not grep -q 'must match' $t/log10
   [ "$(text $t/exe10)" = 0x0000000200004000 ]
 fi
