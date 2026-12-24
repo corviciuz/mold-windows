@@ -1,950 +1,929 @@
-//! LLVM LTO and ThinLTO integration via dynamic loading of `libLTO.dll` / `LTO.dll`.
+//! Link-time optimization of LLVM bitcode for COFF.
+//!
+//! A bitcode file participates in archive extraction and symbol resolution
+//! just like an object file. Most have an IR symbol table, which we read in
+//! parallel with native symbol tables without loading LLVM or decoding IR.
+//! Once we know which files are live, we ask libLTO to optimize them together
+//! and return COFF objects, then resolve the symbols again with those objects
+//! in place of the bitcode. All the linking of machine code is done by mold.
+//!
+//! Use the libLTO that belongs to the compiler. Set MOLD_LTO_LIBRARY to its
+//! path if the default (LTO.dll on Windows) is missing or too old.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::ops::Range;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use hashbrown::HashSet;
+use mold_common::bytes::display;
+use mold_common::endian::{read_ul16, read_ul32, read_ul64};
 use mold_common::mem::leak_bytes;
-use mold_common::path::path_bytes;
-use mold_common::siphash::SipHashTmpl;
-use mold_common::sys::DynamicLibrary;
-use mold_common::{fatal, warn};
+use mold_common::{error, fatal};
+use rayon::prelude::*;
 
 use crate::arch::Target;
+use crate::cmdline::Args;
+use crate::coff::{FileType, get_file_type};
 use crate::context::Context;
+use crate::input_files::{Input, InputFile};
+use crate::reader;
+use crate::symbol::{Kind, NamedSymbol, Origin, SymbolId, SymbolTable};
 
-const LTO_SYMBOL_DEFINITION_MASK: u32 = 0x700;
-const LTO_SYMBOL_DEFINITION_REGULAR: u32 = 0x100;
-const LTO_SYMBOL_DEFINITION_TENTATIVE: u32 = 0x200;
-const LTO_SYMBOL_DEFINITION_WEAK: u32 = 0x300;
-const LTO_SYMBOL_SCOPE_MASK: u32 = 0x3800;
-const LTO_SYMBOL_SCOPE_INTERNAL: u32 = 0x800;
-const LTO_SYMBOL_COMDAT: u32 = 0x4000;
-const LTO_SYMBOL_ALIAS: u32 = 0x8000;
+type Handle = *mut c_void;
+const LTO_CODEGEN_PIC_MODEL_DYNAMIC: u32 = 1;
+
+#[cfg(not(windows))]
+fn load_library() -> Result<Handle, String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let default = if cfg!(target_os = "macos") { "libLTO.dylib" } else { "libLTO.so" };
+    let path = std::env::var_os("MOLD_LTO_LIBRARY").unwrap_or_else(|| default.into());
+    let name = CString::new(path.as_bytes()).map_err(|e| e.to_string())?;
+    // SAFETY: name is NUL-terminated. The handle stays open for the
+    // process lifetime, so all function pointers below remain valid.
+    let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if handle.is_null() {
+        // SAFETY: dlopen failed. Copy its diagnostic before another call.
+        let err = unsafe { libc::dlerror() };
+        let msg = if err.is_null() {
+            format!("cannot load {}", path.to_string_lossy())
+        } else {
+            // SAFETY: the diagnostic returned by dlerror is NUL-terminated.
+            unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+        };
+        return Err(format!("LTO: {msg}. Set MOLD_LTO_LIBRARY to the path to {default}"));
+    }
+    Ok(handle)
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
+    fn GetProcAddress(handle: Handle, name: *const c_char) -> *mut c_void;
+}
+
+#[cfg(windows)]
+fn load_library() -> Result<Handle, String> {
+    use std::env::{current_exe, split_paths, var_os};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    let path = if let Some(path) = var_os("MOLD_LTO_LIBRARY") {
+        std::path::absolute(path).map_err(|e| format!("LTO: {e}"))?
+    } else {
+        let mut dirs = Vec::new();
+        if let Ok(exe) = current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            dirs.push(dir.to_owned());
+        }
+        if let Some(path) = var_os("PATH") {
+            dirs.extend(split_paths(&path).filter(|p| p.is_absolute()));
+        }
+        if let Some(vc) = var_os("VCINSTALLDIR") {
+            dirs.push(PathBuf::from(vc).join("Tools/Llvm/x64/bin"));
+        }
+        if let Some(dir) = var_os("ProgramFiles") {
+            dirs.push(PathBuf::from(dir).join("LLVM/bin"));
+        }
+        dirs.iter()
+            .map(|dir| dir.join("LTO.dll"))
+            .find(|file| file.is_absolute() && file.is_file())
+            .ok_or("LTO: cannot find LTO.dll. Add LLVM's bin directory to PATH or set MOLD_LTO_LIBRARY")?
+    };
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // Search for dependencies in the plugin directory and the standard
+    // safe search directories, never implicitly in the working directory.
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x1000;
+    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+    // SAFETY: name is a NUL-terminated absolute path. Keep the library
+    // loaded for as long as the process uses these function pointers.
+    let handle = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), flags) };
+    if handle.is_null() {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("LTO: cannot load {}: {err}", path.display()));
+    }
+    Ok(handle)
+}
+
+/// # Safety
+/// `handle` must be a live library and `F` the C function pointer type
+/// of the named export.
+unsafe fn lookup<F: Copy>(handle: Handle, name: &CStr) -> Result<F, String> {
+    #[cfg(not(windows))]
+    // SAFETY: the handle is live and name is NUL-terminated.
+    let addr = unsafe { libc::dlsym(handle, name.as_ptr()) };
+    #[cfg(windows)]
+    // SAFETY: the handle is live and name is NUL-terminated.
+    let addr = unsafe { GetProcAddress(handle, name.as_ptr()) };
+    if addr.is_null() {
+        return Err(format!("LTO: libLTO does not provide {}", name.to_string_lossy()));
+    }
+    assert_eq!(size_of::<F>(), size_of::<Handle>());
+    // SAFETY: This is the function's C ABI per the caller's contract.
+    Ok(unsafe { std::mem::transmute_copy(&addr) })
+}
+
+// Bind libLTO's C API at run time so that ordinary links need no LLVM
+// installation. Keep the entry points and signatures from llvm-c/lto.h
+// together.
+macro_rules! api {
+    ($($name:ident($($arg:ty),*) $(-> $ret:ty)?;)*) => {
+        struct Plugin {
+            $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
+        }
+
+        impl Plugin {
+            fn load() -> Result<Self, String> {
+                let handle = load_library()?;
+                // SAFETY: load_library keeps the handle live for the process
+                // lifetime. Each signature below matches the LLVM C API.
+                unsafe {
+                    Ok(Self {
+                        $($name: lookup(handle, CStr::from_bytes_with_nul(
+                            concat!(stringify!($name), "\0").as_bytes()
+                        ).unwrap())?,)*
+                    })
+                }
+            }
+        }
+    };
+}
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct LtoObjectBuffer {
-    pub buffer: *const c_char,
-    pub size: usize,
+struct ObjectBuffer {
+    buffer: *const u8,
+    size: usize,
 }
 
-#[derive(Clone, Copy)]
-pub struct LtoPlugin {
-    pub get_error_message: unsafe extern "C" fn() -> *const c_char,
-    pub module_create_from_memory_with_path:
-        unsafe extern "C" fn(*const c_void, usize, *const c_char) -> *mut c_void,
-    pub module_dispose: unsafe extern "C" fn(*mut c_void),
-    pub module_get_num_symbols: unsafe extern "C" fn(*mut c_void) -> u32,
-    pub module_get_symbol_name: unsafe extern "C" fn(*mut c_void, u32) -> *const c_char,
-    pub module_get_symbol_attribute: unsafe extern "C" fn(*mut c_void, u32) -> u32,
-    pub module_get_target_triple: unsafe extern "C" fn(*mut c_void) -> *const c_char,
-    pub module_get_linkeropts: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
-    pub module_is_thinlto: unsafe extern "C" fn(*mut c_void) -> bool,
-    pub codegen_create: unsafe extern "C" fn() -> *mut c_void,
-    pub codegen_dispose: unsafe extern "C" fn(*mut c_void),
-    pub codegen_add_module: unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool,
-    pub codegen_add_must_preserve_symbol: unsafe extern "C" fn(*mut c_void, *const c_char),
-    pub codegen_debug_options_array: Option<unsafe extern "C" fn(*mut c_void, *const *const c_char, c_int)>,
-    pub codegen_optimize: unsafe extern "C" fn(*mut c_void) -> bool,
-    pub codegen_compile_optimized: unsafe extern "C" fn(*mut c_void, *mut usize) -> *const c_void,
-    pub codegen_set_cpu: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
-    pub thinlto_debug_options: Option<unsafe extern "C" fn(*const *const c_char, c_int)>,
-    pub thinlto_create_codegen: unsafe extern "C" fn() -> *mut c_void,
-    pub thinlto_codegen_dispose: unsafe extern "C" fn(*mut c_void),
-    pub thinlto_codegen_add_must_preserve_symbol:
-        unsafe extern "C" fn(*mut c_void, *const c_char, c_int),
-    pub thinlto_codegen_add_cross_referenced_symbol:
-        unsafe extern "C" fn(*mut c_void, *const c_char, c_int),
-    pub thinlto_codegen_add_module:
-        unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, c_int),
-    pub thinlto_codegen_set_cpu: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
-    pub thinlto_codegen_process: unsafe extern "C" fn(*mut c_void),
-    pub thinlto_module_get_num_objects: unsafe extern "C" fn(*mut c_void) -> u32,
-    pub thinlto_module_get_object: unsafe extern "C" fn(*mut c_void, u32) -> LtoObjectBuffer,
+api! {
+    lto_get_version() -> *const c_char;
+    lto_module_create_in_local_context(*const c_void, usize, *const c_char) -> Handle;
+    lto_module_is_thinlto(Handle) -> bool;
+    thinlto_create_codegen() -> Handle;
+    thinlto_codegen_dispose(Handle);
+    thinlto_codegen_set_pic_model(Handle, u32) -> bool;
+    thinlto_codegen_set_cache_dir(Handle, *const c_char);
+    thinlto_codegen_add_must_preserve_symbol(Handle, *const c_char, c_int);
+    thinlto_codegen_add_cross_referenced_symbol(Handle, *const c_char, c_int);
+    thinlto_codegen_add_module(Handle, *const c_char, *const c_char, c_int);
+    thinlto_codegen_process(Handle);
+    thinlto_module_get_num_objects(Handle) -> u32;
+    thinlto_module_get_object(Handle, u32) -> ObjectBuffer;
+    lto_get_error_message() -> *const c_char;
+    lto_set_debug_options(*const *const c_char, c_int);
+    lto_module_create_in_codegen_context(*const c_void, usize, *const c_char, Handle) -> Handle;
+    lto_module_dispose(Handle);
+    lto_module_get_num_symbols(Handle) -> u32;
+    lto_module_get_symbol_attribute(Handle, u32) -> u32;
+    lto_module_get_symbol_name(Handle, u32) -> *const c_char;
+    lto_module_get_target_triple(Handle) -> *const c_char;
+    lto_module_get_linkeropts(Handle) -> *const c_char;
+    lto_codegen_create_in_local_context() -> Handle;
+    lto_codegen_dispose(Handle);
+    lto_codegen_set_pic_model(Handle, u32) -> bool;
+    lto_codegen_add_module(Handle, Handle) -> bool;
+    lto_codegen_add_must_preserve_symbol(Handle, *const c_char);
+    lto_codegen_compile(Handle, *mut usize) -> *const c_void;
 }
 
-impl LtoPlugin {
-    fn error_message(self) -> String {
+impl Plugin {
+    fn version(&self) -> Option<u32> {
+        // SAFETY: lto_get_version returns a static, NUL-terminated string.
+        let version = unsafe { CStr::from_ptr((self.lto_get_version)()) }.to_str().ok()?;
+        let (_, version) = version.split_once(" version ")?;
+        version.split('.').next()?.parse().ok()
+    }
+
+    fn error(&self) -> String {
+        // SAFETY: libLTO returns a NUL-terminated diagnostic or null.
+        let msg = unsafe { (self.lto_get_error_message)() };
+        if !msg.is_null() {
+            // SAFETY: copy the diagnostic while access to libLTO is exclusive.
+            let s = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
+            if !s.is_empty() {
+                return s.into_owned();
+            }
+        }
+        "unknown libLTO error".into()
+    }
+
+    /// Use the C API's lazy module reader to recognize a ThinLTO summary.
+    /// The generator has already initialized LLVM's target registry, so
+    /// each worker can inspect its own module in an independent context.
+    fn is_thin(&self, path: &str, data: &[u8]) -> Result<bool, String> {
+        let name = CString::new(path).map_err(|e| e.to_string())?;
+        // SAFETY: the thread-safe local-context API borrows both inputs
+        // for the duration of the call and the lifetime of the module.
         unsafe {
-            let ptr = (self.get_error_message)();
-            if ptr.is_null() {
-                "unknown libLTO error".to_owned()
-            } else {
-                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            let m = (self.lto_module_create_in_local_context)(
+                data.as_ptr().cast(),
+                data.len(),
+                name.as_ptr(),
+            );
+            if m.is_null() {
+                return Err(format!("{path}: cannot read LLVM bitcode"));
             }
+            let triple = CStr::from_ptr((self.lto_module_get_target_triple)(m)).to_bytes();
+            let thin = check_target(triple)
+                .map_err(|e| format!("{path}: {e}"))
+                .map(|_| (self.lto_module_is_thinlto)(m));
+            (self.lto_module_dispose)(m);
+            thin
+        }
+    }
+
+    fn set_options(&self, args: &Args) -> Result<(), String> {
+        // LLVM's option parser is process-global. Set options only once
+        // and before creating the target machine. Separate sections keep
+        // /opt:ref and /opt:icf effective on the optimized objects too.
+        static OPTIONS: OnceLock<Vec<CString>> = OnceLock::new();
+        let mut options = vec![
+            CString::new(format!("-O{}", args.lto_opt_level)).unwrap(),
+            c"-function-sections".to_owned(),
+            c"-data-sections".to_owned(),
+        ];
+        if args.lto_jobs != 0 {
+            options.push(CString::new(format!("-threads={}", args.lto_jobs)).unwrap());
+        }
+        for arg in &args.mllvm {
+            options.push(CString::new(arg.as_str()).map_err(|e| e.to_string())?);
+        }
+        if let Some(previous) = OPTIONS.get() {
+            if *previous != options {
+                return Err("LTO: cannot change LLVM options after code generation".into());
+            }
+        } else {
+            let ptrs: Vec<_> = options.iter().map(|s| s.as_ptr()).collect();
+            // SAFETY: we hold the lock. Each pointer names a NUL-terminated
+            // argument and LLVM copies the array.
+            unsafe { (self.lto_set_debug_options)(ptrs.as_ptr(), ptrs.len() as c_int) };
+            OPTIONS.set(options).unwrap();
+        }
+        Ok(())
+    }
+}
+
+struct Generator {
+    plugin: &'static Plugin,
+    handle: Handle,
+    // libLTO has process-wide initialization, options and diagnostic state.
+    // Parsing the on-disk symbol table needs neither this lock nor libLTO.
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl Drop for Generator {
+    fn drop(&mut self) {
+        // SAFETY: we own a non-null generator and all modules are disposed.
+        unsafe { (self.plugin.lto_codegen_dispose)(self.handle) }
+    }
+}
+
+impl Generator {
+    fn new(args: Option<&Args>) -> Result<Self, String> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        static PLUGIN: OnceLock<Result<Plugin, String>> = OnceLock::new();
+        let lock = LOCK.lock().unwrap();
+        let plugin = PLUGIN.get_or_init(Plugin::load).as_ref().map_err(Clone::clone)?;
+
+        if let Some(args) = args {
+            plugin.set_options(args)?;
+        }
+
+        // SAFETY: no preconditions, and we hold the lock until disposal.
+        let handle = unsafe { (plugin.lto_codegen_create_in_local_context)() };
+        if handle.is_null() {
+            return Err(format!("LTO: {}", plugin.error()));
+        }
+        Ok(Self { plugin, handle, _lock: lock })
+    }
+
+    fn with_module<T>(
+        &self,
+        path: &str,
+        data: &[u8],
+        f: impl FnOnce(Handle) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let p = self.plugin;
+        let name = CString::new(path).map_err(|e| e.to_string())?;
+        // SAFETY: the bitcode, name and generator live through module
+        // disposal. The module is created in this generator's context.
+        unsafe {
+            let m = (p.lto_module_create_in_codegen_context)(
+                data.as_ptr().cast(),
+                data.len(),
+                name.as_ptr(),
+                self.handle,
+            );
+            if m.is_null() {
+                return Err(format!("{path}: cannot read LLVM bitcode: {}", p.error()));
+            }
+            let result = f(m);
+            (p.lto_module_dispose)(m);
+            result
         }
     }
 }
 
-unsafe fn dlsym<T>(lib: &DynamicLibrary, name: &CStr) -> T {
-    let ptr = lib
-        .symbol(name)
-        .unwrap_or_else(|| fatal!("LTO library is missing symbol '{}'", name.to_string_lossy()));
-    assert_eq!(size_of::<T>(), size_of::<*mut c_void>());
-    unsafe { std::mem::transmute_copy(&ptr) }
+pub struct Module {
+    pub symbols: Vec<NamedSymbol>,
+    pub directives: &'static [u8],
 }
 
-unsafe fn dlsym_opt<T>(lib: &DynamicLibrary, name: &CStr) -> Option<T> {
-    let ptr = lib.symbol(name)?;
-    assert_eq!(size_of::<T>(), size_of::<*mut c_void>());
-    Some(unsafe { std::mem::transmute_copy(&ptr) })
+const BITCODE: &[u8] = b"BC\xc0\xde";
+const WRAPPER: &[u8] = b"\xde\xc0\x17\x0b";
+
+/// LLVM also accepts a wrapper with an offset and size of the bitstream.
+fn bitcode(mut data: &[u8]) -> Option<&[u8]> {
+    if data.starts_with(WRAPPER) {
+        let hdr = data.get(..20)?;
+        let offset = read_ul32(&hdr[8..]) as usize;
+        let size = read_ul32(&hdr[12..]) as usize;
+        data = data.get(offset..)?.get(..size)?;
+    }
+    (data.starts_with(BITCODE) && data.len() > 4 && data.len().is_multiple_of(4)).then_some(data)
 }
 
-static LOADED_PLUGIN: OnceLock<(DynamicLibrary, LtoPlugin)> = OnceLock::new();
+pub fn supports(triple: &[u8]) -> bool {
+    triple.starts_with(b"x86_64-")
+        && triple.split(|&b| b == b'-').any(|s| matches!(s, b"windows" | b"win32" | b"mingw32"))
+}
 
-fn candidate_paths(explicit: Option<&Path>) -> Vec<PathBuf> {
-    let mut cands = Vec::new();
-    if let Some(p) = explicit {
-        cands.push(p.to_path_buf());
-        return cands;
+pub fn check_target(triple: &[u8]) -> Result<(), String> {
+    if supports(triple) {
+        return Ok(());
     }
-    if let Ok(env_p) = std::env::var("MOLD_LTO_LIBRARY")
-        && !env_p.is_empty()
-    {
-        cands.push(PathBuf::from(env_p));
-    }
+    let target = String::from_utf8_lossy(triple);
+    Err(format!("expected x86-64 Windows bitcode, got '{target}'"))
+}
 
-    #[cfg(windows)]
-    let names = ["libLTO.dll", "LTO.dll"];
-    #[cfg(target_os = "macos")]
-    let names = ["libLTO.dylib"];
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let names = ["libLTO.so", "libLTO.so.20", "libLTO.so.19", "libLTO.so.18"];
-
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        for name in names {
-            let p = dir.join(name);
-            if p.is_file() {
-                cands.push(p);
-            }
-        }
-        if let Some(lib_dir) = dir.parent().map(|p| p.join("lib")) {
-            for name in names {
-                let p = lib_dir.join(name);
-                if p.is_file() {
-                    cands.push(p);
-                }
-            }
+/// LLVM's BitcodeWriter::writeBlob uses the same abbreviation for the
+/// symbol and string tables. The first 24 bits define a record (literal 1,
+/// blob) and use that abbreviation. The blob size follows in VBR6, then
+/// the data at the next word boundary.
+fn read_blob(data: &[u8]) -> Option<&[u8]> {
+    data.strip_prefix(b"\x12\x03\x94")?;
+    let mut size = 0u64;
+    for i in 0..7 {
+        let bit = 24 + 6 * i;
+        let byte = bit / 8;
+        let group = read_ul16(data.get(byte..byte + 2)?) >> (bit % 8);
+        size |= u64::from(group & 31) << (5 * i);
+        if group & 32 == 0 {
+            let start = (bit + 6).div_ceil(32) * 4;
+            return data.get(start..)?.get(..usize::try_from(size).ok()?);
         }
     }
-
-    for name in names {
-        cands.push(PathBuf::from(name));
-    }
-
-    #[cfg(windows)]
-    {
-        for fallback in [
-            r"C:\Program Files\LLVM\bin\LTO.dll",
-            r"C:\Program Files\LLVM\bin\libLTO.dll",
-        ] {
-            let p = Path::new(fallback);
-            if p.is_file() {
-                cands.push(p.to_path_buf());
-            }
-        }
-    }
-
-    cands
+    None
 }
 
-pub fn load_plugin(explicit: Option<&Path>) -> LtoPlugin {
-    LOADED_PLUGIN
-        .get_or_init(|| {
-            let cands = candidate_paths(explicit);
-            let mut last_err = String::new();
-            let mut loaded: Option<DynamicLibrary> = None;
-            for path in &cands {
-                match DynamicLibrary::open(path) {
-                    Ok(lib) => {
-                        loaded = Some(lib);
-                        break;
-                    }
-                    Err(e) => last_err = format!("{}: {e}", path.display()),
-                }
-            }
-
-            let lib = loaded.unwrap_or_else(|| {
-                fatal!(
-                    "cannot link LLVM bitcode: failed to load LTO library (libLTO.dll / LTO.dll; pass /LTO-LIBRARY:<path> or add LLVM/Clang bin to PATH): {last_err}"
-                )
-            });
-
-            let plugin = unsafe {
-                LtoPlugin {
-                    get_error_message: dlsym(&lib, c"lto_get_error_message"),
-                    module_create_from_memory_with_path: dlsym(
-                        &lib,
-                        c"lto_module_create_from_memory_with_path",
-                    ),
-                    module_dispose: dlsym(&lib, c"lto_module_dispose"),
-                    module_get_num_symbols: dlsym(&lib, c"lto_module_get_num_symbols"),
-                    module_get_symbol_name: dlsym(&lib, c"lto_module_get_symbol_name"),
-                    module_get_symbol_attribute: dlsym(&lib, c"lto_module_get_symbol_attribute"),
-                    module_get_target_triple: dlsym(&lib, c"lto_module_get_target_triple"),
-                    module_get_linkeropts: dlsym_opt(&lib, c"lto_module_get_linkeropts"),
-                    module_is_thinlto: dlsym(&lib, c"lto_module_is_thinlto"),
-                    codegen_create: dlsym(&lib, c"lto_codegen_create"),
-                    codegen_dispose: dlsym(&lib, c"lto_codegen_dispose"),
-                    codegen_add_module: dlsym(&lib, c"lto_codegen_add_module"),
-                    codegen_add_must_preserve_symbol: dlsym(
-                        &lib,
-                        c"lto_codegen_add_must_preserve_symbol",
-                    ),
-                    codegen_debug_options_array: dlsym_opt(&lib, c"lto_codegen_debug_options_array"),
-                    codegen_optimize: dlsym(&lib, c"lto_codegen_optimize"),
-                    codegen_compile_optimized: dlsym(&lib, c"lto_codegen_compile_optimized"),
-                    codegen_set_cpu: dlsym_opt(&lib, c"lto_codegen_set_cpu"),
-                    thinlto_debug_options: dlsym_opt(&lib, c"thinlto_debug_options"),
-                    thinlto_create_codegen: dlsym(&lib, c"thinlto_create_codegen"),
-                    thinlto_codegen_dispose: dlsym(&lib, c"thinlto_codegen_dispose"),
-                    thinlto_codegen_add_must_preserve_symbol: dlsym(
-                        &lib,
-                        c"thinlto_codegen_add_must_preserve_symbol",
-                    ),
-                    thinlto_codegen_add_cross_referenced_symbol: dlsym(
-                        &lib,
-                        c"thinlto_codegen_add_cross_referenced_symbol",
-                    ),
-                    thinlto_codegen_add_module: dlsym(&lib, c"thinlto_codegen_add_module"),
-                    thinlto_codegen_set_cpu: dlsym_opt(&lib, c"thinlto_codegen_set_cpu"),
-                    thinlto_codegen_process: dlsym(&lib, c"thinlto_codegen_process"),
-                    thinlto_module_get_num_objects: dlsym(&lib, c"thinlto_module_get_num_objects"),
-                    thinlto_module_get_object: dlsym(&lib, c"thinlto_module_get_object"),
-                }
-            };
-            (lib, plugin)
-        })
-        .1
-}
-
-#[derive(Clone, Debug)]
-pub struct LtoSymEntry {
-    pub name: &'static [u8],
-    pub is_defined: bool,
-    pub is_weak: bool,
-    pub is_common: bool,
-    pub is_comdat: bool,
-    pub is_alias: bool,
-    pub common_size: u64,
-}
-
-#[derive(Debug)]
-pub struct LtoModule {
-    pub name: PathBuf,
-    pub data: &'static [u8],
-    pub handle: usize,
-    pub is_thin: bool,
-    pub syms: Vec<LtoSymEntry>,
-    pub drectve: &'static [u8],
-    pub is_archive_member: bool,
-}
-
-fn target_matches_triple<E: Target>(triple: &str) -> bool {
-    let arch = triple.split('-').next().unwrap_or("");
-    match E::NAME {
-        "x86_64" => matches!(arch, "x86_64" | "amd64" | "x86_64h"),
-        "i386" => matches!(arch, "i386" | "i486" | "i586" | "i686"),
-        "arm64" => matches!(arch, "aarch64" | "arm64"),
-        _ => false,
-    }
-}
-
-// libLTO module creation and codegen are not guaranteed thread-safe across threads.
-static LTO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Extracts defined external symbol names from an LLVM bitcode buffer (used by `mold-lib`).
-pub fn bitcode_defined_symbols(name: &Path, data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
-    let _guard = LTO_LOCK.lock().unwrap();
-    let plugin = load_plugin(None);
-    let c_name = CString::new(path_bytes(name)).unwrap_or_default();
-    let module = unsafe {
-        (plugin.module_create_from_memory_with_path)(
-            data.as_ptr().cast::<c_void>(),
-            data.len(),
-            c_name.as_ptr(),
-        )
-    };
-    if module.is_null() {
-        return Err(format!(
-            "{}: lto_module_create_from_memory failed: {}",
-            name.display(),
-            plugin.error_message()
-        ));
-    }
-    let num_syms = unsafe { (plugin.module_get_num_symbols)(module) };
-    let mut out = Vec::new();
-    unsafe {
-        for i in 0..num_syms {
-            let name_ptr = (plugin.module_get_symbol_name)(module, i);
-            let attr = (plugin.module_get_symbol_attribute)(module, i);
-            let def = attr & LTO_SYMBOL_DEFINITION_MASK;
-            let scope = attr & LTO_SYMBOL_SCOPE_MASK;
-            if scope == LTO_SYMBOL_SCOPE_INTERNAL || name_ptr.is_null() {
-                continue;
-            }
-            if matches!(
-                def,
-                LTO_SYMBOL_DEFINITION_REGULAR
-                    | LTO_SYMBOL_DEFINITION_TENTATIVE
-                    | LTO_SYMBOL_DEFINITION_WEAK
-            ) {
-                out.push(CStr::from_ptr(name_ptr).to_bytes().to_vec());
-            }
-        }
-        (plugin.module_dispose)(module);
-    }
-    Ok(out)
-}
-
-/// Extracts exact COMMON sizes and FB_indirect alias flags from LLVM IRSymtab (v3/v4).
-fn read_bitcode_symtab_extras(
-    data: &[u8],
-) -> (crate::fxhash::FxHashMap<Vec<u8>, u64>, crate::fxhash::FxHashSet<Vec<u8>>) {
-    use mold_common::endian::{read_ul32, read_ul64};
-    let mut common_sizes = crate::fxhash::FxHashMap::default();
-    let mut indirects = crate::fxhash::FxHashSet::default();
-    let Some(mut rest) = data.strip_prefix(b"BC\xC0\xDE") else {
-        return (common_sizes, indirects);
-    };
-    fn blob(block: &[u8]) -> Option<&[u8]> {
-        block.strip_prefix(b"\x12\x03\x94")?;
-        let mut size = 0u64;
-        for i in 0..7 {
-            let bit = 24 + 6 * i;
-            let byte = bit / 8;
-            let group = mold_common::endian::read_ul16(block.get(byte..byte + 2)?) >> (bit % 8);
-            size |= u64::from(group & 31) << (5 * i);
-            if group & 32 == 0 {
-                let start = (bit + 6).div_ceil(32) * 4;
-                return block.get(start..)?.get(..usize::try_from(size).ok()?);
-            }
-        }
-        None
-    }
-    let (mut symtab, mut strtab) = (None, None);
-    while !rest.is_empty() {
-        let Some(header) = rest.get(..8) else { break };
+/// Skip all top-level blocks other than SYMTAB and STRTAB by their word
+/// counts. In LLVM-produced files the block id and new code width always
+/// fit in the first VBR8 and VBR4 groups, respectively.
+fn read_tables(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut data = data.strip_prefix(BITCODE)?;
+    let mut symtab = None;
+    let mut strtab = None;
+    while !data.is_empty() {
+        let header = data.get(..8)?;
         let code = read_ul32(header);
         if code & 3 != 1 || code >> 2 & 0x80 != 0 || code >> 10 >= 8 {
-            return (common_sizes, indirects);
+            return None;
         }
-        let Some(size) = (read_ul32(&header[4..]) as usize).checked_mul(4) else { break };
-        let Some((block, next)) = rest[8..].split_at_checked(size) else { break };
+        let size = (read_ul32(&header[4..]) as usize).checked_mul(4)?;
+        let (block, rest) = data[8..].split_at_checked(size)?;
         match code >> 2 & 0x7f {
-            23 if code >> 10 == 3 => strtab = blob(block),
-            25 if code >> 10 == 3 => symtab = blob(block),
+            23 if code >> 10 == 3 => strtab = read_blob(block),
+            25 if code >> 10 == 3 => symtab = read_blob(block),
             _ => {}
         }
-        rest = next;
+        data = rest;
     }
-    let (Some(symtab), Some(strtab)) = (symtab, strtab) else {
-        return (common_sizes, indirects);
-    };
-    let Some(hdr) = symtab.get(..76) else {
-        return (common_sizes, indirects);
-    };
+    Some((symtab?, strtab?))
+}
+
+fn read_string(data: &[u8], strtab: &'static [u8]) -> Option<&'static [u8]> {
+    let offset = read_ul32(data) as usize;
+    let size = read_ul32(&data[4..]) as usize;
+    strtab.get(offset..)?.get(..size)
+}
+
+/// The producer string starts with LLVM_VERSION_STRING, which may have a
+/// vendor suffix or be followed by a space and the LLVM revision.
+fn producer_version(data: &'static [u8]) -> Option<u32> {
+    let (symtab, strtab) = read_tables(data)?;
+    let version = read_string(symtab.get(4..12)?, strtab)?;
+    std::str::from_utf8(version.split(|&b| b == b'.').next()?).ok()?.parse().ok()
+}
+
+/// Reading the table directly avoids decoding IR for unused archive
+/// members. It also gives us the sizes of COMMON symbols, which the
+/// libLTO C API omits. ThinLTO needs the largest size across all inputs.
+///
+/// Versions 3 and 4 of llvm/Object/IRSymtab.h have the same header and
+/// symbol layout. Version 4 widened CommonSize in the "uncommon" record.
+fn read_symtab(data: &'static [u8]) -> Option<(&'static [u8], Module)> {
+    let (symtab, strtab) = read_tables(data)?;
+    let hdr = symtab.get(..76)?;
     let extra_size = match read_ul32(hdr) {
         3 => 24,
         4 => 28,
-        _ => return (common_sizes, indirects),
+        _ => return None,
     };
+    let triple = read_string(&hdr[44..], strtab)?;
+    let directives = read_string(&hdr[60..], strtab)?;
     let start = read_ul32(&hdr[28..]) as usize;
     let count = read_ul32(&hdr[32..]) as usize;
-    let Some(records) = symtab.get(start..).and_then(|s| s.get(..count.checked_mul(24)?)) else {
-        return (common_sizes, indirects);
-    };
-    let off = read_ul32(&hdr[36..]) as usize;
+    let records = symtab.get(start..)?.get(..count.checked_mul(24)?)?;
+    let offset = read_ul32(&hdr[36..]) as usize;
     let num_extra = read_ul32(&hdr[40..]) as usize;
-    let Some(mut extra) = symtab.get(off..).and_then(|s| s.get(..num_extra.checked_mul(extra_size)?)) else {
-        return (common_sizes, indirects);
-    };
+    let mut extra = symtab.get(offset..)?.get(..num_extra.checked_mul(extra_size)?)?;
+
+    const HAS_UNCOMMON: u32 = 1 << 2;
+    const UNDEFINED: u32 = 1 << 3;
+    const WEAK: u32 = 1 << 4;
+    const COMMON: u32 = 1 << 5;
+    const INDIRECT: u32 = 1 << 6;
+    const GLOBAL: u32 = 1 << 10;
+    const FORMAT_SPECIFIC: u32 = 1 << 11;
+    let mut symbols = Vec::with_capacity(count);
     for rec in records.as_chunks::<24>().0 {
         let flags = read_ul32(&rec[20..]);
-        let uncommon = if flags & (1 << 2) != 0 {
-            let Some((r, next)) = extra.split_at_checked(extra_size) else { break };
+        let uncommon = if flags & HAS_UNCOMMON != 0 {
+            let (record, next) = extra.split_at_checked(extra_size)?;
             extra = next;
-            Some(r)
+            Some(record)
         } else {
             None
         };
-        if flags & ((1 << 10) | (1 << 11)) != (1 << 10) {
+        if flags & (GLOBAL | FORMAT_SPECIFIC) != GLOBAL {
             continue;
         }
-        let noff = read_ul32(rec) as usize;
-        let nsz = read_ul32(&rec[4..]) as usize;
-        let Some(name) = strtab.get(noff..).and_then(|s| s.get(..nsz)) else { continue };
-        if flags & (1 << 5) != 0
-            && let Some(u) = uncommon
-        {
-            let sz = if extra_size == 24 {
-                u64::from(read_ul32(u))
+        let kind = if flags & UNDEFINED != 0 {
+            if flags & WEAK != 0 { Kind::Optional } else { Kind::Undefined }
+        } else if flags & COMMON != 0 {
+            let size = if extra_size == 24 {
+                read_ul32(uncommon?)
             } else {
-                read_ul64(u)
+                u32::try_from(read_ul64(uncommon?)).ok()?
             };
-            common_sizes.insert(name.to_vec(), sz);
-        }
-        if flags & (1 << 6) != 0 {
-            indirects.insert(name.to_vec());
-        }
-    }
-    (common_sizes, indirects)
-}
-
-pub fn parse_bitcode_module<E: Target>(
-    plugin: LtoPlugin,
-    name: PathBuf,
-    data: &'static [u8],
-) -> LtoModule {
-    let _guard = LTO_LOCK.lock().unwrap();
-    let c_name = CString::new(path_bytes(&name)).unwrap_or_default();
-    let module = unsafe {
-        (plugin.module_create_from_memory_with_path)(
-            data.as_ptr().cast::<c_void>(),
-            data.len(),
-            c_name.as_ptr(),
-        )
-    };
-    if module.is_null() {
-        fatal!(
-            "{}: lto_module_create_from_memory failed: {}",
-            name.display(),
-            plugin.error_message()
-        );
-    }
-
-    let triple = unsafe {
-        let ptr = (plugin.module_get_target_triple)(module);
-        if ptr.is_null() {
-            String::new()
+            Kind::Common(size)
+        } else if read_ul32(&rec[16..]) != u32::MAX {
+            // A COMDAT can have either strong or weak IR linkage.
+            Kind::ComdatBitcode { alias: flags & INDIRECT != 0 }
+        } else if flags & WEAK != 0 {
+            Kind::WeakBitcode
         } else {
-            CStr::from_ptr(ptr).to_string_lossy().into_owned()
-        }
-    };
-    if !triple.is_empty() && !target_matches_triple::<E>(&triple) {
-        unsafe { (plugin.module_dispose)(module) };
-        fatal!(
-            "{}: bitcode triple '{}' does not match target '{}'",
-            name.display(),
-            triple,
-            E::NAME
-        );
-    }
-
-    let is_thin = unsafe { (plugin.module_is_thinlto)(module) };
-    let (common_sizes, indirects) = read_bitcode_symtab_extras(data);
-    let num_syms = unsafe { (plugin.module_get_num_symbols)(module) };
-    let mut syms = Vec::with_capacity(num_syms as usize);
-    unsafe {
-        for i in 0..num_syms {
-            let name_ptr = (plugin.module_get_symbol_name)(module, i);
-            let attr = (plugin.module_get_symbol_attribute)(module, i);
-            let def = attr & LTO_SYMBOL_DEFINITION_MASK;
-            let scope = attr & LTO_SYMBOL_SCOPE_MASK;
-            // Internal-linkage symbols stay local to LTO and don't participate in COFF resolution.
-            if scope == LTO_SYMBOL_SCOPE_INTERNAL || name_ptr.is_null() {
-                continue;
-            }
-            let raw_name = CStr::from_ptr(name_ptr).to_bytes();
-            let sym_name = leak_bytes(raw_name.to_vec());
-            let is_defined = matches!(
-                def,
-                LTO_SYMBOL_DEFINITION_REGULAR
-                    | LTO_SYMBOL_DEFINITION_TENTATIVE
-                    | LTO_SYMBOL_DEFINITION_WEAK
-            );
-            let is_common = def == LTO_SYMBOL_DEFINITION_TENTATIVE;
-            let is_comdat = (attr & LTO_SYMBOL_COMDAT) != 0;
-            let is_alias = (attr & LTO_SYMBOL_ALIAS) != 0 || indirects.contains(raw_name);
-            let common_size = if is_common {
-                common_sizes.get(raw_name).copied().unwrap_or(0)
-            } else {
-                0
-            };
-            syms.push(LtoSymEntry {
-                name: sym_name,
-                is_defined,
-                is_weak: def == LTO_SYMBOL_DEFINITION_WEAK,
-                is_common,
-                is_comdat,
-                is_alias,
-                common_size,
-            });
-        }
-    }
-
-    let drectve: &'static [u8] = if let Some(get_opts) = plugin.module_get_linkeropts {
-        unsafe {
-            let ptr = get_opts(module);
-            if ptr.is_null() {
-                &[]
-            } else {
-                let bytes = CStr::from_ptr(ptr).to_bytes();
-                if bytes.is_empty() { &[] } else { leak_bytes(bytes.to_vec()) }
-            }
-        }
-    } else {
-        &[]
-    };
-
-    LtoModule {
-        name,
-        data,
-        handle: module as usize,
-        is_thin,
-        syms,
-        drectve,
-        is_archive_member: false,
-    }
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-struct ThinLtoCachePolicy {
-    prune_interval: Option<i32>,
-    prune_after: Option<u32>,
-    cache_size_pct: Option<u32>,
-    cache_size_bytes: Option<u64>,
-    cache_size_files: Option<u32>,
-}
-
-fn parse_duration_secs(val: &str) -> Result<i64, String> {
-    let (num_str, mult) = if let Some(s) = val.strip_suffix('s') {
-        (s, 1i64)
-    } else if let Some(s) = val.strip_suffix('m') {
-        (s, 60)
-    } else if let Some(s) = val.strip_suffix('h') {
-        (s, 3600)
-    } else {
-        (val, 1)
-    };
-    let n: i64 = num_str.parse().map_err(|_| format!("invalid duration: {val}"))?;
-    Ok(n.saturating_mul(mult))
-}
-
-fn parse_size_bytes(val: &str) -> Result<u64, String> {
-    let lower = val.to_ascii_lowercase();
-    let (num_str, shift) = if let Some(s) = lower.strip_suffix('k') {
-        (s, 10u32)
-    } else if let Some(s) = lower.strip_suffix('m') {
-        (s, 20)
-    } else if let Some(s) = lower.strip_suffix('g') {
-        (s, 30)
-    } else if let Some(s) = lower.strip_suffix('t') {
-        (s, 40)
-    } else {
-        (lower.as_str(), 0)
-    };
-    let n: u64 = num_str.parse().map_err(|_| format!("invalid byte size: {val}"))?;
-    Ok(n.saturating_mul(1u64.checked_shl(shift).unwrap_or(u64::MAX)))
-}
-
-fn parse_cache_policy(policy: &str) -> Result<ThinLtoCachePolicy, String> {
-    let mut parsed = ThinLtoCachePolicy::default();
-    for item in policy.split(':') {
-        if item.is_empty() {
-            continue;
-        }
-        let Some((key, val)) = item.split_once('=') else {
-            return Err(format!("expected key=value, got '{item}'"));
+            Kind::Bitcode
         };
-        match key {
-            "prune_interval" => {
-                let secs = parse_duration_secs(val)?;
-                parsed.prune_interval = Some(secs.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
-            }
-            "prune_after" => {
-                let secs = parse_duration_secs(val)?;
-                if secs < 0 {
-                    return Err(format!("negative prune_after: {val}"));
-                }
-                parsed.prune_after = Some(secs.min(u32::MAX as i64) as u32);
-            }
-            "cache_size" => {
-                let pct_str = val
-                    .strip_suffix('%')
-                    .ok_or_else(|| format!("cache_size must end with '%': {val}"))?;
-                let pct: u32 = pct_str.parse().map_err(|_| format!("invalid percentage: {val}"))?;
-                parsed.cache_size_pct = Some(pct.min(100));
-            }
-            "cache_size_bytes" => {
-                parsed.cache_size_bytes = Some(parse_size_bytes(val)?);
-            }
-            "cache_size_files" => {
-                let files: u32 =
-                    val.parse().map_err(|_| format!("invalid file count: {val}"))?;
-                parsed.cache_size_files = Some(files);
-            }
-            _ => return Err(format!("unknown key '{key}'")),
-        }
+        symbols.push(NamedSymbol { name: read_string(rec, strtab)?, kind });
     }
-    Ok(parsed)
+    Some((triple, Module { symbols, directives }))
 }
 
-pub fn compile_lto_modules<E: Target>(
-    ctx: &mut Context<E>,
-    preserve: &[&'static [u8]],
-    cross_refs: &[&'static [u8]],
-) -> Vec<(PathBuf, &'static [u8])> {
-    let _guard = LTO_LOCK.lock().unwrap();
-    let plugin = ctx
-        .lto_plugin
-        .unwrap_or_else(|| load_plugin(ctx.args.lto_library.as_deref()));
-
-    let n_thin = ctx.lto_modules.iter().filter(|m| m.is_thin).count();
-    let n_full = ctx.lto_modules.len() - n_thin;
-    if ctx.args.verbose {
-        mold_common::notice!("LTO: {n_full} full, {n_thin} thin modules");
-    }
-    let mllvm: Vec<CString> = ctx
-        .args
-        .mllvm
-        .iter()
-        .filter_map(|o| CString::new(o.as_slice()).ok())
-        .collect();
-    let mllvm_ptrs: Vec<*const c_char> = mllvm.iter().map(|s| s.as_ptr()).collect();
-
-    if n_full == 0 {
-        let policy = ctx.args.lto_cache_policy.as_deref().map(|p| {
-            parse_cache_policy(p)
-                .unwrap_or_else(|e| fatal!("invalid ThinLTO cache policy '{p}': {e}"))
-        });
-        let cache_file = ctx
-            .args
-            .lto_cache_dir
-            .as_ref()
-            .map(|dir| thinlto_cache_path(dir, ctx, preserve, cross_refs));
-
-        if let Some(ref path) = cache_file
-            && let Some(cached) = read_thinlto_cache(path)
-        {
-            for m in &ctx.lto_modules {
-                unsafe { (plugin.module_dispose)(m.handle as *mut c_void) };
-            }
-            ctx.lto_modules.clear();
-            return cached;
-        }
-
-        let out = compile_thin_group(plugin, ctx, &ctx.lto_modules, preserve, cross_refs, &mllvm_ptrs);
-        for m in &ctx.lto_modules {
-            unsafe { (plugin.module_dispose)(m.handle as *mut c_void) };
-        }
-        ctx.lto_modules.clear();
-
-        if let Some(ref path) = cache_file {
-            write_thinlto_cache(path, &out, policy.as_ref());
-        }
-        return out;
-    }
-
-    if n_thin > 0 {
-        // Mixed Full + ThinLTO (matching origin/main:coff/lto.rs:695-755): compile each
-        // group separately so module flags such as EnableSplitLTOUnit never collide.
-        let mut full_weak: crate::fxhash::FxHashSet<&'static [u8]> =
-            crate::fxhash::FxHashSet::default();
-        for m in &ctx.lto_modules {
-            if !m.is_thin {
-                for e in &m.syms {
-                    if e.is_defined && (e.is_weak || e.is_comdat || e.is_common) {
-                        full_weak.insert(e.name);
-                    }
+/// Read the complete module for bitcode that lacks a recognized symbol
+/// table. libLTO's lazy local-context reader can omit llvm.linker.options.
+fn read_with_liblto(path: &str, data: &[u8]) -> Result<(&'static [u8], Module), String> {
+    let cg = Generator::new(None)?;
+    let p = cg.plugin;
+    cg.with_module(path, data, |m| {
+        let mut symbols = Vec::new();
+        // SAFETY: m is live, each index is in range and we save all names
+        // and options before their backing storage in the module is freed.
+        unsafe {
+            for i in 0..(p.lto_module_get_num_symbols)(m) {
+                let attr = (p.lto_module_get_symbol_attribute)(m, i);
+                if attr & 0x3800 == 0x800 {
+                    continue; // LTO_SYMBOL_SCOPE_INTERNAL
                 }
-            }
-        }
-        let mut full_mods = Vec::with_capacity(n_full);
-        let mut thin_mods = Vec::with_capacity(n_thin);
-        let mut full_roots: Vec<&'static [u8]> = Vec::new();
-        let mut thin_roots: Vec<&'static [u8]> = preserve.to_vec();
-        let mut cross: Vec<&'static [u8]> = cross_refs.to_vec();
-        for m in &ctx.lto_modules {
-            for e in &m.syms {
-                if !e.is_defined || e.is_common {
-                    if m.is_thin {
-                        cross.push(e.name);
-                    } else {
-                        thin_roots.push(e.name);
+                let kind = match attr & 0x700 {
+                    0x100 | 0x300 if attr & 0x4000 != 0 => {
+                        Kind::ComdatBitcode { alias: attr & 0x8000 != 0 } // LTO_SYMBOL_ALIAS
                     }
-                } else if m.is_thin
-                    && (e.is_weak || e.is_comdat)
-                    && full_weak.remove(e.name)
-                {
-                    full_roots.push(e.name);
-                    thin_roots.push(e.name);
-                }
+                    0x100 => Kind::Bitcode,
+                    // The legacy API only reports the alignment. After
+                    // codegen, the COFF symbol supplies the exact size.
+                    0x200 => Kind::Common(1),
+                    0x300 => Kind::WeakBitcode,
+                    0x400 => Kind::Undefined,
+                    0x500 => Kind::Optional,
+                    _ => continue,
+                };
+                let name = CStr::from_ptr((p.lto_module_get_symbol_name)(m, i));
+                let name = leak_bytes(name.to_bytes().to_vec());
+                symbols.push(NamedSymbol { name, kind });
             }
-            if m.is_thin {
-                thin_mods.push(m);
+            let opts = (p.lto_module_get_linkeropts)(m);
+            let directives: &[u8] = if opts.is_null() {
+                b""
             } else {
-                full_mods.push(m);
+                leak_bytes(CStr::from_ptr(opts).to_bytes().to_vec())
+            };
+            let triple = CStr::from_ptr((p.lto_module_get_target_triple)(m)).to_bytes();
+            Ok((leak_bytes(triple.to_vec()), Module { symbols, directives }))
+        }
+    })
+}
+
+/// Read external symbols and the equivalent of a native .drectve section.
+pub fn parse(path: &str, data: &'static [u8]) -> Result<Module, String> {
+    let (triple, module) = parse_lazy(path, data)?;
+    check_target(triple)?;
+    Ok(module)
+}
+
+/// Archive members may target another machine. Keep the triple with the
+/// symbol table so we can check it only if the member is selected.
+pub fn parse_lazy(path: &str, data: &'static [u8]) -> Result<(&'static [u8], Module), String> {
+    let data = bitcode(data).ok_or_else(|| format!("{path}: invalid LLVM bitcode"))?;
+    if let Some(info) = read_symtab(data) {
+        return Ok(info);
+    }
+    // LLVM may omit the symbol table, and its on-disk format is versioned.
+    // Let LLVM read the IR itself in these cases.
+    read_with_liblto(path, data)
+}
+
+type BitcodeInput = (String, &'static [u8]);
+
+fn compile_full(
+    cg: &Generator,
+    inputs: &[BitcodeInput],
+    preserve: &[&[u8]],
+) -> Result<Vec<u8>, String> {
+    let p = cg.plugin;
+    // SAFETY: cg.handle is a live generator and the model is valid.
+    if unsafe { (p.lto_codegen_set_pic_model)(cg.handle, LTO_CODEGEN_PIC_MODEL_DYNAMIC) } {
+        return Err(format!("LTO: {}", p.error()));
+    }
+    for (path, data) in inputs {
+        cg.with_module(path, data, |m| {
+            // SAFETY: m and cg use the same context. add_module transfers
+            // the IR to cg but leaves the module handle for us to dispose.
+            if unsafe { (p.lto_codegen_add_module)(cg.handle, m) } {
+                return Err(format!("{path}: cannot merge LLVM bitcode: {}", p.error()));
+            }
+            Ok(())
+        })?;
+    }
+    for &sym in preserve {
+        let name = CString::new(sym).map_err(|_| "LTO: symbol name contains NUL")?;
+        // SAFETY: cg is live, and libLTO copies this NUL-terminated name.
+        unsafe { (p.lto_codegen_add_must_preserve_symbol)(cg.handle, name.as_ptr()) };
+    }
+    // SAFETY: a successful compilation returns a buffer of the reported
+    // size, valid until we dispose of cg. Copy it into a native input.
+    unsafe {
+        let mut size = 0;
+        let data = (p.lto_codegen_compile)(cg.handle, &mut size);
+        if data.is_null() {
+            return Err(format!("LTO: code generation failed: {}", p.error()));
+        }
+        Ok(std::slice::from_raw_parts(data.cast::<u8>(), size).to_vec())
+    }
+}
+
+struct ThinGenerator<'a>(&'a Plugin, Handle);
+
+impl Drop for ThinGenerator<'_> {
+    fn drop(&mut self) {
+        // SAFETY: we own the non-null ThinLTO generator.
+        unsafe { (self.0.thinlto_codegen_dispose)(self.1) };
+    }
+}
+
+fn compile_thin(
+    p: &Plugin,
+    inputs: &[BitcodeInput],
+    preserve: &[&[u8]],
+    cross: &[&[u8]],
+    args: &Args,
+) -> Result<Vec<Vec<u8>>, String> {
+    // Identifiers are unique even when distinct archives have members
+    // of the same name. libLTO borrows them through code generation.
+    let mut ids = Vec::with_capacity(inputs.len());
+    for (i, (path, _)) in inputs.iter().enumerate() {
+        ids.push(CString::new(format!("{i}:{path}")).map_err(|e| e.to_string())?);
+    }
+    let mut cache = None;
+    if let Some(path) = &args.thin_lto_cache {
+        std::fs::create_dir_all(path)
+            .map_err(|e| format!("LTO: cannot create cache {}: {e}", path.display()))?;
+        cache = Some(CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?);
+    }
+
+    // SAFETY: all inputs, names and cache paths live until the ThinLTO
+    // generator is disposed. Buffer lengths fit in the C API's int, and
+    // each result is copied while its generator still owns the storage.
+    unsafe {
+        let handle = (p.thinlto_create_codegen)();
+        if handle.is_null() {
+            return Err(format!("ThinLTO: {}", p.error()));
+        }
+        let _guard = ThinGenerator(p, handle);
+        if (p.thinlto_codegen_set_pic_model)(handle, LTO_CODEGEN_PIC_MODEL_DYNAMIC) {
+            return Err(format!("ThinLTO: {}", p.error()));
+        }
+        if let Some(dir) = &cache {
+            (p.thinlto_codegen_set_cache_dir)(handle, dir.as_ptr());
+        }
+        for &sym in preserve {
+            let size = c_int::try_from(sym.len()).map_err(|_| "ThinLTO: symbol name too long")?;
+            (p.thinlto_codegen_add_must_preserve_symbol)(handle, sym.as_ptr().cast(), size);
+        }
+        for &sym in cross {
+            let size = c_int::try_from(sym.len()).map_err(|_| "ThinLTO: symbol name too long")?;
+            (p.thinlto_codegen_add_cross_referenced_symbol)(handle, sym.as_ptr().cast(), size);
+        }
+        for ((path, data), id) in inputs.iter().zip(&ids) {
+            let size = c_int::try_from(data.len())
+                .map_err(|_| format!("{path}: ThinLTO module too large"))?;
+            (p.thinlto_codegen_add_module)(handle, id.as_ptr(), data.as_ptr().cast(), size);
+        }
+        (p.thinlto_codegen_process)(handle);
+        let count = (p.thinlto_module_get_num_objects)(handle);
+        let mut objects = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let obj = (p.thinlto_module_get_object)(handle, i);
+            if obj.size != 0 && !obj.buffer.is_null() {
+                objects.push(std::slice::from_raw_parts(obj.buffer, obj.size).to_vec());
             }
         }
+        if objects.is_empty() {
+            return Err(format!("ThinLTO: no objects produced: {}", p.error()));
+        }
+        Ok(objects)
+    }
+}
+
+fn compile(
+    inputs: &[&InputFile],
+    preserve: &[&[u8]],
+    args: &Args,
+    symbols: &SymbolTable,
+) -> Result<Vec<Vec<u8>>, String> {
+    let cg = Generator::new(Some(args))?;
+    let p = cg.plugin;
+    let reader = p.version();
+    let classified: Vec<_> = inputs
+        .par_iter()
+        .map(|file| {
+            let path = file.input.to_string();
+            let ir =
+                bitcode(file.input.data).ok_or_else(|| format!("{path}: invalid LLVM bitcode"))?;
+            // LLVM reads bitcode from older releases. In the other direction
+            // an old library may read the module but crash processing a
+            // newer ThinLTO summary, so diagnose that combination up front.
+            if let (Some(writer), Some(reader)) = (producer_version(ir), reader)
+                && writer > reader
+            {
+                return Err(format!(
+                    "{path}: LLVM {writer} bitcode requires a newer libLTO than LLVM {reader}. \
+                     Set MOLD_LTO_LIBRARY to the matching library"
+                ));
+            }
+            let is_thin = p.is_thin(&path, ir)?;
+            Ok(((path, ir), is_thin))
+        })
+        .collect::<Result<_, _>>()?;
+
+    let n_thin = classified.iter().filter(|(_, thin)| *thin).count();
+    if args.verbose {
+        mold_common::notice!("LTO: {} full, {n_thin} thin modules", inputs.len() - n_thin);
+    }
+    // A single Full LTO compilation sees every IR reference. There
+    // is no need to walk the symbol tables again to find calls across
+    // optimization boundaries.
+    if n_thin == 0 {
+        let modules: Vec<_> = classified.into_iter().map(|(input, _)| input).collect();
+        return Ok(vec![compile_full(&cg, &modules, preserve)?]);
+    }
+
+    // An inline variable or function can be defined by both Full LTO
+    // and ThinLTO without any undefined reference to it. In a mixed
+    // link, find the definitions to keep external in both groups so
+    // COMDAT selection can leave one copy in the program.
+    let mut full_weak = HashSet::new();
+    for (file, (_, thin)) in inputs.iter().zip(&classified) {
+        if !*thin {
+            let weak = file.global_symbols().filter(|(_, kind)| kind.is_coalescible_bitcode());
+            full_weak.extend(weak.map(|(id, _)| id));
+        }
+    }
+
+    let mut full_inputs = Vec::with_capacity(inputs.len() - n_thin);
+    let mut thin_inputs = Vec::with_capacity(n_thin);
+    let mut full_roots = Vec::new();
+    let mut thin_roots = preserve.to_vec();
+    let mut cross = Vec::new();
+    for (file, (input, is_thin)) in inputs.iter().zip(classified) {
+        // Full and ThinLTO must keep definitions visible to each other.
+        // ThinLTO also needs references across its own modules, or it can
+        // internalize a callee that it decided not to import or inline.
+        for (id, kind) in file.global_symbols() {
+            match kind {
+                Kind::Undefined | Kind::Optional | Kind::Common(_) => {
+                    if is_thin {
+                        cross.push(symbols[id].name);
+                    } else {
+                        thin_roots.push(symbols[id].name);
+                    }
+                }
+                kind if is_thin && kind.is_coalescible_bitcode() && full_weak.remove(&id) => {
+                    full_roots.push(symbols[id].name);
+                    thin_roots.push(symbols[id].name);
+                }
+                _ => (),
+            }
+        }
+        if is_thin {
+            thin_inputs.push(input);
+        } else {
+            full_inputs.push(input);
+        }
+    }
+    let mut objects = Vec::new();
+    if !full_inputs.is_empty() {
         full_roots.extend_from_slice(preserve);
         full_roots.extend_from_slice(&cross);
-        let mut out = compile_full_group(plugin, ctx, &full_mods, &full_roots, &mllvm_ptrs);
-        let thin_refs: Vec<&LtoModule> = thin_mods;
-        out.extend(compile_thin_group_refs(plugin, ctx, &thin_refs, &thin_roots, &cross, &mllvm_ptrs));
-        for m in &ctx.lto_modules {
-            unsafe { (plugin.module_dispose)(m.handle as *mut c_void) };
-        }
-        ctx.lto_modules.clear();
-        return out;
+        objects.push(compile_full(&cg, &full_inputs, &full_roots)?);
     }
-
-    let full_refs: Vec<&LtoModule> = ctx.lto_modules.iter().collect();
-    let out = compile_full_group(plugin, ctx, &full_refs, preserve, &mllvm_ptrs);
-    for m in &ctx.lto_modules {
-        unsafe { (plugin.module_dispose)(m.handle as *mut c_void) };
-    }
-    ctx.lto_modules.clear();
-    out
+    objects.extend(compile_thin(p, &thin_inputs, &thin_roots, &cross, args)?);
+    Ok(objects)
 }
 
-fn compile_thin_group<E: Target>(
-    plugin: LtoPlugin,
-    ctx: &Context<E>,
-    modules: &[LtoModule],
-    preserve: &[&'static [u8]],
-    cross_refs: &[&'static [u8]],
-    mllvm_ptrs: &[*const c_char],
-) -> Vec<(PathBuf, &'static [u8])> {
-    let refs: Vec<&LtoModule> = modules.iter().collect();
-    compile_thin_group_refs(plugin, ctx, &refs, preserve, cross_refs, mllvm_ptrs)
+/// State retained across compilations. File and symbol IDs stay valid
+/// when later rounds add more archives or replace the generated objects.
+#[derive(Default)]
+pub struct Lto {
+    outputs: Range<usize>,
+    preserve: Vec<&'static [u8]>,
 }
 
-fn compile_thin_group_refs<E: Target>(
-    plugin: LtoPlugin,
-    ctx: &Context<E>,
-    modules: &[&LtoModule],
-    preserve: &[&'static [u8]],
-    cross_refs: &[&'static [u8]],
-    mllvm_ptrs: &[*const c_char],
-) -> Vec<(PathBuf, &'static [u8])> {
-    if !mllvm_ptrs.is_empty()
-        && let Some(set_dbg) = plugin.thinlto_debug_options
-    {
-        unsafe { set_dbg(mllvm_ptrs.as_ptr(), mllvm_ptrs.len() as c_int) };
-    }
-    let cg = unsafe { (plugin.thinlto_create_codegen)() };
-    if cg.is_null() {
-        fatal!("thinlto_create_codegen failed: {}", plugin.error_message());
-    }
-    if let (Some(cpu), Some(set_cpu)) = (&ctx.args.lto_cpu, plugin.thinlto_codegen_set_cpu)
-        && let Ok(c_cpu) = CString::new(cpu.as_str())
-    {
-        unsafe { set_cpu(cg, c_cpu.as_ptr()) };
-    }
+impl Lto {
+    // Decide whether a competing definition must remain visible to the
+    // native linker. Diagnose conflicting definitions here before LLVM
+    // can discard one of them. The COMDAT pass checks native duplicates.
+    fn must_preserve<E: Target>(
+        &self,
+        ctx: &Context<E>,
+        i: usize,
+        id: SymbolId,
+        kind: Kind,
+    ) -> bool {
+        let sym = &ctx.symbols[id];
+        let Some(def) = sym.owner() else { return false };
+        let j = def.file.index();
+        let winner = &ctx.files[j];
+        if i == j || self.outputs.contains(&j) || !(winner.alive || winner.replaced) {
+            return false;
+        }
+        let other = def.kind(&ctx.files);
+        if let (Kind::Bitcode, k) | (k, Kind::Bitcode) = (kind, other)
+            && matches!(
+                k,
+                Kind::Bitcode | Kind::ComdatBitcode { .. } | Kind::Defined(..) | Kind::Absolute(_)
+            )
+        {
+            sym.report_duplicate(winner, &ctx.files[i]);
+        }
 
-    for &name in preserve {
-        unsafe {
-            (plugin.thinlto_codegen_add_must_preserve_symbol)(
-                cg,
-                name.as_ptr().cast(),
-                name.len() as c_int,
-            );
-        }
-    }
-    for &name in cross_refs {
-        unsafe {
-            (plugin.thinlto_codegen_add_cross_referenced_symbol)(
-                cg,
-                name.as_ptr().cast(),
-                name.len() as c_int,
-            );
-        }
-    }
-    for (idx, m) in modules.iter().enumerate() {
-        let unique_id = format!("{}#{idx}", m.name.display());
-        let c_id = CString::new(unique_id).unwrap_or_default();
-        unsafe {
-            (plugin.thinlto_codegen_add_module)(
-                cg,
-                c_id.as_ptr(),
-                m.data.as_ptr().cast(),
-                m.data.len() as c_int,
-            );
+        // Keep preempted IR definitions visible to the native linker.
+        // In particular a tentative definition may lose to an initializer
+        // in another object. Otherwise LLVM can fold loads to zero.
+        match (kind, other) {
+            (Kind::Common(_), Kind::Common(_)) => !winner.is_lto_input(),
+            (Kind::Common(_), _) => true,
+            // /GR puts RTTI before the vftable and makes its symbol
+            // an alias, whereas /GR- defines the table directly. If
+            // ThinLTO internalizes the alias, another module can still
+            // reference it, forcing a second compilation of every input.
+            (Kind::ComdatBitcode { alias: a }, Kind::ComdatBitcode { alias: b }) => a != b,
+            (a, b) => a.is_coalescible_bitcode() && !b.is_coalescible_bitcode(),
         }
     }
 
-    unsafe { (plugin.thinlto_codegen_process)(cg) };
-    let count = unsafe { (plugin.thinlto_module_get_num_objects)(cg) };
-    let mut out = Vec::with_capacity(count as usize);
-    for i in 0..count {
-        let buf = unsafe { (plugin.thinlto_module_get_object)(cg, i) };
-        if buf.size == 0 || buf.buffer.is_null() {
-            continue;
-        }
-        let slice = unsafe { std::slice::from_raw_parts(buf.buffer.cast::<u8>(), buf.size) };
-        let leaked = leak_bytes(slice.to_vec());
-        let obj_path = modules
-            .get(i as usize)
-            .map(|m| m.name.with_extension("thinlto.obj"))
-            .unwrap_or_else(|| PathBuf::from(format!("lto-{i}.obj")));
-        out.push((obj_path, leaked));
-    }
+    // Find names visible outside the IR. The second component says
+    // whether the current output needs to be regenerated. A reference
+    // to an emitted definition only matters if we compile again anyway.
+    fn roots<E: Target>(&self, ctx: &Context<E>) -> Vec<(SymbolId, bool)> {
+        let keep = |id: SymbolId, generated: bool| {
+            let id = match ctx.symbols[id].origin {
+                Origin::LocalImport(target) => ctx.try_canonical(target)?,
+                _ => id,
+            };
+            let i = ctx.symbols[id].owner()?.file.index();
+            let owner = &ctx.files[i];
+            // Calls between generated objects stay within the compilation.
+            (owner.is_lto_input() || !generated && self.outputs.contains(&i))
+                .then_some((id, owner.replaced))
+        };
 
-    unsafe { (plugin.thinlto_codegen_dispose)(cg) };
-    out
-}
-
-fn compile_full_group<E: Target>(
-    plugin: LtoPlugin,
-    ctx: &Context<E>,
-    modules: &[&LtoModule],
-    preserve: &[&'static [u8]],
-    mllvm_ptrs: &[*const c_char],
-) -> Vec<(PathBuf, &'static [u8])> {
-    let cg = unsafe { (plugin.codegen_create)() };
-    if cg.is_null() {
-        fatal!("lto_codegen_create failed: {}", plugin.error_message());
-    }
-    if !mllvm_ptrs.is_empty()
-        && let Some(set_dbg) = plugin.codegen_debug_options_array
-    {
-        unsafe { set_dbg(cg, mllvm_ptrs.as_ptr(), mllvm_ptrs.len() as c_int) };
-    }
-    if let (Some(cpu), Some(set_cpu)) = (&ctx.args.lto_cpu, plugin.codegen_set_cpu)
-        && let Ok(c_cpu) = CString::new(cpu.as_str())
-    {
-        unsafe { set_cpu(cg, c_cpu.as_ptr()) };
-    }
-    for m in modules {
-        if unsafe { (plugin.codegen_add_module)(cg, m.handle as *mut c_void) } {
-            fatal!("lto_codegen_add_module failed: {}", plugin.error_message());
-        }
-    }
-    for &name in preserve {
-        if let Ok(c_name) = CString::new(name) {
-            unsafe { (plugin.codegen_add_must_preserve_symbol)(cg, c_name.as_ptr()) };
-        }
-    }
-    if unsafe { (plugin.codegen_optimize)(cg) } {
-        fatal!("lto_codegen_optimize failed: {}", plugin.error_message());
-    }
-    let mut size = 0usize;
-    let ptr = unsafe { (plugin.codegen_compile_optimized)(cg, &raw mut size) };
-    if ptr.is_null() || size == 0 {
-        fatal!("lto_codegen_compile_optimized failed: {}", plugin.error_message());
-    }
-    let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) };
-    let leaked = leak_bytes(slice.to_vec());
-
-    unsafe { (plugin.codegen_dispose)(cg) };
-    vec![(PathBuf::from("lto-merged.obj"), leaked)]
-}
-
-fn thinlto_cache_path<E: Target>(
-    cache_dir: &Path,
-    ctx: &Context<E>,
-    preserve: &[&'static [u8]],
-    cross_refs: &[&'static [u8]],
-) -> PathBuf {
-    let mut h = SipHashTmpl::<2, 4, 128>::new(b"mold-thinlto-v01");
-    let feed = |h: &mut SipHashTmpl<2, 4, 128>, data: &[u8]| {
-        h.update_u64(data.len() as u64);
-        h.update(data);
-    };
-    feed(&mut h, ctx.args.machine.as_bytes());
-    feed(&mut h, ctx.args.lto_cpu.as_deref().unwrap_or("").as_bytes());
-    h.update_u64(ctx.args.mllvm.len() as u64);
-    for opt in &ctx.args.mllvm {
-        feed(&mut h, opt);
-    }
-    let mut p_sorted: Vec<&[u8]> = preserve.to_vec();
-    p_sorted.sort_unstable();
-    h.update_u64(p_sorted.len() as u64);
-    for s in p_sorted {
-        feed(&mut h, s);
-    }
-    let mut c_sorted: Vec<&[u8]> = cross_refs.to_vec();
-    c_sorted.sort_unstable();
-    h.update_u64(c_sorted.len() as u64);
-    for s in c_sorted {
-        feed(&mut h, s);
-    }
-    h.update_u64(ctx.lto_modules.len() as u64);
-    for m in &ctx.lto_modules {
-        feed(&mut h, path_bytes(&m.name));
-        feed(&mut h, m.data);
-    }
-    let mut digest = [0u8; 16];
-    h.finish(&mut digest);
-    let hi = u64::from_le_bytes(digest[..8].try_into().unwrap());
-    let lo = u64::from_le_bytes(digest[8..].try_into().unwrap());
-    cache_dir.join(format!("llvmcache-{hi:016x}{lo:016x}"))
-}
-
-fn read_thinlto_cache(path: &Path) -> Option<Vec<(PathBuf, &'static [u8])>> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < 8 || &bytes[..4] != b"MTHN" {
-        return None;
-    }
-    let count = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
-    let mut off = 8usize;
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let plen = u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?) as usize;
-        off += 4;
-        let pbytes = bytes.get(off..off + plen)?;
-        off += plen;
-        let dlen = u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?) as usize;
-        off += 4;
-        let dbytes = bytes.get(off..off + dlen)?;
-        off += dlen;
-        let path_str = String::from_utf8_lossy(pbytes).into_owned();
-        out.push((PathBuf::from(path_str), leak_bytes(dbytes.to_vec())));
-    }
-    (off == bytes.len()).then_some(out)
-}
-
-fn write_thinlto_cache(
-    path: &Path,
-    objs: &[(PathBuf, &'static [u8])],
-    policy: Option<&ThinLtoCachePolicy>,
-) {
-    let Some(dir) = path.parent() else {
-        return;
-    };
-    if !dir.is_dir()
-        && let Err(e) = std::fs::create_dir_all(dir)
-    {
-        warn!("unable to create ThinLTO cache directory {}: {e}", dir.display());
-        return;
-    }
-    let mut buf = Vec::with_capacity(8 + objs.len() * 64);
-    buf.extend_from_slice(b"MTHN");
-    buf.extend_from_slice(&(objs.len() as u32).to_le_bytes());
-    for (p, data) in objs {
-        let pb = path_bytes(p);
-        buf.extend_from_slice(&(pb.len() as u32).to_le_bytes());
-        buf.extend_from_slice(pb);
-        buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        buf.extend_from_slice(data);
-    }
-    let tmp = dir.join(format!(
-        "{}.tmp.{}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
-    if std::fs::write(&tmp, &buf).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-        let _ = std::fs::remove_file(&tmp);
-    }
-    if let Some(pol) = policy
-        && let Some(max_files) = pol.cache_size_files
-        && let Ok(rd) = std::fs::read_dir(dir)
-    {
-        let mut entries: Vec<_> = rd
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("llvmcache-"))
+        let mut roots: Vec<_> = ctx
+            .files
+            .par_iter()
+            .enumerate()
+            .filter(|(_, f)| f.alive || f.replaced && f.is_lto_input())
+            .flat_map_iter(|(i, f)| {
+                let generated = self.outputs.contains(&i);
+                let ir = f.is_lto_input();
+                f.global_symbols().filter_map(move |(global, kind)| {
+                    if kind.is_definition() {
+                        if generated {
+                            return None;
+                        }
+                        // A regular object's tentative definition may refer
+                        // to an IR definition of the same name.
+                        if !ir && matches!(kind, Kind::Common(_)) {
+                            return keep(global, false);
+                        }
+                        return self.must_preserve(ctx, i, global, kind).then_some((global, true));
+                    }
+                    if f.replaced {
+                        return None;
+                    }
+                    // LLVM sees the IR reference, but not a fallback
+                    // from /alternatename or a local dllimport pointer.
+                    // Let GC diagnose a cycle if a live relocation reaches it.
+                    let id = ctx.try_canonical(global)?;
+                    if ir && id == global && !ctx.symbols[global].name.starts_with(b"__imp_") {
+                        return None;
+                    }
+                    keep(id, generated)
+                })
+            })
             .collect();
-        if entries.len() > max_files as usize {
-            entries.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
-            for old in entries.iter().take(entries.len() - max_files as usize) {
-                let _ = std::fs::remove_file(old.path());
+        error::checkpoint();
+        roots.extend(ctx.resolution_roots().filter_map(|id| keep(ctx.try_canonical(id)?, false)));
+        roots
+    }
+
+    /// Code generation can introduce a call to a runtime function (e.g.
+    /// memset), selecting another library member. If that member needs a
+    /// definition LLVM internalized, compile again with the extra reference.
+    /// Each retry adds a new input or a new symbol to preserve.
+    pub fn run<E: Target>(&mut self, ctx: &mut Context<E>) -> bool {
+        let inputs: Vec<_> =
+            ctx.files.iter().filter(|f| (f.alive || f.replaced) && f.is_lto_input()).collect();
+        if inputs.is_empty() {
+            return false;
+        }
+        let mut changed = inputs.iter().any(|f| f.alive);
+        // As in ELF, mark each symbol once. libLTO treats these names
+        // as a set. Only the order of modules affects symbol selection.
+        for (id, retry) in self.roots(ctx) {
+            let sym = &mut ctx.symbols[id];
+            if !sym.lto_preserved {
+                sym.lto_preserved = true;
+                self.preserve.push(sym.name);
+                changed |= retry;
             }
         }
+        if !changed {
+            return false;
+        }
+
+        let _t = ctx.timer("lto");
+        let objs = compile(&inputs, &self.preserve, &ctx.args, &ctx.symbols)
+            .unwrap_or_else(|e| fatal!("{e}"));
+
+        // Keep the original IR definitions available for late references.
+        // Superseded native outputs no longer participate in resolution.
+        for (i, file) in ctx.files.iter_mut().enumerate() {
+            if file.alive && (file.is_lto_input() || self.outputs.contains(&i)) {
+                file.alive = false;
+                file.replaced = true;
+            }
+        }
+        let first = ctx.files.len();
+        let jobs = objs.into_par_iter().enumerate().map(|(i, obj)| {
+            let name = leak_bytes(format!("lto.{i}.obj").into_bytes());
+            if !matches!(get_file_type(&obj), FileType::Object) {
+                fatal!("{}: LTO did not produce a COFF object", display(name));
+            }
+            (Input { name, archive: None, data: leak_bytes(obj) }, true)
+        });
+        reader::parse_inputs(ctx, jobs);
+
+        // ThinLTO can emit only the first of several tentative
+        // definitions. COFF needs space for the largest one. While
+        // the original symbol resolution is still available, carry
+        // that size over to the generated COMMON.
+        let (inputs, outputs) = ctx.files.split_at_mut(first);
+        outputs.par_iter_mut().filter(|f| f.num_common_symbols != 0).for_each(|file| {
+            for g in &mut file.globals {
+                if let Kind::Common(size) = &mut g.kind
+                    && let Some(def) = ctx.symbols[file.symbols[g.raw as usize]].owner()
+                    && let Kind::Common(prev) = def.kind(inputs)
+                {
+                    *size = (*size).max(prev);
+                }
+            }
+        });
+        self.outputs = first..ctx.files.len();
+        true
     }
 }
 
@@ -953,22 +932,111 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_thinlto_cache_policy() {
-        let pol = parse_cache_policy(
-            "prune_interval=20m:prune_after=168h:cache_size=200%:cache_size_bytes=40g:cache_size_files=100000",
-        )
-        .unwrap();
-        assert_eq!(pol.prune_interval, Some(20 * 60));
-        assert_eq!(pol.prune_after, Some(168 * 3600));
-        assert_eq!(pol.cache_size_pct, Some(100));
-        assert_eq!(pol.cache_size_bytes, Some(40u64 << 30));
-        assert_eq!(pol.cache_size_files, Some(100_000));
+    fn bitcode_wrapper() {
+        let mut buf = Vec::from(WRAPPER);
+        for n in [0u32, 20, 8, 0] {
+            buf.extend(n.to_le_bytes());
+        }
+        buf.extend(BITCODE);
+        buf.extend([0; 16]);
+        assert_eq!(bitcode(&buf), Some(&buf[20..28]));
+        assert!(bitcode(&buf[..27]).is_none());
+        assert!(bitcode(&buf[..18]).is_none());
+        buf[8..12].fill(0xff);
+        assert!(bitcode(&buf).is_none());
+        assert!(parse("bad.bc", BITCODE).is_err());
+    }
 
-        let disabled = parse_cache_policy("prune_interval=-1s:cache_size_bytes=512M").unwrap();
-        assert_eq!(disabled.prune_interval, Some(-1));
-        assert_eq!(disabled.cache_size_bytes, Some(512u64 << 20));
+    #[test]
+    fn targets() {
+        assert!(check_target(b"x86_64-pc-windows-msvc19.41.0").is_ok());
+        assert!(check_target(b"aarch64-pc-windows-msvc").is_err());
+        assert!(check_target(b"x86_64-unknown-linux-gnu").is_err());
+    }
 
-        assert!(parse_cache_policy("cache_size=50").is_err());
-        assert!(parse_cache_policy("unknown_key=1").is_err());
+    /// Two small tables in the canonical encoding. Put the blob size in
+    /// two VBR6 groups for the symbol table and one for the string table.
+    fn sample(version: u32) -> Vec<u8> {
+        let mut buf = Vec::from(BITCODE);
+        // A 76-byte header, seven 24-byte symbols and one uncommon record.
+        buf.extend(0x0c65u32.to_le_bytes());
+        let (words, size) = if version == 3 { (70u32, 0x2c) } else { (71, 0x30) };
+        buf.extend(words.to_le_bytes());
+        buf.extend([0x12, 0x03, 0x94, size, 2, 0, 0, 0]);
+        let mut hdr = [0u32; 19];
+        hdr[0] = version;
+        hdr[1..3].copy_from_slice(&[29, 2]);
+        hdr[7..9].copy_from_slice(&[76, 7]);
+        hdr[9..11].copy_from_slice(&[244, 1]);
+        hdr[11..13].copy_from_slice(&[0, 14]);
+        hdr[15..17].copy_from_slice(&[14, 10]);
+        for field in hdr {
+            buf.extend(field.to_le_bytes());
+        }
+        for (i, flags) in [0x400u32, 0x410, 0x424, 0x408, 0x418, 0, 0xc00].into_iter().enumerate() {
+            for field in [24 + i as u32, 1, 0, 0, u32::MAX, flags] {
+                buf.extend(field.to_le_bytes());
+            }
+        }
+        buf.extend(17u32.to_le_bytes());
+        buf.resize(12 + words as usize * 4, 0);
+        buf.extend(0x0c5du32.to_le_bytes());
+        buf.extend(10u32.to_le_bytes());
+        buf.extend([0x12, 0x03, 0x94, 31]);
+        buf.extend(b"x86_64-windows/include:aabcde23");
+        buf.extend([0; 5]);
+        buf
+    }
+
+    #[test]
+    fn symbols_and_directives() {
+        for version in [3, 4] {
+            let data = sample(version).leak();
+            assert_eq!(producer_version(data), Some(23));
+            let (target, module) = read_symtab(data).unwrap();
+            assert_eq!(target, b"x86_64-windows");
+            assert_eq!(module.directives, b"/include:a");
+            assert_eq!(module.symbols.len(), 5);
+            let kinds = [
+                Kind::Bitcode,
+                Kind::WeakBitcode,
+                Kind::Common(17),
+                Kind::Undefined,
+                Kind::Optional,
+            ];
+            for (i, sym) in module.symbols.iter().enumerate() {
+                assert_eq!(sym.kind, kinds[i]);
+                assert_eq!(sym.name, [b'a' + i as u8]);
+            }
+        }
+    }
+
+    #[test]
+    fn bitcode_comdats() {
+        // Give both a regular and a weak definition a COMDAT index.
+        for version in [3, 4] {
+            let mut data = sample(version);
+            let first_symbol = 20 + 76;
+            data[first_symbol + 16..first_symbol + 20].fill(0);
+            data[first_symbol + 40..first_symbol + 44].fill(0);
+            data[first_symbol + 20] |= 1 << 6; // FB_indirect
+            let (_, module) = read_symtab(data.leak()).unwrap();
+            assert_eq!(module.symbols[0].kind, Kind::ComdatBitcode { alias: true });
+            assert_eq!(module.symbols[1].kind, Kind::ComdatBitcode { alias: false });
+        }
+    }
+
+    #[test]
+    fn invalid_tables() {
+        assert!(read_symtab(sample(5).leak()).is_none());
+        let data = sample(3).leak();
+        for end in 0..data.len() {
+            assert!(read_symtab(&data[..end]).is_none());
+        }
+        for offset in [8, 20 + 28, 20 + 32, 20 + 36, 20 + 40, 20 + 60, 20 + 76] {
+            let mut buf = sample(3);
+            buf[offset..offset + 4].fill(0xff);
+            assert!(read_symtab(buf.leak()).is_none());
+        }
     }
 }

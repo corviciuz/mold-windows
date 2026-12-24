@@ -1,83 +1,88 @@
-//! Target descriptions for PE/COFF.
+//! Architecture-specific operations used by the COFF linker.
 
+use crate::context::Context;
 pub use crate::arm64::Arm64;
 pub use crate::i386::I386;
 pub use crate::x86_64::X86_64;
 
-pub trait Target: Copy + Default + Send + Sync + 'static {
+/// A resolved address. Section indices are one-based. An absolute
+/// symbol has section zero and its value in rva.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Address {
+    pub rva: u32,
+    pub section: u16,
+    pub offset: u32,
+}
+
+impl Address {
+    pub fn absolute(value: u32) -> Self {
+        Self { rva: value, section: 0, offset: value }
+    }
+
+    // Absolute symbols and __ImageBase both lie outside the output
+    // sections. Only the latter moves when the loader rebases the image.
+    pub fn has_section(self) -> bool {
+        !matches!(self.section, 0 | u16::MAX)
+    }
+
+    pub fn plus(self, n: u32) -> Self {
+        Self { rva: self.rva.wrapping_add(n), offset: self.offset.wrapping_add(n), ..self }
+    }
+}
+
+pub trait Target: Copy + Send + Sync + 'static {
     const NAME: &'static str;
     const MACHINE: u16;
     const IS_64: bool;
-    const PAGE_SIZE: u64;
-    const DEFAULT_IMAGE_BASE: u64;
-    const DEFAULT_DLL_IMAGE_BASE: u64;
+    const POINTER_SIZE: u32 = if Self::IS_64 { 8 } else { 4 };
+    const DEFAULT_IMAGE_BASE: u64 = if Self::IS_64 { 0x1_4000_0000 } else { 0x0040_0000 };
+    const DEFAULT_DLL_IMAGE_BASE: u64 = if Self::IS_64 { 0x1_8000_0000 } else { 0x1000_0000 };
+    const SECTION_RELOCATION: u16;
     const IMPORT_THUNK_SIZE: u32;
-    const IMPORT_THUNK_RELOC_OFFSET: Option<u32>;
-    const PDATA_ENTRY_SIZE: usize;
     const DELAY_THUNK_SIZE: u32;
-    const DELAY_TAIL_MERGE_SIZE: u32;
-    const DELAY_UNWIND: &'static [u8] = &[];
-    const RANGE_THUNK_SIZE: u32;
+    const DELAY_STUB_SIZE: u32;
+    const DELAY_UNWIND: &'static [u8];
+    const RUNTIME_FUNCTION_SIZE: usize;
+    const RANGE_THUNK_SIZE: u32 = 0;
+    const CV_MACHINE: u16;
+    const PADDING: u8;
 
-    /// Returns byte slice width read/written for `reloc_type`.
-    fn reloc_width(reloc_type: u16) -> usize;
+    fn write_import_thunk(buf: &mut [u8], thunk_rva: u32, iat_rva: u32);
+    fn write_import_thunk_full(buf: &mut [u8], thunk_rva: u32, iat_rva: u32, _image_base: u64) {
+        Self::write_import_thunk(buf, thunk_rva, iat_rva);
+    }
 
-    /// Returns `Some(IMAGE_REL_BASED_*)` if `reloc_type` requires a `.reloc` entry for non-absolute targets.
-    fn base_reloc_type(reloc_type: u16) -> Option<u16>;
+    // On the first call, a function thunk jumps to its DLL's tail thunk,
+    // which jumps to the one shared stub that calls __delayLoadHelper2.
+    fn write_delay_thunk(buf: &mut [u8], rva: u32, slot: u32, tail: u32);
+    fn write_delay_thunk_full(buf: &mut [u8], rva: u32, slot: u32, tail: u32, _image_base: u64) {
+        Self::write_delay_thunk(buf, rva, slot, tail);
+    }
+    fn write_delay_tail(buf: &mut [u8], rva: u32, desc: u32, stub: u32);
+    fn write_delay_tail_full(buf: &mut [u8], rva: u32, desc: u32, stub: u32, _image_base: u64) {
+        Self::write_delay_tail(buf, rva, desc, stub);
+    }
+    fn write_delay_stub(buf: &mut [u8], rva: u32, helper: u32);
+    fn write_delay_pdata(buf: &mut [u8], start: u32, unwind: u32);
+    fn sort_pdata(buf: &mut [u8]);
 
-    /// Returns `true` for relocations that can target an ARM64 range-extension thunk when out of range.
-    fn is_range_extensible_reloc(_reloc_type: u16) -> bool {
+    fn delay_thunk_relocs() -> &'static [u32] {
+        &[]
+    }
+    fn delay_tail_relocs() -> &'static [u32] {
+        &[]
+    }
+    fn is_range_extensible_reloc(_ty: u16) -> bool {
         false
     }
+    fn write_range_thunk(_buf: &mut [u8], _thunk_rva: u32, _target_rva: u32) {}
 
-    /// Applies a single COFF relocation at `loc` (within the output section buffer).
-    fn apply_reloc(
-        reloc_type: u16,
-        loc: &mut [u8],
-        p_va: u64,
-        s_va: u64,
-        s_sec_va: u64,
-        s_sec_idx: u16,
-        image_base: u64,
-    ) -> Result<(), String>;
-
-    /// Writes a direct-call import thunk jumping through the IAT slot at `iat_va`.
-    fn write_import_thunk(buf: &mut [u8], thunk_va: u64, iat_va: u64);
-
-    /// Writes a per-import delay-load thunk loading `iat_va` and jumping to `tail_merge_va`.
-    fn write_delay_thunk(buf: &mut [u8], thunk_va: u64, iat_va: u64, tail_merge_va: u64);
-
-    /// Writes a per-DLL `__tailMerge` stub invoking `__delayLoadHelper2(desc_va, ...)`.
-    fn write_delay_tail_merge(buf: &mut [u8], stub_va: u64, desc_va: u64, helper_va: u64);
-
-    /// Writes a `RUNTIME_FUNCTION` entry covering one `__tailMerge` stub at `stub_rva`.
-    fn write_delay_pdata(_buf: &mut [u8], _stub_rva: u32, _unwind_rva: u32) {}
-
-    /// Returns optional base-reloc offsets (relative to thunk/stub start) for non-64-bit targets.
-    fn delay_thunk_relocs(_thunk_rva: u32) -> &'static [u32] {
-        &[]
-    }
-
-    fn delay_tail_merge_relocs(_stub_rva: u32) -> &'static [u32] {
-        &[]
-    }
-
-    /// Writes an absolute branch range-extension thunk targeting `target_va`.
-    fn write_range_thunk(_buf: &mut [u8], _thunk_va: u64, _target_va: u64) {}
-}
-
-/// Canonicalizes a `/MACHINE:` value or target name to mold's internal target name.
-pub fn canonical_name(name: &str) -> Option<&'static str> {
-    if name.eq_ignore_ascii_case("x64")
-        || name.eq_ignore_ascii_case("amd64")
-        || name.eq_ignore_ascii_case("x86_64")
-    {
-        Some("x86_64")
-    } else if name.eq_ignore_ascii_case("arm64") || name.eq_ignore_ascii_case("aarch64") {
-        Some("arm64")
-    } else if name.eq_ignore_ascii_case("x86") || name.eq_ignore_ascii_case("i386") {
-        Some("i386")
-    } else {
-        None
-    }
+    fn base_reloc(ty: u16) -> Option<u16>;
+    fn relocate(
+        ctx: &Context<Self>,
+        buf: &mut [u8],
+        ty: u16,
+        target: Address,
+        place: Address,
+    ) -> Result<(), &'static str>;
 }

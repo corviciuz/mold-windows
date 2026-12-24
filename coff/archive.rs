@@ -1,340 +1,312 @@
-//! Static `.lib` / `.a` archive parser for PE/COFF.
-//!
-//! Reads COFF 2nd linker members (LE) when available, falling back to 1st linker
-//! members (BE), plus `//` longnames.
+//! COFF static libraries and GNU thin archives. A thin member keeps its
+//! original size in the header but has no body. The linker opens it by
+//! name relative to the archive, so even short names go in the name table.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
-use crate::fxhash::{FxHashMap, FxHashSet};
+use hashbrown::{HashMap, HashSet};
+use mold_common::mem::leak_bytes;
+use mold_common::output_file::{OutputFile, split_at_offsets};
+use mold_common::path::clean_path;
+use rayon::prelude::*;
 
-use mold_common::bytes::cstr_at;
-use mold_common::endian::{read_ub32, read_ul16, read_ul32};
-use mold_common::fatal;
-use mold_common::mapped_file::MappedFile;
+use crate::cmdline::Args;
+use crate::coff::*;
+use crate::input_files::Input;
+use crate::{lto, reader, repro};
 
-const AR_MAGIC: &[u8] = b"!<arch>\n";
-const AR_THIN_MAGIC: &[u8] = b"!<thin>\n";
-const HEADER_SIZE: usize = 60;
+pub fn write(args: &Args, thin: bool) -> Result<(), String> {
+    let files: Vec<_> = args.inputs.par_iter().map(|p| reader::open(args, p, false)).collect();
 
-#[derive(Debug)]
-pub struct ArchiveMemberHeader<'a> {
-    pub raw_name: &'a [u8],
-    pub size: usize,
-}
-
-impl<'a> ArchiveMemberHeader<'a> {
-    pub fn parse(data: &'a [u8]) -> Option<Self> {
-        let hdr = data.get(..HEADER_SIZE)?;
-        if &hdr[58..60] != b"`\n" {
-            return None;
+    // lib.exe ignores repeated command-line paths but keeps all the
+    // members of an input library, even if their names coincide.
+    let mut seen = HashSet::new();
+    let mut members = Vec::new();
+    for &file in &files {
+        if !seen.insert(file.name) {
+            continue;
         }
-        let size = parse_decimal(&hdr[48..58]);
-        Some(Self { raw_name: &hdr[..16], size })
+        match get_file_type(file.data) {
+            FileType::Archive if thin => {
+                return Err(format!("{file}: cannot reference embedded objects in a thin archive"));
+            }
+            FileType::Archive | FileType::ThinArchive => {
+                members.par_extend(file.members());
+            }
+            _ => members.push(file),
+        }
     }
+
+    let output = if args.output.as_os_str().is_empty() {
+        let first = members.first().ok_or("cannot infer output name for an empty archive")?;
+        first.path().with_extension("lib")
+    } else {
+        args.output.clone()
+    };
+    repro::start(args, &output, files.iter().copied());
+
+    // MSVC stores members in reverse command-line order. When several
+    // objects define the same symbol, the first one stored wins.
+    members.reverse();
+    let symbols: Vec<_> = members
+        .par_iter()
+        .map(|file| symbols(file).map_err(|err| format!("{file}: {err}")))
+        .collect::<Result<_, _>>()?;
+
+    let mut names = Vec::new();
+    if thin {
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        let dir = clean_path(&cwd.join(&output));
+        let dir = dir.parent().ok_or("invalid output path")?;
+        for file in &members {
+            names.push(relative_path(&cwd, dir, file.path()));
+        }
+    }
+
+    let mut index = Index::new(thin, members.len());
+    let mut defined = HashSet::new();
+    let mut headers = Vec::with_capacity(members.len());
+    for (i, file) in members.iter().enumerate() {
+        let name: &[u8] = if thin { &names[i] } else { file.name };
+        if file.data.len() as u64 > 9_999_999_999 {
+            return Err(format!("{file}: archive member is too large"));
+        }
+        headers.push(index.add(name, file.data.len()));
+        for &sym in &symbols[i] {
+            if !index.coff || defined.insert(sym) {
+                index.symbol(b"", sym);
+            }
+        }
+    }
+
+    let head = index.finish()?;
+    let mut out = OutputFile::open(&output, head.len() as u64 + index.size, 0o666, false, true);
+    let (buf, body) = out.buf().split_at_mut(head.len());
+    buf.copy_from_slice(&head);
+    split_at_offsets(body, &index.offsets).into_par_iter().zip(headers).zip(members).for_each(
+        |((buf, header), file)| {
+            let (buf, data) = buf.split_at_mut(60);
+            buf.copy_from_slice(&header);
+            if !thin {
+                data[..file.data.len()].copy_from_slice(file.data);
+                if data.len() != file.data.len() {
+                    data[file.data.len()] = b'\n';
+                }
+            }
+        },
+    );
+    out.close();
+    Ok(())
 }
 
-fn parse_decimal(bytes: &[u8]) -> usize {
-    bytes
-        .iter()
-        .skip_while(|b| b.is_ascii_whitespace())
-        .take_while(|b| b.is_ascii_digit())
-        .fold(0, |acc, &b| acc.saturating_mul(10).saturating_add((b - b'0') as usize))
+// Keep absolute paths absolute. Rebase relative paths without requiring
+// the output file to exist yet or resolving symbolic links.
+fn relative_path(cwd: &Path, dir: &Path, path: &Path) -> Vec<u8> {
+    let mut target = clean_path(&cwd.join(path));
+    if path.is_relative() {
+        let common = dir.components().zip(target.components()).take_while(|(a, b)| a == b).count();
+        if common > 0 {
+            let mut rel = PathBuf::new();
+            for _ in dir.components().skip(common) {
+                rel.push("..");
+            }
+            rel.extend(target.components().skip(common));
+            target = rel;
+        }
+    }
+    let mut name = target.into_os_string().into_encoded_bytes();
+    if cfg!(windows) {
+        for c in &mut name {
+            if *c == b'\\' {
+                *c = b'/';
+            }
+        }
+    }
+    name
 }
 
-pub struct ArchiveFile {
-    pub mf: &'static MappedFile,
-    pub is_thin: bool,
-    /// Map from exported symbol name to the byte offset of the member header inside `mf`.
-    pub sym_to_offset: FxHashMap<&'static [u8], usize>,
-    pub longnames: &'static [u8],
-    pub loaded_offsets: FxHashSet<usize>,
-    pub first_member_offset: usize,
+fn symbols(file: &Input) -> Result<Vec<&'static [u8]>, String> {
+    let data = file.data;
+    let mut names = Vec::new();
+    let machine = match get_file_type(data) {
+        FileType::Object => {
+            let obj = CoffObject::parse_headers(data)?;
+            for (i, sym) in obj.symbols.iter() {
+                sym.check_aux(i)?;
+                // A common symbol has no section but its value is the
+                // allocation size. Weak aliases also define a name.
+                if sym.storage_class() == IMAGE_SYM_CLASS_EXTERNAL {
+                    let sec = sym.section_number();
+                    if sec > 0 || sec == IMAGE_SYM_ABSOLUTE || (sec == 0 && sym.value() != 0) {
+                        names.push(sym.name()?);
+                    }
+                } else if sym
+                    .weak_external()
+                    .is_some_and(|w| w.characteristics == IMAGE_WEAK_EXTERN_SEARCH_ALIAS)
+                {
+                    names.push(sym.name()?);
+                }
+            }
+            obj.machine
+        }
+        FileType::Import => {
+            let imp = ImportObject::parse(data)?;
+            names.push(leak_bytes([b"__imp_".as_slice(), imp.name].concat()));
+            if imp.ty != IMPORT_DATA {
+                names.push(imp.name);
+            }
+            imp.machine
+        }
+        FileType::Bitcode => {
+            let module = lto::parse(&file.to_string(), data)?;
+            for sym in module.symbols {
+                if sym.kind.is_definition() {
+                    names.push(sym.name);
+                }
+            }
+            return Ok(names);
+        }
+        FileType::Resource => return Ok(names),
+        _ => return Err("expected a COFF object, LLVM bitcode or a resource file".into()),
+    };
+    // CRT libraries include machine-independent alias objects.
+    if machine != IMAGE_FILE_MACHINE_AMD64 && machine != IMAGE_FILE_MACHINE_UNKNOWN {
+        return Err(format!("incompatible machine type {machine:#x}, expected x64"));
+    }
+    Ok(names)
 }
 
-impl ArchiveFile {
-    pub fn parse(mf: &'static MappedFile) -> Self {
-        let data = mf.data();
-        let is_thin = if data.starts_with(AR_THIN_MAGIC) {
-            true
-        } else if data.starts_with(AR_MAGIC) {
-            false
+// Static libraries and import libraries use the same index. All member
+// offsets are relative to the end of the index until we know its size.
+#[derive(Default)]
+pub struct Index<'a> {
+    thin: bool,
+    coff: bool,
+    size: u64,
+    offsets: Vec<u64>,
+    names: HashMap<&'a [u8], usize>,
+    longnames: Vec<u8>,
+    // sym_members[i] identifies the member defining the i-th name in strings.
+    sym_members: Vec<usize>,
+    strings: Vec<u8>,
+}
+
+impl<'a> Index<'a> {
+    pub fn new(thin: bool, count: usize) -> Self {
+        // The second COFF linker member has 16-bit member indices. Use
+        // GNU format when these would overflow, as for a thin archive.
+        Self { thin, coff: !thin && count < u16::MAX as usize, ..Default::default() }
+    }
+
+    pub fn add(&mut self, name: &'a [u8], size: usize) -> [u8; 60] {
+        self.offsets.push(self.size);
+        self.size += 60;
+        if !self.thin {
+            self.size += (size as u64).next_multiple_of(2);
+        }
+
+        if self.thin || name.len() >= 16 || name.contains(&b'/') {
+            let offset = self.names.entry(name).or_insert_with(|| {
+                let offset = self.longnames.len();
+                self.longnames.extend_from_slice(name);
+                self.longnames.extend_from_slice(if self.coff { b"\0" } else { b"/\n" });
+                offset
+            });
+            member_header(format!("/{offset}").as_bytes(), size)
         } else {
-            fatal!("{}: not a valid COFF archive", mf.name.display());
-        };
-
-        let mut pos = AR_MAGIC.len();
-        let mut first_linker_member: Option<&'static [u8]> = None;
-        let mut second_linker_member: Option<&'static [u8]> = None;
-        let mut ec_symbols_member: Option<&'static [u8]> = None;
-        let mut sym64_member: Option<&'static [u8]> = None;
-        let mut longnames: &'static [u8] = &[];
-
-        while pos + HEADER_SIZE <= data.len() {
-            if pos % 2 != 0 {
-                pos += 1;
-            }
-            if pos + HEADER_SIZE > data.len() {
-                break;
-            }
-            let Some(hdr) = ArchiveMemberHeader::parse(&data[pos..]) else {
-                fatal!("{}: corrupt archive member header at offset 0x{pos:x}", mf.name.display());
-            };
-            let body_start = pos + HEADER_SIZE;
-            let body_end = body_start.saturating_add(hdr.size).min(data.len());
-            let body = &data[body_start..body_end];
-
-            if hdr.raw_name.starts_with(b"/ ") {
-                if first_linker_member.is_none() {
-                    first_linker_member = Some(body);
-                } else if second_linker_member.is_none() {
-                    second_linker_member = Some(body);
-                }
-            } else if hdr.raw_name.starts_with(b"/SYM64/") {
-                if sym64_member.is_none() {
-                    sym64_member = Some(body);
-                }
-            } else if hdr.raw_name.starts_with(b"// ") {
-                longnames = body;
-            } else if hdr.raw_name.starts_with(b"/<ECSYMBOLS>/") {
-                ec_symbols_member = Some(body);
-            } else if hdr.raw_name.starts_with(b"/<") {
-                // Skip other special metadata members.
-            } else {
-                break;
-            }
-
-            pos = body_end;
-        }
-
-        let mut sym_to_offset = FxHashMap::default();
-        if let Some(sec) = second_linker_member {
-            parse_second_linker_member(mf, sec, &mut sym_to_offset);
-            if let Some(ec) = ec_symbols_member {
-                parse_ec_symbols_member(sec, ec, &mut sym_to_offset);
-            }
-        } else if let Some(sym64) = sym64_member {
-            parse_sym64_member(mf, sym64, &mut sym_to_offset);
-        } else if let Some(first) = first_linker_member {
-            parse_first_linker_member(mf, first, &mut sym_to_offset);
-        }
-
-        Self {
-            mf,
-            is_thin,
-            sym_to_offset,
-            longnames,
-            loaded_offsets: FxHashSet::default(),
-            first_member_offset: pos,
+            let mut header = member_header(name, size);
+            header[name.len()] = b'/';
+            header
         }
     }
 
-    pub fn member_offsets(&self) -> Vec<(usize, &'static [u8])> {
-        let data = self.mf.data();
-        let mut pos = self.first_member_offset;
-        let mut out = Vec::new();
-        while pos + HEADER_SIZE <= data.len() {
-            if !self.is_thin && pos % 2 != 0 {
-                pos += 1;
-            }
-            if pos + HEADER_SIZE > data.len() {
-                break;
-            }
-            let Some(hdr) = ArchiveMemberHeader::parse(&data[pos..]) else {
-                break;
-            };
-            let body_start = pos + HEADER_SIZE;
-            let body_end = if self.is_thin {
-                body_start
-            } else {
-                body_start.saturating_add(hdr.size).min(data.len())
-            };
-            if !hdr.raw_name.starts_with(b"/ ")
-                && !hdr.raw_name.starts_with(b"// ")
-                && !hdr.raw_name.starts_with(b"/SYM64/")
-                && !hdr.raw_name.starts_with(b"/<")
-            {
-                let name = resolve_member_name(hdr.raw_name, self.longnames);
-                out.push((pos, name));
-            }
-            pos = body_end;
-        }
-        out
+    pub fn symbol(&mut self, prefix: &[u8], name: &[u8]) {
+        self.sym_members.push(self.offsets.len() - 1);
+        self.strings.extend_from_slice(prefix);
+        self.strings.extend_from_slice(name);
+        self.strings.push(0);
     }
 
-    pub fn lookup(&self, sym: &[u8]) -> Option<usize> {
-        self.sym_to_offset.get(sym).copied()
-    }
-
-    pub fn read_member(&self, offset: usize) -> Option<(PathBuf, &'static [u8])> {
-        let data = self.mf.data();
-        let hdr = ArchiveMemberHeader::parse(data.get(offset..)?)?;
-        let member_name = resolve_member_name(hdr.raw_name, self.longnames);
-        if self.is_thin {
-            let rel = PathBuf::from(mold_common::bytes::os_str(member_name));
-            let resolved = if rel.is_absolute() {
-                crate::repro::rooted(&rel).unwrap_or(rel)
-            } else if let Some(dir) = self.mf.name.parent() {
-                dir.join(rel)
-            } else {
-                rel
-            };
-            let mf = MappedFile::must_open(&resolved);
-            crate::repro::record(&resolved, mf.data());
-            return Some((resolved, mf.data()));
+    // The first linker member lists archive offsets and symbol names in
+    // member order, in big endian. The second uses little-endian indices
+    // into an offset array, in lexicographic order for binary search.
+    pub fn finish(&self) -> Result<Vec<u8>, String> {
+        let n = self.sym_members.len();
+        let m = self.offsets.len();
+        let strings = self.strings.len();
+        let first = (4 + n * 4 + strings).next_multiple_of(2);
+        let second = (8 + m * 4 + n * 2 + strings).next_multiple_of(2);
+        let mut size = 8 + 60 + first;
+        if self.coff {
+            size += 60 + second;
         }
-        let body_start = offset + HEADER_SIZE;
-        let body_end = body_start.saturating_add(hdr.size).min(data.len());
-        let body = &data[body_start..body_end];
-        let mut full = self.mf.name.as_os_str().to_os_string();
-        full.push("(");
-        full.push(mold_common::bytes::os_str(member_name));
-        full.push(")");
-        Some((PathBuf::from(full), body))
+        if !self.longnames.is_empty() {
+            size += 60 + self.longnames.len().next_multiple_of(2);
+        }
+        if size as u64 + self.size > u32::MAX as u64 {
+            return Err("archive is too large".into());
+        }
+
+        let offset = |i: usize| (size as u64 + self.offsets[i]) as u32;
+        let mut buf = Vec::with_capacity(size);
+        buf.extend_from_slice(if self.thin { b"!<thin>\n" } else { b"!<arch>\n" });
+        buf.extend_from_slice(&member_header(b"/", first));
+        buf.extend_from_slice(&(n as u32).to_be_bytes());
+        for &i in &self.sym_members {
+            buf.extend_from_slice(&offset(i).to_be_bytes());
+        }
+        buf.extend_from_slice(&self.strings);
+        if !buf.len().is_multiple_of(2) {
+            buf.push(0);
+        }
+
+        if self.coff {
+            let mut symbols: Vec<_> =
+                self.strings.split(|&c| c == 0).zip(self.sym_members.iter().copied()).collect();
+            symbols.par_sort_unstable();
+            buf.extend_from_slice(&member_header(b"/", second));
+            buf.extend_from_slice(&(m as u32).to_le_bytes());
+            for i in 0..m {
+                buf.extend_from_slice(&offset(i).to_le_bytes());
+            }
+            buf.extend_from_slice(&(n as u32).to_le_bytes());
+            for &(_, i) in &symbols {
+                buf.extend_from_slice(&((i + 1) as u16).to_le_bytes());
+            }
+            for (name, _) in symbols {
+                buf.extend_from_slice(name);
+                buf.push(0);
+            }
+            if !buf.len().is_multiple_of(2) {
+                buf.push(0);
+            }
+        }
+        if !self.longnames.is_empty() {
+            let len = self.longnames.len().next_multiple_of(2);
+            buf.extend_from_slice(&member_header(b"//", len));
+            buf.extend_from_slice(&self.longnames);
+            if !buf.len().is_multiple_of(2) {
+                buf.push(b'\n');
+            }
+        }
+        debug_assert_eq!(buf.len(), size);
+        Ok(buf)
     }
 }
 
-fn resolve_member_name<'a>(raw: &'a [u8], longnames: &'a [u8]) -> &'a [u8] {
-    if let Some(rest) = raw.strip_prefix(b"/") {
-        let off = parse_decimal(rest);
-        let slice = longnames.get(off..).unwrap_or(&[]);
-        // Thin/GNU longnames may contain `/` path separators and end with `/\n` (or `\0` in COFF).
-        let mut end = slice.len();
-        for (i, &b) in slice.iter().enumerate() {
-            if b == 0 || b == b'\n' || (b == b'/' && matches!(slice.get(i + 1), None | Some(&b'\n')))
-            {
-                end = i;
-                break;
-            }
+fn member_header(name: &[u8], size: usize) -> [u8; 60] {
+    let mut header = [b' '; 60];
+    header[..name.len()].copy_from_slice(name);
+    // The name table omits all metadata. The other members have a
+    // deterministic timestamp, owner and mode, as in llvm-lib.
+    if name != b"//" {
+        for i in [16, 28, 34] {
+            header[i] = b'0';
         }
-        return &slice[..end];
+        header[40..43].copy_from_slice(if name == b"/" { b"0  " } else { b"644" });
     }
-    let end = raw.iter().position(|&b| b == b'/').unwrap_or(raw.len());
-    raw[..end].trim_ascii_end()
-}
-
-fn parse_sym64_member(
-    mf: &MappedFile,
-    data: &'static [u8],
-    out: &mut FxHashMap<&'static [u8], usize>,
-) {
-    if data.len() < 8 {
-        return;
-    }
-    let nsyms = u64::from_be_bytes(data[..8].try_into().unwrap()) as usize;
-    let offsets_end = 8usize.saturating_add(nsyms.saturating_mul(8));
-    if offsets_end > data.len() {
-        fatal!("{}: truncated /SYM64/ archive member", mf.name.display());
-    }
-    out.reserve(nsyms);
-    let mut str_off = offsets_end;
-    for i in 0..nsyms {
-        let off_start = 8 + i * 8;
-        let member_off =
-            u64::from_be_bytes(data[off_start..off_start + 8].try_into().unwrap()) as usize;
-        if str_off >= data.len() {
-            break;
-        }
-        let name = cstr_at(data, str_off);
-        str_off += name.len() + 1;
-        out.entry(name).or_insert(member_off);
-    }
-}
-
-fn parse_first_linker_member(
-    mf: &MappedFile,
-    data: &'static [u8],
-    out: &mut FxHashMap<&'static [u8], usize>,
-) {
-    if data.len() < 4 {
-        return;
-    }
-    let nsyms = read_ub32(data) as usize;
-    let offsets_end = 4usize.saturating_add(nsyms.saturating_mul(4));
-    if offsets_end > data.len() {
-        fatal!("{}: truncated 1st archive linker member", mf.name.display());
-    }
-    out.reserve(nsyms);
-    let mut str_off = offsets_end;
-    for i in 0..nsyms {
-        let member_off = read_ub32(&data[4 + i * 4..]) as usize;
-        if str_off >= data.len() {
-            break;
-        }
-        let name = cstr_at(data, str_off);
-        str_off += name.len() + 1;
-        out.entry(name).or_insert(member_off);
-    }
-}
-
-fn parse_second_linker_member(
-    mf: &MappedFile,
-    data: &'static [u8],
-    out: &mut FxHashMap<&'static [u8], usize>,
-) {
-    if data.len() < 8 {
-        return;
-    }
-    let nmembers = read_ul32(data) as usize;
-    let offsets_start: usize = 4;
-    let offsets_end = offsets_start.saturating_add(nmembers.saturating_mul(4));
-    if offsets_end + 4 > data.len() {
-        fatal!("{}: truncated 2nd archive linker member", mf.name.display());
-    }
-    let nsyms = read_ul32(&data[offsets_end..]) as usize;
-    let indices_start = offsets_end + 4;
-    let indices_end = indices_start.saturating_add(nsyms.saturating_mul(2));
-    if indices_end > data.len() {
-        fatal!("{}: truncated 2nd archive symbol index table", mf.name.display());
-    }
-    out.reserve(nsyms);
-    let mut str_off = indices_end;
-    for i in 0..nsyms {
-        let member_idx_1 = read_ul16(&data[indices_start + i * 2..]) as usize;
-        if str_off >= data.len() {
-            break;
-        }
-        let name = cstr_at(data, str_off);
-        str_off += name.len() + 1;
-        if let Some(member_idx) = member_idx_1.checked_sub(1)
-            && member_idx < nmembers
-        {
-            let member_off = read_ul32(&data[offsets_start + member_idx * 4..]) as usize;
-            out.entry(name).or_insert(member_off);
-        }
-    }
-}
-
-fn parse_ec_symbols_member(
-    second_member: &'static [u8],
-    ec_data: &'static [u8],
-    out: &mut FxHashMap<&'static [u8], usize>,
-) {
-    if second_member.len() < 4 || ec_data.len() < 4 {
-        return;
-    }
-    let nmembers = read_ul32(second_member) as usize;
-    let offsets_end = 4usize.saturating_add(nmembers.saturating_mul(4));
-    if offsets_end > second_member.len() {
-        return;
-    }
-    let nsyms = read_ul32(ec_data) as usize;
-    let indices_end = 4usize.saturating_add(nsyms.saturating_mul(2));
-    if indices_end > ec_data.len() {
-        return;
-    }
-    let mut str_off = indices_end;
-    for i in 0..nsyms {
-        let member_idx_1 = read_ul16(&ec_data[4 + i * 2..]) as usize;
-        if str_off >= ec_data.len() {
-            break;
-        }
-        let name = cstr_at(ec_data, str_off);
-        str_off += name.len() + 1;
-        if let Some(member_idx) = member_idx_1.checked_sub(1)
-            && member_idx < nmembers
-        {
-            let member_off = read_ul32(&second_member[4 + member_idx * 4..]) as usize;
-            out.entry(name).or_insert(member_off);
-        }
-    }
+    write!(&mut header[48..58], "{size}").unwrap();
+    header[58..].copy_from_slice(b"`\n");
+    header
 }

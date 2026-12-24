@@ -1,673 +1,422 @@
-//! PE/COFF input files: COFF objects, BigObj objects, and short import libraries.
+//! Input files. Reading a symbol table and extracting a member are
+//! distinct steps. We can read all the symbol tables in parallel, even
+//! for a link in which very few archive members are ultimately used.
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::path::Path;
+use std::{fmt, io};
 
-use mold_common::bytes::{cstr_at, split_once};
-use mold_common::endian::read_ul32;
+use mold_common::archive_file;
+use mold_common::bytes::{display, os_str, split_once};
 use mold_common::fatal;
+use mold_common::mapped_file::read_contents;
+use mold_common::mem::leak_bytes;
+use mold_common::symbol_map::Bins;
+use rayon::prelude::*;
 
-use crate::pe::*;
-use crate::symbol::SymbolId;
+use crate::arch::Target;
+use crate::cmdline::Args;
+use crate::coff::*;
+use crate::input_sections::{InputSection, SectionMap};
+use crate::symbol::{Definition, Global, Kind, NamedSymbol, SymbolId};
+use crate::{lto, repro};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileKind {
-    Archive,
-    CoffObj,
-    BigObj,
-    ImportObj,
-    Res,
-    MsvcGlLtcg,
-    LlvmBitcode,
-    Unknown,
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct FileId(pub u32);
+
+impl FileId {
+    #[inline]
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
 }
 
-#[inline]
-pub fn is_llvm_bitcode(data: &[u8]) -> bool {
-    data.starts_with(b"BC\xc0\xde") || data.starts_with(&[0xDE, 0xC0, 0x17, 0x0B])
+/// Split a file-indexed table into disjoint entries for selected objects.
+/// The IDs are in increasing order, so a single iterator can supply
+/// the mutable references without visiting the intervening entries.
+/// As with ELF's FileList, give Rayon only the live entries to divide up.
+pub fn par_objects_mut<'a, T: Send>(
+    ids: &[FileId],
+    entries: &'a mut [T],
+) -> impl IndexedParallelIterator<Item = (FileId, &'a mut T)> {
+    let mut jobs = Vec::with_capacity(ids.len());
+    let mut entries = entries.iter_mut();
+    let mut next = 0;
+    for &id in ids {
+        jobs.push((id, entries.nth(id.index() - next).unwrap()));
+        next = id.index() + 1;
+    }
+    jobs.into_par_iter()
 }
 
-pub fn identify_file(data: &[u8]) -> FileKind {
-    if data.starts_with(b"!<arch>\n") || data.starts_with(b"!<thin>\n") {
-        return FileKind::Archive;
-    }
-    if data.starts_with(&crate::rsrc::RES_MAGIC_PREFIX) {
-        return FileKind::Res;
-    }
-    if is_llvm_bitcode(data) {
-        return FileKind::LlvmBitcode;
-    }
-    if data.len() >= 20 {
-        let sig1 = u16::from_le_bytes([data[0], data[1]]);
-        let sig2 = u16::from_le_bytes([data[2], data[3]]);
-        if sig1 == IMAGE_FILE_MACHINE_UNKNOWN && sig2 == 0xFFFF {
-            let version = u16::from_le_bytes([data[4], data[5]]);
-            if version == 0 {
-                return FileKind::ImportObj;
-            }
-            if data.len() >= 28 {
-                let uuid = &data[12..28];
-                if uuid == MSVC_LTCG_UUID {
-                    return FileKind::MsvcGlLtcg;
-                }
-                if uuid == BIGOBJ_UUID && version >= 2 {
-                    return FileKind::BigObj;
-                }
-            }
-        }
-    }
-    if data.len() >= size_of::<CoffFileHeader>() {
-        return FileKind::CoffObj;
-    }
-    if data.len() >= 2 {
-        let machine = u16::from_le_bytes([data[0], data[1]]);
-        if matches!(
-            machine,
-            IMAGE_FILE_MACHINE_AMD64 | IMAGE_FILE_MACHINE_I386 | IMAGE_FILE_MACHINE_ARM64
-        ) {
-            return FileKind::CoffObj;
-        }
-    }
-    FileKind::Unknown
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum RelocTarget {
-    None,
-    Section { sec_idx: u32, value: u64 },
-    Absolute(u64),
-    Global(SymbolId),
-}
-
-#[derive(Debug)]
-pub struct InputSection {
+#[derive(Clone, Copy)]
+pub struct Input {
     pub name: &'static [u8],
-    pub base_name: &'static [u8],
-    pub suffix: &'static [u8],
-    pub characteristics: u32,
-    pub align: u32,
-    pub raw_size: u32,
+    pub archive: Option<&'static [u8]>,
     pub data: &'static [u8],
-    pub relocs: &'static [CoffReloc],
-    pub comdat_selection: u8,
-    pub comdat_assoc_sec: Option<u32>,
-    pub comdat_leader_sym: Option<u32>,
-    pub live: bool,
-    pub addrsig: bool,
-    pub folded_into: Option<(u32, u32)>,
-    pub out_sec_idx: u32,
-    pub out_offset: u64,
 }
 
-impl InputSection {
-    pub fn is_bss(&self) -> bool {
-        (self.characteristics & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0 && self.data.is_empty()
+pub fn read(path: &Path) -> io::Result<&'static [u8]> {
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.is_dir() {
+        return Err(io::ErrorKind::IsADirectory.into());
     }
+    Ok(read_contents(&file, &metadata, path))
 }
 
-#[derive(Clone, Debug)]
-pub struct ParsedObjSymbol {
-    pub sym_idx: u32,
-    pub name: &'static [u8],
-    pub value: u32,
-    pub sec_num: i32,
-    pub storage_class: u8,
-    pub weak_tag_index: Option<u32>,
-    pub weak_characteristics: u32,
+pub fn must_read(path: &Path) -> &'static [u8] {
+    read(path).unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()))
 }
 
-#[derive(Debug)]
-pub struct ObjectFile {
-    pub name: PathBuf,
-    pub sections: Vec<InputSection>,
-    pub drectve: &'static [u8],
-    pub ext_symbols: Vec<ParsedObjSymbol>,
-    /// Maps raw COFF symbol-table index -> relocation target (Section / Absolute / Global).
-    pub reloc_targets: Vec<RelocTarget>,
-    pub num_raw_syms: usize,
-    pub guard_fids: Vec<u32>,
-    pub guard_longjmp: Vec<u32>,
-    pub guard_iat: Vec<u32>,
-    pub guard_ehcont: Vec<u32>,
-    pub sxdata: Vec<u32>,
-    pub feat_00: Option<u32>,
-    pub has_addrsig: bool,
-    pub addrsig_syms: Vec<u32>,
-    pub llvm_lto_bitcode: Option<&'static [u8]>,
-    pub is_archive_member: bool,
-}
-
-#[derive(Debug)]
-pub struct ImportMember {
-    pub name: PathBuf,
-    pub symbol_name: &'static [u8],
-    pub imp_name: &'static [u8],
-    pub dll_name: &'static [u8],
-    pub import_name: &'static [u8],
-    pub import_type: u16,
-    pub name_type: u16,
-    pub ordinal_or_hint: u16,
-    pub sym_id: Option<SymbolId>,
-    pub imp_sym_id: SymbolId,
-    pub iat_rva: u32,
-    pub thunk_rva: u32,
-    pub needs_thunk: bool,
-    pub is_delay: bool,
-}
-
-pub fn parse_import_object(
-    name: PathBuf,
-    data: &'static [u8],
-    expected_machine: u16,
-) -> ImportMember {
-    let hdr = read_record::<ImportObjectHeader>(data)
-        .unwrap_or_else(|| fatal!("{}: truncated import object", name.display()));
-    let machine = hdr.machine.get();
-    if machine != IMAGE_FILE_MACHINE_UNKNOWN && machine != expected_machine {
-        fatal!(
-            "{}: import object machine 0x{machine:04x} does not match target 0x{expected_machine:04x}",
-            name.display()
-        );
+impl Input {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let data = read(path)?;
+        repro::record(path, data);
+        let name = leak_bytes(path.as_os_str().as_encoded_bytes().to_vec());
+        Ok(Self { name, archive: None, data })
     }
 
-    let rest = &data[size_of::<ImportObjectHeader>()..];
-    let symbol_name = cstr_at(rest, 0);
-    let dll_offset = symbol_name.len() + 1;
-    let dll_name = cstr_at(rest, dll_offset);
-    if symbol_name.is_empty() || dll_name.is_empty() {
-        fatal!("{}: malformed import object strings", name.display());
+    pub fn path(&self) -> &'static Path {
+        Path::new(os_str(self.name))
     }
 
-    let mut imp_vec = Vec::with_capacity(6 + symbol_name.len());
-    imp_vec.extend_from_slice(b"__imp_");
-    imp_vec.extend_from_slice(symbol_name);
-    let imp_name: &'static [u8] = Vec::leak(imp_vec);
-
-    let name_type = hdr.name_type();
-    let import_name = match name_type {
-        IMPORT_NAME_NOPREFIX => strip_import_prefix(symbol_name),
-        IMPORT_NAME_UNDECORATE => {
-            let s = strip_import_prefix(symbol_name);
-            let end = s.iter().position(|&b| b == b'@').unwrap_or(s.len());
-            &s[..end]
-        }
-        IMPORT_NAME_EXPORTAS => {
-            let exp_offset = dll_offset + dll_name.len() + 1;
-            let exp_name = cstr_at(rest, exp_offset);
-            if exp_name.is_empty() {
-                fatal!("{}: malformed IMPORT_NAME_EXPORTAS string", name.display());
+    /// The header of a thin archive member has the file name but not
+    /// the contents. Open it in the worker that will parse the object.
+    pub fn members(self) -> impl IndexedParallelIterator<Item = Self> {
+        let thin = self.data.starts_with(b"!<thin>\n");
+        let path = self.path();
+        let members: Vec<_> = archive_file::members(path, self.data).collect();
+        members.into_par_iter().map(move |m| {
+            let archive = Some(self.name);
+            if thin {
+                let path = if repro::replaying() {
+                    let name = crate::cmdline::host_path(m.name);
+                    repro::rooted(&name).unwrap_or_else(|| {
+                        mold_common::path::clean_path(&path.with_file_name(&name))
+                    })
+                } else {
+                    path.with_file_name(os_str(m.name))
+                };
+                let file = Self::open(&path)
+                    .unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()));
+                Self { archive, ..file }
+            } else {
+                Self { name: m.name, archive, data: m.data }
             }
-            exp_name
+        })
+    }
+}
+
+impl fmt::Display for Input {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(archive) = self.archive {
+            write!(f, "{}({})", display(archive), display(self.name))
+        } else {
+            write!(f, "{}", display(self.name))
         }
-        _ => symbol_name,
-    };
-
-    ImportMember {
-        name,
-        symbol_name,
-        imp_name,
-        dll_name,
-        import_name,
-        import_type: hdr.import_type(),
-        name_type,
-        ordinal_or_hint: hdr.ordinal_or_hint.get(),
-        sym_id: None,
-        imp_sym_id: 0,
-        iat_rva: 0,
-        thunk_rva: 0,
-        needs_thunk: false,
-        is_delay: false,
     }
 }
 
-fn strip_import_prefix(s: &[u8]) -> &[u8] {
-    s.strip_prefix(b"?")
-        .or_else(|| s.strip_prefix(b"@"))
-        .or_else(|| s.strip_prefix(b"_"))
-        .unwrap_or(s)
+#[derive(Clone, Copy)]
+pub enum FileKind {
+    Object(CoffObject<'static>),
+    Import(ImportObject<'static>),
+    ImportTable(u16, ImportTableSymbol),
+    Bitcode(&'static [u8]),
+    Resource,
+    ResourceObject(CoffObject<'static>),
 }
 
-fn coff_sym_name(raw_name: &'static [u8], strtab: &'static [u8]) -> &'static [u8] {
-    if raw_name[0..4] == [0, 0, 0, 0] {
-        let offset = u32::from_le_bytes([raw_name[4], raw_name[5], raw_name[6], raw_name[7]]) as usize;
-        return cstr_at(strtab, offset);
-    }
-    let name8 = &raw_name[..8];
-    let end = name8.iter().position(|&b| b == 0).unwrap_or(8);
-    &name8[..end]
+/// The three ordinary COFF members that accompany the short imports in
+/// an import library. Their definitions name parts of the tables we build.
+#[derive(Clone, Copy)]
+pub enum ImportTableSymbol {
+    Descriptor(&'static [u8]), // DLL name
+    NullDescriptor,
+    NullThunk(&'static [u8]), // DLL name without the extension
 }
 
-/// Decodes a COFF big-endian base64 string-table offset used after `//` when
-/// the offset exceeds 7 decimal digits (`>= 10_000_000`).
-fn decode_coff_base64(s: &[u8]) -> Option<usize> {
-    if s.is_empty() {
-        return None;
+pub struct InputFile {
+    pub input: Input,
+    pub kind: FileKind,
+    pub alive: bool,
+    pub features: u32,
+    pub num_common_symbols: u32,
+    /// LTO replaces a group of bitcode files with native objects.
+    pub replaced: bool,
+    pub directives: &'static [u8],
+    pub globals: Vec<Global>,
+    /// Indexed by the original COFF symbol number, including aux slots.
+    /// Imports and bitcode use consecutive indices starting at zero.
+    pub symbols: Vec<SymbolId>,
+    pub section_map: SectionMap,
+    pub sections: Vec<InputSection>,
+}
+
+impl InputFile {
+    #[cfg(test)]
+    pub fn parse<E: Target>(input: Input, whole: bool) -> Result<Self, String> {
+        let mut file = Self::parse_headers(input, whole)?.expect("expected an object file");
+        file.register_global_symbols::<E>(FileId(0), &mut Bins::new())?;
+        Ok(file)
     }
-    let mut val: usize = 0;
-    for &b in s {
-        let digit = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
+
+    pub fn parse_headers(input: Input, whole_archive: bool) -> Result<Option<Self>, String> {
+        let mut directives: &[u8] = &[];
+        let kind = match get_file_type(input.data) {
+            FileType::Object => {
+                let obj = CoffObject::parse_headers(input.data)?;
+                // Ordinary objects usually start with .text. Rule them
+                // out before searching all sections for a resource tree.
+                if obj
+                    .sections
+                    .iter()
+                    .all(|s| s.name.starts_with(b".rsrc$") || s.name.starts_with(b".debug"))
+                    && obj.sections.iter().any(|s| &s.name == b".rsrc$01")
+                {
+                    obj.symbols.check_aux_records()?;
+                    FileKind::ResourceObject(obj)
+                } else {
+                    for hdr in obj.sections {
+                        if &hdr.name == b".drectve" {
+                            directives = obj.section_data(hdr)?;
+                        }
+                    }
+                    FileKind::Object(obj)
+                }
+            }
+            FileType::Import => FileKind::Import(ImportObject::parse(input.data)?),
+            // The target triple comes from the bitcode symbol table.
+            FileType::Bitcode => FileKind::Bitcode(&[]),
+            FileType::Resource => FileKind::Resource,
+            // Members for other tools cannot satisfy references.
+            // Diagnose them only for explicit inputs and /wholearchive.
+            _ if input.archive.is_some() && !whole_archive => return Ok(None),
+            _ => return Err("unknown file type (expected a COFF object or archive)".into()),
+        };
+
+        Ok(Some(Self {
+            input,
+            kind,
+            alive: input.archive.is_none() || whole_archive,
+            replaced: false,
+            features: 0,
+            num_common_symbols: 0,
+            directives,
+            globals: vec![],
+            symbols: vec![],
+            section_map: SectionMap::default(),
+            sections: vec![],
+        }))
+    }
+
+    /// Collect the private weak references that need their own slots
+    /// after the public names have been interned.
+    pub fn register_global_symbols<'a, E: Target>(
+        &'a mut self,
+        id: FileId,
+        bins: &mut Bins<&'a mut SymbolId>,
+    ) -> Result<Vec<Definition>, String> {
+        let mut names = Vec::new();
+        match self.kind {
+            FileKind::Object(obj) => {
+                // An import library contains ordinary COFF objects as well
+                // as short imports. Identify them before registering any
+                // names, since only the descriptor's definition survives.
+                self.read_symbols(obj)?;
+                if let Some((name, symbol)) = Self::import_table_symbol(obj, &self.globals) {
+                    self.kind = FileKind::ImportTable(obj.machine, symbol);
+                    self.globals.clear();
+                    self.symbols.clear();
+                    names.push(NamedSymbol { name, kind: Kind::Import(false) });
+                }
+            }
+            FileKind::Import(imp) => {
+                let name = leak_bytes([b"__imp_".as_slice(), imp.name].concat());
+                names.push(NamedSymbol { name, kind: Kind::Import(false) });
+                if matches!(imp.ty, IMPORT_CODE | IMPORT_CONST) {
+                    names.push(NamedSymbol {
+                        name: imp.name,
+                        kind: Kind::Import(imp.ty == IMPORT_CODE),
+                    });
+                }
+            }
+            FileKind::Bitcode(_) => {
+                let (triple, module) = lto::parse_lazy(&self.input.to_string(), self.input.data)?;
+                self.kind = FileKind::Bitcode(triple);
+                self.directives = module.directives;
+                names = module.symbols;
+            }
+            FileKind::Resource | FileKind::ResourceObject(_) => (),
+            FileKind::ImportTable(..) => unreachable!(),
+        }
+
+        // /wholearchive extracts ordinary objects even from a library
+        // that also contains imports. A direct call may still resolve
+        // locally, so defer imports until we know which ones we need.
+        if self.is_import_member() && self.input.archive.is_some() {
+            self.alive = false;
+        }
+        // A library may contain objects for other machines.
+        if self.alive {
+            self.check_machine::<E>()?;
+        }
+        let mut weak = Vec::new();
+        if let Some(obj) = self.object() {
+            // The globals are in raw symbol order. Skip local and
+            // auxiliary records between consecutive global names.
+            let mut ids = self.symbols.iter_mut();
+            let mut next = 0;
+            for (j, global) in self.globals.iter().enumerate() {
+                let raw = global.raw;
+                let slot = ids.nth((raw - next) as usize).unwrap();
+                next = raw + 1;
+                let name = obj.symbols.get(raw as usize).unwrap().name()?;
+                bins.record(name, slot);
+                if let Kind::Weak(_, search) = global.kind
+                    && search != IMAGE_WEAK_EXTERN_SEARCH_ALIAS
+                {
+                    weak.push(Definition { file: id, index: j as u32 });
+                }
+            }
+        } else {
+            // Imports and bitcode have consecutive indices.
+            self.symbols.resize(names.len(), SymbolId::AUX);
+            self.globals.reserve_exact(names.len());
+            for (i, (sym, slot)) in names.into_iter().zip(&mut self.symbols).enumerate() {
+                self.globals.push(Global { raw: i as u32, kind: sym.kind });
+                bins.record(sym.name, slot);
+            }
+        }
+        Ok(weak)
+    }
+
+    pub fn global_symbols(&self) -> impl Iterator<Item = (SymbolId, Kind)> + '_ {
+        self.globals.iter().map(|g| (self.symbols[g.raw as usize], g.kind))
+    }
+
+    pub fn is_lto_input(&self) -> bool {
+        matches!(self.kind, FileKind::Bitcode(_))
+    }
+
+    pub fn is_import_member(&self) -> bool {
+        matches!(self.kind, FileKind::Import(_) | FileKind::ImportTable(..))
+    }
+
+    fn import_table_symbol(
+        obj: CoffObject<'static>,
+        globals: &[Global],
+    ) -> Option<(&'static [u8], ImportTableSymbol)> {
+        // An import library has a descriptor and two terminators, each
+        // defining a single external symbol in an .idata subsection.
+        let mut defs = globals.iter().filter(|g| g.kind.is_definition());
+        let g = defs.next()?;
+        let Kind::Defined(index, 0) = g.kind else { return None };
+        if defs.next().is_some() {
+            return None;
+        }
+        let name = obj.symbols.get(g.raw as usize)?.name().ok()?;
+        let symbol = match &obj.sections[index as usize].name {
+            b".idata$2" if name.starts_with(b"__IMPORT_DESCRIPTOR_") => {
+                let hdr = obj.sections.iter().find(|s| &s.name == b".idata$6")?;
+                let (dll, _) = split_once(obj.section_data(hdr).ok()?, 0)?;
+                ImportTableSymbol::Descriptor(dll)
+            }
+            b".idata$3" if name == b"__NULL_IMPORT_DESCRIPTOR" => ImportTableSymbol::NullDescriptor,
+            b".idata$5" => {
+                let stem = name.strip_prefix(b"\x7f")?.strip_suffix(b"_NULL_THUNK_DATA")?;
+                ImportTableSymbol::NullThunk(stem)
+            }
             _ => return None,
         };
-        val = val.checked_mul(64)?.checked_add(usize::from(digit))?;
-    }
-    Some(val)
-}
-
-fn section_name(raw_name: &'static [u8; 8], strtab: &'static [u8]) -> Result<&'static [u8], usize> {
-    let end = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
-    let s = &raw_name[..end];
-    if let Some(rest) = s.strip_prefix(b"/") {
-        let off = if let Some(b64) = rest.strip_prefix(b"/") {
-            decode_coff_base64(b64)
-        } else {
-            std::str::from_utf8(rest).ok().and_then(|v| v.parse::<usize>().ok())
-        };
-        let Some(off) = off.filter(|&o| o >= 4 && o < strtab.len()) else {
-            return Err(off.unwrap_or(0));
-        };
-        return Ok(cstr_at(strtab, off));
-    }
-    Ok(s)
-}
-
-fn is_discarded_metadata_section(name: &[u8], characteristics: u32) -> bool {
-    if (characteristics & IMAGE_SCN_LNK_REMOVE) != 0 {
-        return true;
-    }
-    name == b".drectve"
-        || name.starts_with(b".debug$")
-        || name == b".chks64"
-        || name == b".sxdata"
-        || name == b".gfids$y"
-        || name == b".gljmp$y"
-        || name == b".giats$y"
-        || name == b".gehcont$y"
-        || name == b".llvm_addrsig"
-}
-
-pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, is_bigobj: bool) -> ObjectFile {
-    let (machine, num_sections, symtab_off, num_syms, sec_table_off, sym_size) = if is_bigobj {
-        let hdr = read_record::<BigObjHeader>(data)
-            .unwrap_or_else(|| fatal!("{}: truncated BigObj header", name.display()));
-        (
-            hdr.machine.get(),
-            hdr.number_of_sections.get() as usize,
-            hdr.pointer_to_symbol_table.get() as usize,
-            hdr.number_of_symbols.get() as usize,
-            size_of::<BigObjHeader>(),
-            size_of::<CoffSym32>(),
-        )
-    } else {
-        let hdr = read_record::<CoffFileHeader>(data)
-            .unwrap_or_else(|| fatal!("{}: truncated COFF header", name.display()));
-        let sec_off = size_of::<CoffFileHeader>() + hdr.size_of_optional_header.get() as usize;
-        (
-            hdr.machine.get(),
-            hdr.number_of_sections.get() as usize,
-            hdr.pointer_to_symbol_table.get() as usize,
-            hdr.number_of_symbols.get() as usize,
-            sec_off,
-            size_of::<CoffSym16>(),
-        )
-    };
-
-    if machine != IMAGE_FILE_MACHINE_UNKNOWN && machine != expected_machine {
-        fatal!(
-            "{}: incompatible machine type 0x{machine:04x}, expected 0x{expected_machine:04x}",
-            name.display()
-        );
+        Some((name, symbol))
     }
 
-    let sec_bytes = data
-        .get(sec_table_off..)
-        .unwrap_or_else(|| fatal!("{}: truncated section headers", name.display()));
-    let sec_hdrs = read_records::<CoffSectionHeader>(sec_bytes, num_sections)
-        .unwrap_or_else(|| fatal!("{}: truncated section table", name.display()));
-
-    let strtab: &'static [u8] = if symtab_off != 0 && num_syms > 0 {
-        let strtab_off = symtab_off
-            .checked_add(num_syms.saturating_mul(sym_size))
-            .unwrap_or_else(|| fatal!("{}: symbol table offset overflow", name.display()));
-        let rest = data.get(strtab_off..).unwrap_or(&[]);
-        if rest.len() >= 4 {
-            let sz = read_ul32(rest) as usize;
-            rest.get(..sz.min(rest.len())).unwrap_or(rest)
-        } else {
-            &[]
+    fn machine(&self) -> u16 {
+        match self.kind {
+            FileKind::Object(obj) | FileKind::ResourceObject(obj) => obj.machine,
+            FileKind::Import(imp) => imp.machine,
+            FileKind::ImportTable(machine, _) => machine,
+            FileKind::Resource | FileKind::Bitcode(_) => IMAGE_FILE_MACHINE_UNKNOWN,
         }
-    } else {
-        &[]
-    };
+    }
 
-    let mut sections = Vec::with_capacity(num_sections);
-    let mut drectve: &'static [u8] = &[];
-    let mut guard_fids = Vec::new();
-    let mut guard_longjmp = Vec::new();
-    let mut guard_iat = Vec::new();
-    let mut guard_ehcont = Vec::new();
-    let mut sxdata = Vec::new();
-    let mut feat_00: Option<u32> = None;
-    let mut has_addrsig = false;
-    let mut addrsig_syms = Vec::new();
-    let mut llvm_lto_bitcode: Option<&'static [u8]> = None;
-
-    let push_sym_indices = |dst: &mut Vec<u32>, bytes: &[u8]| {
-        for chunk in bytes.chunks_exact(4) {
-            dst.push(read_ul32(chunk));
+    pub fn is_compatible<E: Target>(&self) -> bool {
+        if let FileKind::Bitcode(triple) = self.kind {
+            return lto::supports(triple);
         }
-    };
+        // OLDNAMES.lib and the CRT contain machine-independent alias objects.
+        let machine = self.machine();
+        machine == E::MACHINE || machine == IMAGE_FILE_MACHINE_UNKNOWN
+    }
 
-    for sh in sec_hdrs {
-        let sec_name = section_name(&sh.name, strtab).unwrap_or_else(|off| {
-            fatal!(
-                "{}: invalid section name string-table reference '{}' (offset {off}, strtab len {})",
-                name.display(),
-                String::from_utf8_lossy(&sh.name),
-                strtab.len()
-            )
-        });
-        let chars = sh.characteristics.get();
-        let raw_size = sh.size_of_raw_data.get();
-        let raw_ptr = sh.pointer_to_raw_data.get() as usize;
-        let sec_data: &'static [u8] = if raw_size == 0
-            || (raw_ptr == 0 && (chars & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0)
-        {
-            &[]
-        } else if raw_ptr == 0 {
-            fatal!("{}: missing COFF section data", name.display());
-        } else {
-            data.get(raw_ptr..raw_ptr.saturating_add(raw_size as usize))
-                .unwrap_or_else(|| {
-                    fatal!(
-                        "{}: section '{}' raw data out of bounds",
-                        name.display(),
-                        String::from_utf8_lossy(sec_name)
-                    )
-                })
-        };
+    pub fn check_machine<E: Target>(&self) -> Result<(), String> {
+        if let FileKind::Bitcode(triple) = self.kind {
+            return lto::check_target(triple);
+        }
+        if self.is_compatible::<E>() {
+            return Ok(());
+        }
+        Err(format!("incompatible machine type {:#x}, expected {:#x}", self.machine(), E::MACHINE))
+    }
 
-        if sec_name == b".drectve" && (chars & IMAGE_SCN_LNK_INFO) != 0 {
-            drectve = sec_data;
-        } else if sec_name == b".gfids$y" {
-            push_sym_indices(&mut guard_fids, sec_data);
-        } else if sec_name == b".gljmp$y" {
-            push_sym_indices(&mut guard_longjmp, sec_data);
-        } else if sec_name == b".giats$y" {
-            push_sym_indices(&mut guard_iat, sec_data);
-        } else if sec_name == b".gehcont$y" {
-            push_sym_indices(&mut guard_ehcont, sec_data);
-        } else if sec_name == b".sxdata" {
-            push_sym_indices(&mut sxdata, sec_data);
-        } else if sec_name == b".llvm_addrsig" {
-            has_addrsig = true;
-            let mut cur = sec_data;
-            while !cur.is_empty() {
-                addrsig_syms.push(mold_common::leb128::read_uleb(&mut cur) as u32);
+    fn read_symbols(&mut self, obj: CoffObject<'static>) -> Result<(), String> {
+        self.symbols = vec![SymbolId::AUX; obj.symbols.len()];
+        for (i, sym) in obj.symbols.iter() {
+            sym.check_aux(i)?;
+            let section = sym.section_number();
+            if section > 0 && section as usize > obj.sections.len() {
+                return Err(format!("invalid section number {section} for symbol {i}"));
             }
-        } else if sec_name == b".llvm.lto" && is_llvm_bitcode(sec_data) {
-            llvm_lto_bitcode = Some(sec_data);
-        }
-
-        let relocs: &'static [CoffReloc] = {
-            let rel_ptr = sh.pointer_to_relocations.get() as usize;
-            let nrel = sh.number_of_relocations.get() as usize;
-            if nrel == 0 && (chars & IMAGE_SCN_LNK_NRELOC_OVFL) == 0 {
-                &[]
-            } else if rel_ptr == 0 {
-                fatal!("{}: missing COFF relocation table", name.display());
-            } else if (chars & IMAGE_SCN_LNK_NRELOC_OVFL) != 0 && nrel == 0xFFFF {
-                let rel_slice = data
-                    .get(rel_ptr..)
-                    .unwrap_or_else(|| fatal!("{}: truncated overflow relocation", name.display()));
-                let first = read_record::<CoffReloc>(rel_slice)
-                    .unwrap_or_else(|| fatal!("{}: truncated overflow relocation", name.display()));
-                let total = first.virtual_address.get() as usize;
-                if total == 0 {
-                    fatal!("{}: invalid overflow relocation count 0", name.display());
-                }
-                let all = read_records::<CoffReloc>(rel_slice, total)
-                    .unwrap_or_else(|| fatal!("{}: truncated relocations", name.display()));
-                &all[1..]
-            } else {
-                read_records::<CoffReloc>(data.get(rel_ptr..).unwrap_or(&[]), nrel)
-                    .unwrap_or_else(|| fatal!("{}: truncated relocations", name.display()))
-            }
-        };
-
-        let (base_name, suffix) = split_once(sec_name, b'$').unwrap_or((sec_name, &[]));
-        let discarded = is_discarded_metadata_section(sec_name, chars);
-        sections.push(InputSection {
-            name: sec_name,
-            base_name,
-            suffix,
-            characteristics: chars,
-            align: sh.alignment(),
-            raw_size,
-            data: sec_data,
-            relocs,
-            comdat_selection: 0,
-            comdat_assoc_sec: None,
-            comdat_leader_sym: None,
-            live: !discarded,
-            addrsig: false,
-            folded_into: None,
-            out_sec_idx: 0,
-            out_offset: 0,
-        });
-    }
-
-    let mut ext_symbols = Vec::new();
-    let mut reloc_targets = vec![RelocTarget::None; num_syms];
-    if num_syms > 0 && symtab_off == 0 {
-        fatal!("{}: truncated symbol table", name.display());
-    }
-    let symtab_bytes = if symtab_off != 0 && num_syms > 0 {
-        let symtab_end = symtab_off
-            .checked_add(
-                num_syms
-                    .checked_mul(sym_size)
-                    .unwrap_or_else(|| fatal!("{}: symbol table size overflow", name.display())),
-            )
-            .unwrap_or_else(|| fatal!("{}: symbol table offset overflow", name.display()));
-        data.get(symtab_off..symtab_end)
-            .unwrap_or_else(|| fatal!("{}: truncated symbol table", name.display()))
-    } else {
-        &[]
-    };
-
-    let mut i = 0usize;
-    let mut pending_comdat_sec: Option<usize> = None;
-    while i < num_syms {
-        let entry = &symtab_bytes[i * sym_size..(i + 1) * sym_size];
-        let (value, sec_num, storage_class, naux) = if is_bigobj {
-            let s = record_from_bytes::<CoffSym32>(entry);
-            (s.value.get(), s.section_number.get(), s.storage_class, s.number_of_aux_symbols as usize)
-        } else {
-            let s = record_from_bytes::<CoffSym16>(entry);
-            let raw = s.section_number.get();
-            let sec = if raw > IMAGE_SYM_SECTION_MAX { i32::from(raw as i16) } else { i32::from(raw) };
-            (s.value.get(), sec, s.storage_class, s.number_of_aux_symbols as usize)
-        };
-        let sym_name = coff_sym_name(entry, strtab);
-
-        if storage_class == IMAGE_SYM_CLASS_STATIC && sec_num > 0 && value == 0 && naux >= 1 {
-            let aux_off = (i + 1) * sym_size;
-            if let Some(aux) = symtab_bytes.get(aux_off..).and_then(read_record::<AuxSectionDef>) {
-                let sec_idx = (sec_num - 1) as usize;
-                if let Some(sec) = sections.get_mut(sec_idx)
-                    && (sec.characteristics & IMAGE_SCN_LNK_COMDAT) != 0
-                {
-                    sec.comdat_selection = aux.selection;
-                    if aux.selection == IMAGE_COMDAT_SELECT_ASSOCIATIVE {
-                        let assoc = if is_bigobj {
-                            aux.assoc_section()
-                        } else {
-                            u32::from(aux.number_low.get())
-                        };
-                        sec.comdat_assoc_sec = assoc.checked_sub(1);
-                    } else {
-                        pending_comdat_sec = Some(sec_idx);
+            self.symbols[i] = SymbolId::LOCAL;
+            if section == IMAGE_SYM_ABSOLUTE {
+                match sym.name()? {
+                    b"@feat.00" => {
+                        self.features = sym.value();
+                        continue;
                     }
+                    b"@comp.id" => continue,
+                    _ => (),
                 }
             }
-        } else if let Some(csec_idx) = pending_comdat_sec
-            && sec_num == (csec_idx as i32 + 1)
-            && matches!(storage_class, IMAGE_SYM_CLASS_EXTERNAL | IMAGE_SYM_CLASS_STATIC)
-        {
-            sections[csec_idx].comdat_leader_sym = Some(i as u32);
-            pending_comdat_sec = None;
-        } else if storage_class != IMAGE_SYM_CLASS_STATIC {
-            pending_comdat_sec = None;
-        }
-
-        if sec_num > 0 {
-            let sec_idx = (sec_num - 1) as u32;
-            if (sec_idx as usize) >= sections.len() {
-                fatal!("{}: symbol '{}' references out-of-range section {sec_num}", name.display(), String::from_utf8_lossy(sym_name));
-            }
-            reloc_targets[i] = RelocTarget::Section { sec_idx, value: u64::from(value) };
-        } else if sec_num == IMAGE_SYM_ABSOLUTE {
-            reloc_targets[i] = RelocTarget::Absolute(u64::from(value));
-            if sym_name == b"@feat.00" {
-                feat_00 = Some(value);
-            }
-        }
-
-        if storage_class == IMAGE_SYM_CLASS_EXTERNAL || storage_class == IMAGE_SYM_CLASS_WEAK_EXTERNAL {
-            let (weak_tag_index, weak_characteristics) = if storage_class == IMAGE_SYM_CLASS_WEAK_EXTERNAL && naux >= 1 {
-                let aux_off = (i + 1) * sym_size;
-                let aux = symtab_bytes
-                    .get(aux_off..)
-                    .and_then(read_record::<AuxWeakExternal>)
-                    .unwrap_or_else(|| fatal!("{}: truncated weak external aux symbol", name.display()));
-                (Some(aux.tag_index.get()), aux.characteristics.get())
-            } else {
-                (None, 0)
+            let kind = match sym.storage_class() {
+                IMAGE_SYM_CLASS_EXTERNAL => match section {
+                    IMAGE_SYM_UNDEFINED if sym.value() == 0 => Kind::Undefined,
+                    IMAGE_SYM_UNDEFINED => {
+                        self.num_common_symbols += 1;
+                        Kind::Common(sym.value())
+                    }
+                    IMAGE_SYM_ABSOLUTE => Kind::Absolute(sym.value()),
+                    n if n > 0 => Kind::Defined(n as u32 - 1, sym.value()),
+                    _ => {
+                        return Err(format!(
+                            "invalid section number {section} for external symbol {i}"
+                        ));
+                    }
+                },
+                IMAGE_SYM_CLASS_WEAK_EXTERNAL => {
+                    let aux = sym
+                        .weak_external()
+                        .ok_or_else(|| format!("missing weak external record for symbol {i}"))?;
+                    if aux.tag_index as usize >= obj.symbols.len() {
+                        return Err(format!("invalid weak external target for symbol {i}"));
+                    }
+                    Kind::Weak(aux.tag_index, aux.characteristics)
+                }
+                _ => continue,
             };
-
-            ext_symbols.push(ParsedObjSymbol {
-                sym_idx: i as u32,
-                name: sym_name,
-                value,
-                sec_num,
-                storage_class,
-                weak_tag_index,
-                weak_characteristics,
-            });
+            self.globals.push(Global { raw: i as u32, kind });
         }
-
-        i += 1 + naux;
+        Ok(())
     }
 
-    ObjectFile {
-        name,
-        sections,
-        drectve,
-        ext_symbols,
-        reloc_targets,
-        num_raw_syms: num_syms,
-        guard_fids,
-        guard_longjmp,
-        guard_iat,
-        guard_ehcont,
-        sxdata,
-        feat_00,
-        has_addrsig,
-        addrsig_syms,
-        llvm_lto_bitcode,
-        is_archive_member: false,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_coff16_unsigned_section_indices_above_32767() {
-        const NUM_SECTIONS: usize = 43_363;
-        const SYM_COUNT: usize = 4;
-        let sec_table_off = size_of::<CoffFileHeader>();
-        let symtab_off = sec_table_off + NUM_SECTIONS * size_of::<CoffSectionHeader>();
-        let strtab_off = symtab_off + SYM_COUNT * size_of::<CoffSym16>();
-        let mut buf = vec![0u8; strtab_off + 4];
-
-        // CoffFileHeader
-        buf[0..2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
-        buf[2..4].copy_from_slice(&(NUM_SECTIONS as u16).to_le_bytes());
-        buf[8..12].copy_from_slice(&(symtab_off as u32).to_le_bytes());
-        buf[12..16].copy_from_slice(&(SYM_COUNT as u32).to_le_bytes());
-
-        // Target section at 1-based index 43_363 (0xA963 > i16::MAX)
-        let target_sec_off = sec_table_off + (NUM_SECTIONS - 1) * size_of::<CoffSectionHeader>();
-        buf[target_sec_off..target_sec_off + 6].copy_from_slice(b".rdata");
-        buf[target_sec_off + 36..target_sec_off + 40].copy_from_slice(&IMAGE_SCN_LNK_COMDAT.to_le_bytes());
-
-        // Sym 0: STATIC section symbol with AuxSectionDef for section 43_363
-        let s0 = symtab_off;
-        buf[s0..s0 + 6].copy_from_slice(b".rdata");
-        buf[s0 + 12..s0 + 14].copy_from_slice(&(NUM_SECTIONS as u16).to_le_bytes());
-        buf[s0 + 16] = IMAGE_SYM_CLASS_STATIC;
-        buf[s0 + 17] = 1;
-
-        // Sym 1: AuxSectionDef (selection = ANY)
-        let s1 = symtab_off + size_of::<CoffSym16>();
-        buf[s1 + 14] = IMAGE_COMDAT_SELECT_ANY;
-
-        // Sym 2: EXTERNAL COMDAT leader in section 43_363
-        let s2 = symtab_off + 2 * size_of::<CoffSym16>();
-        buf[s2..s2 + 6].copy_from_slice(b"refsym");
-        buf[s2 + 8..s2 + 12].copy_from_slice(&8u32.to_le_bytes());
-        buf[s2 + 12..s2 + 14].copy_from_slice(&(NUM_SECTIONS as u16).to_le_bytes());
-        buf[s2 + 16] = IMAGE_SYM_CLASS_EXTERNAL;
-
-        // Sym 3: IMAGE_SYM_ABSOLUTE (0xFFFF => -1)
-        let s3 = symtab_off + 3 * size_of::<CoffSym16>();
-        buf[s3..s3 + 8].copy_from_slice(b"@feat.00");
-        buf[s3 + 8..s3 + 12].copy_from_slice(&1u32.to_le_bytes());
-        buf[s3 + 12..s3 + 14].copy_from_slice(&0xFFFFu16.to_le_bytes());
-        buf[s3 + 16] = IMAGE_SYM_CLASS_STATIC;
-
-        buf[strtab_off..strtab_off + 4].copy_from_slice(&4u32.to_le_bytes());
-
-        let leaked: &'static [u8] = Box::leak(buf.into_boxed_slice());
-        let obj = parse_object(PathBuf::from("high_sec.o"), leaked, IMAGE_FILE_MACHINE_AMD64, false);
-
-        let sec = &obj.sections[NUM_SECTIONS - 1];
-        assert_eq!(sec.comdat_selection, IMAGE_COMDAT_SELECT_ANY);
-        assert_eq!(sec.comdat_leader_sym, Some(2));
-        assert_eq!(obj.ext_symbols.len(), 1);
-        assert_eq!(obj.ext_symbols[0].sec_num, NUM_SECTIONS as i32);
-        assert!(matches!(obj.reloc_targets[2], RelocTarget::Section { sec_idx: 43_362, value: 8 }));
-        assert!(matches!(obj.reloc_targets[3], RelocTarget::Absolute(1)));
-        assert_eq!(obj.feat_00, Some(1));
+    pub fn object(&self) -> Option<CoffObject<'static>> {
+        if let FileKind::Object(obj) = self.kind { Some(obj) } else { None }
     }
 
-    #[test]
-    fn decodes_coff_base64_and_decimal_long_section_names() {
-        let target_off = 10_000_000usize;
-        let sec_text = b".tls$long_rust_tls_symbol\0";
-        let strtab_len = target_off + sec_text.len();
-        let mut strtab = vec![0u8; strtab_len];
-        strtab[0..4].copy_from_slice(&(strtab_len as u32).to_le_bytes());
-        strtab[4..11].copy_from_slice(b".debug\0");
-        strtab[target_off..].copy_from_slice(sec_text);
-        let leaked: &'static [u8] = Box::leak(strtab.into_boxed_slice());
-
-        // Decimal `/4`
-        assert_eq!(section_name(b"/4\0\0\0\0\0\0", leaked), Ok(&b".debug"[..]));
-        // Base64 `//AAmJaA` == 10_000_000 (verified against llvm-readobj)
-        assert_eq!(
-            section_name(b"//AAmJaA", leaked),
-            Ok(&b".tls$long_rust_tls_symbol"[..])
-        );
-        // Invalid offset `< 4` or bad base64 must error instead of reading strtab size header at 0.
-        assert!(section_name(b"/0\0\0\0\0\0\0", leaked).is_err());
-        assert!(section_name(b"//??????", leaked).is_err());
-        assert!(section_name(b"//zzzzzz", leaked).is_err());
+    pub fn is_delayed(&self, args: &Args) -> bool {
+        let FileKind::Import(imp) = self.kind else { return false };
+        args.delay_loads.iter().any(|name| imp.dll.eq_ignore_ascii_case(name.as_bytes()))
     }
 }

@@ -1,85 +1,60 @@
-//! Self-contained reproducer archive writer (`/REPRO`, `/LINKREPRO:<dir>`, `MOLD_REPRO`).
+//! Save a self-contained link in a tar file. A Windows drive or UNC
+//! share becomes a directory inside the archive. All files below it
+//! keep their relative positions, including members of thin archives.
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
-use std::ffi::{OsStr, OsString};
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use hashbrown::HashSet;
+#[cfg(not(windows))]
+use mold_common::bytes::os_str;
 use mold_common::fatal;
 use mold_common::path::clean_path;
-use mold_common::response_file::append_argument;
 use mold_common::tar::TarWriter;
 
-use crate::cmdline::{ParsedArgs, find_library};
+use crate::cmdline::{Args, OutputKind, append_argument, host_path, option, version_string};
+use crate::input_files::Input;
 
-static CAPTURE: OnceLock<Mutex<BTreeMap<PathBuf, Vec<u8>>>> = OnceLock::new();
+struct Archive {
+    path: PathBuf,
+    tar: TarWriter,
+    seen: HashSet<PathBuf>,
+}
+
+// Like the ELF file pool, collect inputs as we open them. The order
+// in which workers find thin members and type servers is arbitrary, so
+// write each batch in path order after the parallel read has finished.
+#[derive(Default)]
+struct Capture {
+    files: BTreeMap<PathBuf, &'static [u8]>,
+    archive: Option<Archive>,
+}
+
+static CAPTURE: OnceLock<Mutex<Capture>> = OnceLock::new();
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
-static RAW_ARGV: OnceLock<Vec<OsString>> = OnceLock::new();
 
-pub fn init(enabled: bool) {
-    if enabled {
+pub fn init(capture: bool, root: Option<PathBuf>) {
+    if capture {
         CAPTURE.get_or_init(Default::default);
     }
-}
-
-pub fn set_root(root: PathBuf) {
-    let _ = ROOT.set(root);
-}
-
-pub fn replaying() -> bool {
-    ROOT.get().is_some()
-}
-
-pub fn is_under_root(path: &Path) -> bool {
-    ROOT.get().is_some_and(|r| path.starts_with(r))
-}
-
-/// Redirects an absolute path (e.g. inside a thin archive) into `--repro-root` when replaying.
-pub fn rooted(path: &Path) -> Option<PathBuf> {
-    let root = ROOT.get()?;
-    archive_path(root, path)
-}
-
-pub fn set_argv(argv: &[Cow<'static, OsStr>]) {
-    let _ = RAW_ARGV.set(argv.iter().map(|a| a.clone().into_owned()).collect());
-}
-
-pub fn write_repro_tar_from_saved_argv(args: &ParsedArgs, output: &Path) {
-    let argv: Vec<Cow<'static, OsStr>> = RAW_ARGV
-        .get()
-        .map(|v| v.iter().map(|a| Cow::Owned(a.clone())).collect())
-        .unwrap_or_default();
-    write_repro_tar(args, &argv, output);
-}
-
-pub fn enabled() -> bool {
-    CAPTURE.get().is_some()
-}
-
-pub fn record(path: &Path, data: &[u8]) {
-    let Some(state) = CAPTURE.get() else {
-        return;
-    };
-    let Some(rel) = relative_archive_path(path) else {
-        return;
-    };
-    let mut map = state.lock().unwrap();
-    if !map.contains_key(&rel) {
-        map.insert(rel, data.to_vec());
+    if let Some(path) = root {
+        ROOT.set(path).unwrap();
     }
 }
 
-pub fn record_file(path: &Path) {
-    if CAPTURE.get().is_none() {
-        return;
-    }
-    if let Ok(bytes) = std::fs::read(path) {
-        record(path, &bytes);
+pub fn record(path: &Path, data: &'static [u8]) {
+    if let Some(state) = CAPTURE.get() {
+        let name = relative(path);
+        state.lock().unwrap().files.insert(name, data);
     }
 }
 
-fn type_server_archive_path(root: &Path, (guid, index): ([u8; 16], usize)) -> PathBuf {
+// Keep the original GUID-based name for the first PDB. If several
+// paths have the same GUID, distinguish them in input order, before
+// any worker opens the files.
+fn type_server(root: &Path, (guid, index): ([u8; 16], usize)) -> PathBuf {
     let id = u128::from_be_bytes(guid);
     if index == 0 {
         root.join(format!("pdb/{id:032x}.pdb"))
@@ -88,139 +63,105 @@ fn type_server_archive_path(root: &Path, (guid, index): ([u8; 16], usize)) -> Pa
     }
 }
 
-pub fn record_type_server(key: ([u8; 16], usize), data: &[u8]) {
-    let Some(state) = CAPTURE.get() else {
-        return;
-    };
-    let rel = type_server_archive_path(Path::new("files"), key);
-    let mut map = state.lock().unwrap();
-    if !map.contains_key(&rel) {
-        map.insert(rel, data.to_vec());
+pub fn record_type_server(key: ([u8; 16], usize), data: &'static [u8]) {
+    if let Some(state) = CAPTURE.get() {
+        let path = type_server(Path::new("files"), key);
+        state.lock().unwrap().files.insert(path, data);
     }
 }
 
 pub fn type_server_path(key: ([u8; 16], usize)) -> Option<PathBuf> {
-    Some(type_server_archive_path(ROOT.get()?, key))
+    Some(type_server(ROOT.get()?, key))
 }
 
-fn relative_archive_path(path: &Path) -> Option<PathBuf> {
-    let abs = std::path::absolute(path).ok()?;
-    archive_path(Path::new("files"), &abs)
-}
-
-pub fn write_lib_repro_tar(
-    argv: &[Cow<'static, OsStr>],
-    output: &Path,
-    def_file: Option<&Path>,
-    inputs: &[PathBuf],
-    lib_paths: &[PathBuf],
-) {
-    let mut tar_p = output.as_os_str().to_owned();
-    tar_p.push(".repro.tar");
-    let tar_path = PathBuf::from(tar_p);
-    let base = tar_path.file_stem().unwrap_or_else(|| OsStr::new("repro"));
-    let mut tar = TarWriter::open(&tar_path, base)
-        .unwrap_or_else(|e| fatal!("cannot open {}: {e}", tar_path.display()));
-
-    let mut rsp = b"/lldignoreenv\n--repro-root=files\n".to_vec();
-    for dir in std::iter::once(Path::new(".")).chain(lib_paths.iter().map(PathBuf::as_path)) {
-        if let Some(rel) = relative_archive_path(dir) {
-            push_path_arg(&mut rsp, b"/libpath:", &rel);
-        }
-    }
-    let out_name = output.file_name().unwrap_or_else(|| OsStr::new("a.lib"));
-    push_path_arg(&mut rsp, b"/out:", Path::new(out_name));
-
-    let mut recorded: HashSet<PathBuf> = HashSet::new();
-    let mut append_file = |path: &Path| {
-        if let Some(rel) = relative_archive_path(path)
-            && recorded.insert(rel.clone())
-            && let Ok(bytes) = std::fs::read(path)
-        {
-            let _ = tar.append(&rel, &bytes);
-        }
-    };
-    if let Some(def) = def_file {
-        append_file(def);
-    }
-    for inp in inputs {
-        let resolved = find_library(&inp.to_string_lossy(), lib_paths)
-            .unwrap_or_else(|| inp.clone());
-        append_file(&resolved);
-    }
-
-    for arg in argv.iter().skip(1) {
-        let s = arg.to_string_lossy();
-        let trimmed = s
-            .strip_prefix('/')
-            .or_else(|| s.strip_prefix("--"))
-            .or_else(|| s.strip_prefix('-'));
-        if let Some(rest) = trimmed {
-            let (key, val) = match rest.find([':', '=']) {
-                Some(i) => (&rest[..i], Some(&rest[i + 1..])),
-                None => (rest, None),
-            };
-            let k = key.to_ascii_lowercase();
-            match k.as_str() {
-                "repro" | "repro-root" | "libpath" | "lldignoreenv" | "out" => continue,
-                "def" => {
-                    if let Some(v) = val
-                        && let Some(rel) = relative_archive_path(Path::new(v))
-                    {
-                        let pfx = format!("/{key}:");
-                        push_path_arg(&mut rsp, pfx.as_bytes(), &rel);
-                        continue;
-                    }
-                }
-                _ => {}
-            }
-            append_argument(&mut rsp, arg.as_encoded_bytes());
-        } else {
-            let resolved = find_library(&s, lib_paths).unwrap_or_else(|| PathBuf::from(arg));
-            if let Some(rel) = relative_archive_path(&resolved) {
-                push_path_arg(&mut rsp, b"", &rel);
-            } else {
-                append_argument(&mut rsp, arg.as_encoded_bytes());
+pub fn flush() {
+    if let Some(state) = CAPTURE.get() {
+        let mut state = state.lock().unwrap();
+        let files = std::mem::take(&mut state.files);
+        let ar = state.archive.as_mut().unwrap();
+        for (name, data) in files {
+            if ar.seen.insert(name.clone()) {
+                ar.append(&name, data);
             }
         }
     }
+}
 
-    let ver = match mold_common::GIT_HASH {
-        Some(hash) => format!("mold {} ({hash})\n", env!("CARGO_PKG_VERSION")),
-        None => format!("mold {}\n", env!("CARGO_PKG_VERSION")),
-    };
-    tar.append(Path::new("response.txt"), &rsp)
-        .unwrap_or_else(|e| fatal!("{}: {e}", tar_path.display()));
-    tar.append(Path::new("version.txt"), ver.as_bytes())
-        .unwrap_or_else(|e| fatal!("{}: {e}", tar_path.display()));
+// Paths in the command line can be rewritten in response.txt. Absolute
+// paths *inside* a thin archive or an object's .drectve must instead
+// be redirected when the linker reads them.
+pub fn rooted(path: &Path) -> Option<PathBuf> {
+    let root = ROOT.get()?;
+    archive_path(root, path)
+}
+
+pub fn replaying() -> bool {
+    ROOT.get().is_some()
+}
+
+fn relative(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path)
+        .unwrap_or_else(|e| fatal!("{}: cannot get absolute path: {e}", path.display()));
+    archive_path(Path::new("files"), &abs).unwrap()
 }
 
 fn archive_path(root: &Path, path: &Path) -> Option<PathBuf> {
+    let mut out = root.to_path_buf();
+    // A Windows path embedded in a .lib or .obj still has its drive
+    // letter and backslashes when we replay the link on a Unix host.
+    #[cfg(not(windows))]
+    {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let bytes = bytes.strip_prefix(br"\\?\").unwrap_or(bytes);
+        let tail = match bytes {
+            [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => {
+                out.push((drive.to_ascii_uppercase() as char).to_string());
+                Some(&bytes[2..])
+            }
+            [b'\\', b'\\', ..] | [b'U', b'N', b'C', b'\\', ..] => {
+                out.push("UNC");
+                Some(bytes.strip_prefix(b"UNC").unwrap_or(bytes))
+            }
+            _ => None,
+        };
+        if let Some(tail) = tail {
+            let mut tail = tail.to_vec();
+            for c in &mut tail {
+                if *c == b'\\' {
+                    *c = b'/';
+                }
+            }
+            let tail = clean_path(Path::new(os_str(&tail)));
+            out.push(tail.strip_prefix("/").unwrap());
+            return Some(out);
+        }
+    }
     if !path.is_absolute() {
         return None;
     }
-    let mut out = root.to_path_buf();
-    for comp in clean_path(path).components() {
-        match comp {
-            Component::Normal(c) => out.push(c),
-            Component::Prefix(prefix) => match prefix.kind() {
-                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
-                    out.push((d.to_ascii_uppercase() as char).to_string());
+    for component in clean_path(path).components() {
+        match component {
+            Component::Normal(name) => out.push(name),
+            #[cfg(windows)]
+            Component::Prefix(p) => {
+                use std::path::Prefix;
+                match p.kind() {
+                    Prefix::Disk(c) | Prefix::VerbatimDisk(c) => out.push((c as char).to_string()),
+                    Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => {
+                        out.push("UNC");
+                        out.push(host);
+                        out.push(share);
+                    }
+                    _ => fatal!("{}: unsupported prefix in /repro", path.display()),
                 }
-                Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => {
-                    out.push("UNC");
-                    out.push(host);
-                    out.push(share);
-                }
-                _ => return None,
-            },
+            }
             _ => {}
         }
     }
     Some(out)
 }
 
-fn push_path_arg(out: &mut Vec<u8>, prefix: &[u8], path: &Path) {
+fn path_arg(out: &mut Vec<u8>, prefix: &[u8], path: &Path) {
     let mut arg = prefix.to_vec();
     let start = arg.len();
     arg.extend_from_slice(path.as_os_str().as_encoded_bytes());
@@ -234,123 +175,92 @@ fn push_path_arg(out: &mut Vec<u8>, prefix: &[u8], path: &Path) {
     append_argument(out, &arg);
 }
 
-fn build_response(args: &ParsedArgs, raw_argv: &[Cow<'static, OsStr>], output: &Path) -> Vec<u8> {
+fn response(
+    args: &Args,
+    argv: &[OsString],
+    output: &Path,
+    mut inputs: impl Iterator<Item = Input>,
+) -> Vec<u8> {
+    // LINK and _LINK_ have already been expanded. Include the original
+    // search path (including LIB) for /defaultlib in .drectve sections.
     let mut out = b"/lldignoreenv\n--repro-root=files\n".to_vec();
-    for dir in std::iter::once(Path::new(".")).chain(args.lib_paths.iter().map(PathBuf::as_path)) {
-        if let Some(rel) = relative_archive_path(dir) {
-            push_path_arg(&mut out, b"/libpath:", &rel);
-        }
+    for dir in std::iter::once(Path::new(".")).chain(args.libpaths.iter().map(PathBuf::as_path)) {
+        path_arg(&mut out, b"/libpath:", &relative(dir));
     }
-    let out_name = output.file_name().unwrap_or_else(|| OsStr::new("a.exe"));
-    push_path_arg(&mut out, b"/out:", Path::new(out_name));
 
-    for arg in raw_argv.iter().skip(1) {
-        let s = arg.to_string_lossy();
-        let trimmed = s
-            .strip_prefix('/')
-            .or_else(|| s.strip_prefix("--"))
-            .or_else(|| s.strip_prefix('-'));
-        if let Some(rest) = trimmed {
-            let (key, val) = match rest.find([':', '=']) {
-                Some(i) => (&rest[..i], Some(&rest[i + 1..])),
-                None => (rest, None),
-            };
-            let k = key.to_ascii_lowercase();
-            match k.as_str() {
-                "repro" | "repro-root" | "linkrepro" | "libpath" | "lldignoreenv" | "lldltocache" | "out" => {
-                    continue;
-                }
-                "wholearchive" => {
-                    if let Some(v) = val {
-                        let resolved = find_library(v, &args.lib_paths)
-                            .unwrap_or_else(|| PathBuf::from(v));
-                        if let Some(rel) = relative_archive_path(&resolved) {
-                            push_path_arg(&mut out, b"/wholearchive:", &rel);
-                            continue;
-                        }
-                    }
-                }
-                "def" | "manifestinput" | "natvis" => {
-                    if let Some(v) = val
-                        && let Some(rel) = relative_archive_path(Path::new(v))
-                    {
-                        let pfx = format!("/{key}:");
-                        push_path_arg(&mut out, pfx.as_bytes(), &rel);
-                        continue;
-                    }
-                }
-                "pdb" | "implib" | "manifestfile" | "pdbstripped" | "map" => {
-                    if let Some(v) = val {
-                        let pfx = format!("/{key}:");
-                        let fname = Path::new(v).file_name().unwrap_or_default();
-                        push_path_arg(&mut out, pfx.as_bytes(), Path::new(fname));
-                        continue;
-                    }
-                }
-                _ => {}
+    // /out may have been inferred from a .def or the first member of
+    // an archive. Keep all outputs in the replay directory.
+    let import_only = args.output_kind == OutputKind::ImportLibrary;
+    let prefix: &[u8] = if import_only { b"/implib:" } else { b"/out:" };
+    let name = output
+        .file_name()
+        .unwrap_or_else(|| fatal!("invalid output filename: {}", output.display()));
+    path_arg(&mut out, prefix, Path::new(name));
+
+    let mut positional = false;
+    for arg in argv {
+        if !positional && arg == "--" {
+            positional = true;
+            continue;
+        }
+        let opt = if positional { None } else { option(arg) };
+        let Some((key, value)) = opt else {
+            path_arg(&mut out, b"", &relative(inputs.next().unwrap().path()));
+            continue;
+        };
+        let key = key.to_ascii_lowercase();
+        match (key.as_slice(), value) {
+            (b"repro" | b"repro-root" | b"libpath" | b"lldignoreenv" | b"lldltocache", _) => {}
+            (b"out", _) if !import_only => {}
+            (b"implib", _) if import_only => {}
+            (b"wholearchive", Some(_)) => {
+                path_arg(&mut out, b"/wholearchive:", &relative(inputs.next().unwrap().path()));
             }
-            append_argument(&mut out, arg.as_encoded_bytes());
-        } else {
-            let s = arg.to_string_lossy();
-            let resolved = find_library(&s, &args.lib_paths)
-                .unwrap_or_else(|| PathBuf::from(arg));
-            if let Some(rel) = relative_archive_path(&resolved) {
-                push_path_arg(&mut out, b"", &rel);
-            } else {
-                append_argument(&mut out, arg.as_encoded_bytes());
+            (b"def" | b"manifestinput" | b"natvis", Some(v)) => {
+                let prefix = &arg.as_encoded_bytes()[..arg.len() - v.len()];
+                path_arg(&mut out, prefix, &relative(&host_path(v)));
             }
+            (b"out" | b"pdb" | b"implib" | b"map" | b"manifestfile", Some(v)) => {
+                let prefix = &arg.as_encoded_bytes()[..arg.len() - v.len()];
+                let path = host_path(v);
+                let name = path.file_name().unwrap_or_default();
+                path_arg(&mut out, prefix, Path::new(name));
+            }
+            _ => append_argument(&mut out, arg.as_encoded_bytes()),
         }
     }
+    assert!(inputs.next().is_none());
     out
 }
 
-pub fn write_repro_tar(
-    args: &ParsedArgs,
-    raw_argv: &[Cow<'static, OsStr>],
-    output: &Path,
-) {
-    let Some(state) = CAPTURE.get() else {
-        return;
-    };
-    let tar_path = if let Some(dir) = &args.linkrepro_dir {
-        let _ = std::fs::create_dir_all(dir);
-        dir.join("repro.tar")
-    } else {
-        let mut p = output.as_os_str().to_owned();
-        p.push(".repro.tar");
-        PathBuf::from(p)
-    };
-    let base = tar_path.file_stem().unwrap_or_else(|| OsStr::new("repro"));
-    let mut tar = TarWriter::open(&tar_path, base)
-        .unwrap_or_else(|e| fatal!("cannot open {}: {e}", tar_path.display()));
+impl Archive {
+    fn append(&mut self, path: &Path, data: &[u8]) {
+        self.tar.append(path, data).unwrap_or_else(|e| {
+            fatal!("{}: cannot archive {}: {e}", self.path.display(), path.display());
+        });
+    }
+}
 
-    let rsp = build_response(args, raw_argv, output);
-    let ver = match mold_common::GIT_HASH {
-        Some(hash) => format!("mold {} ({hash})\n", env!("CARGO_PKG_VERSION")),
-        None => format!("mold {}\n", env!("CARGO_PKG_VERSION")),
-    };
-    tar.append(Path::new("response.txt"), &rsp)
-        .unwrap_or_else(|e| fatal!("{}: {e}", tar_path.display()));
-    tar.append(Path::new("version.txt"), ver.as_bytes())
-        .unwrap_or_else(|e| fatal!("{}: {e}", tar_path.display()));
+pub fn start(args: &Args, output: &Path, files: impl Iterator<Item = Input>) {
+    let Some(argv) = &args.repro else { return };
+    let mut path = output.as_os_str().to_owned();
+    path.push(".repro.tar");
+    let path = PathBuf::from(path);
+    let base = path.file_stem().unwrap();
+    let tar = TarWriter::open(&path, base)
+        .unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()));
+    let mut ar = Archive { path, tar, seen: HashSet::new() };
+    ar.append(Path::new("response.txt"), &response(args, argv, output, files));
+    ar.append(Path::new("version.txt"), format!("{}\n", version_string()).as_bytes());
 
-    let files = state.lock().unwrap();
-    let mut seen: HashSet<&Path> = HashSet::new();
-    for (name, data) in files.iter() {
-        if seen.insert(name.as_path()) {
-            tar.append(name, data)
-                .unwrap_or_else(|e| fatal!("{}: cannot archive {}: {e}", tar_path.display(), name.display()));
+    // The manifest tool and the PDB writer read these files separately.
+    for path in args.manifest_inputs.iter().chain(&args.natvis) {
+        if let Ok(data) = crate::input_files::read(path) {
+            record(path, data);
         }
     }
-    for path in &args.natvis {
-        if let Some(rel) = relative_archive_path(path)
-            && !seen.contains(rel.as_path())
-            && let Ok(data) = std::fs::read(path)
-        {
-            tar.append(&rel, &data)
-                .unwrap_or_else(|e| fatal!("{}: cannot archive {}: {e}", tar_path.display(), rel.display()));
-        }
-    }
+    CAPTURE.get().unwrap().lock().unwrap().archive = Some(ar);
+    flush();
 }
 
 #[cfg(test)]
@@ -358,36 +268,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maps_windows_and_relative_paths() {
+    fn windows_paths() {
         let root = Path::new("files");
-        #[cfg(windows)]
-        {
-            assert_eq!(
-                archive_path(root, Path::new(r"c:\work\x.obj")).unwrap(),
-                root.join("C").join("work").join("x.obj")
-            );
-            assert_eq!(
-                archive_path(root, Path::new(r"\\server\share\dir\x.obj")).unwrap(),
-                root.join("UNC").join("server").join("share").join("dir").join("x.obj")
-            );
+        for (path, name) in [
+            (r"c:\work\x.obj", "C/work/x.obj"),
+            ("C:/obj/../x.obj", "C/x.obj"),
+            (r"\\?\C:\build\x.obj", "C/build/x.obj"),
+            (r"\\server\share\dir\x.obj", "UNC/server/share/dir/x.obj"),
+        ] {
+            assert_eq!(archive_path(root, Path::new(path)).unwrap(), root.join(name));
         }
         assert_eq!(archive_path(root, Path::new("../x.obj")), None);
-    }
-
-    #[test]
-    fn builds_response_file_without_repro_flag() {
-        let mut args = ParsedArgs::default();
-        args.repro = true;
-        let argv = vec![
-            Cow::Owned(OsStr::new("mold-link").to_owned()),
-            Cow::Owned(OsStr::new("/repro").to_owned()),
-            Cow::Owned(OsStr::new("/out:dir/foo.exe").to_owned()),
-            Cow::Owned(OsStr::new("/nologo").to_owned()),
-        ];
-        let rsp = String::from_utf8(build_response(&args, &argv, Path::new("dir/foo.exe"))).unwrap();
-        assert!(rsp.contains("/lldignoreenv"));
-        assert!(rsp.contains("/out:foo.exe"));
-        assert!(rsp.contains("/nologo"));
-        assert!(!rsp.contains("/repro"));
     }
 }

@@ -48,6 +48,9 @@ mold-macho-arm64 = { workspace = true, optional = true }
 mold-macho-arm64e = { workspace = true, optional = true }
 mold-macho-x86_64 = { workspace = true, optional = true }
 mold-coff.workspace = true
+mold-coff-x86_64 = { workspace = true, optional = true }
+mold-coff-i386 = { workspace = true, optional = true }
+mold-coff-arm64 = { workspace = true, optional = true }
 
 [dev-dependencies]
 mold-tests = { path = "../tests" }
@@ -59,6 +62,7 @@ default = [
     "x86_64", "i386", "arm32", "arm32be", "arm64", "arm64be", "riscv64", "riscv64be", "riscv32", "riscv32be",
     "ppc64v2", "ppc32", "ppc64v1", "s390x", "sparc64", "m68k", "sh4", "sh4be", "loongarch64", "loongarch32",
     "macho-arm64", "macho-arm64e", "macho-x86_64",
+    "coff-x86_64", "coff-i386", "coff-arm64",
 ]
 system-allocator = []
 x86_64 = ["dep:mold-elf-x86_64"]
@@ -84,3 +88,6 @@ loongarch32 = ["dep:mold-elf-loongarch32"]
 macho-arm64 = ["dep:mold-macho-arm64"]
 macho-arm64e = ["dep:mold-macho-arm64e"]
 macho-x86_64 = ["dep:mold-macho-x86_64"]
+coff-x86_64 = ["dep:mold-coff-x86_64"]
+coff-i386 = ["dep:mold-coff-i386"]
+coff-arm64 = ["dep:mold-coff-arm64"]

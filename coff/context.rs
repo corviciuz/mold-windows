@@ -1,302 +1,343 @@
-//! Linker context for PE/COFF.
+//! All the state of one link. Input order gives a file both its ID
+//! and its priority when two equally strong symbols compete.
 
-use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::path::PathBuf;
 
-use mold_common::perf::{Timer, Timers};
+use mold_common::bytes::display;
+use mold_common::fatal;
+use mold_common::perf::Timers;
+use rayon::prelude::*;
 
-use crate::arch::Target;
-use crate::archive::ArchiveFile;
-use crate::cmdline::ParsedArgs;
-use crate::input_files::{ImportMember, ObjectFile, RelocTarget};
-use crate::rsrc::ResourceEntry;
-use crate::symbol::{SymbolId, SymbolTable};
+use crate::arch::{Address, Target};
+use crate::chunks::delay_imports::DelayImports;
+use crate::chunks::guard::GuardTables;
+use crate::chunks::imports::Imports;
+use crate::chunks::output_section::OutputSection;
+use crate::chunks::{ChunkId, Location};
+use crate::cmdline::Args;
+use crate::exports::Exports;
+use crate::input_files::{FileId, InputFile};
+use crate::input_sections::{InputSection, SectionId};
+use crate::resources::Resources;
+use crate::symbol::{MangledNames, Origin, Symbol, SymbolId, SymbolTable};
 
-#[derive(Debug)]
-pub struct OutputSection {
-    pub name: Vec<u8>,
-    /// Offset into `Context::coff_strtab` if `name.len() > 8` (`0` otherwise).
-    pub name_off: u32,
-    pub characteristics: u32,
-    pub rva: u32,
-    pub vsize: u32,
-    pub file_off: u32,
-    pub raw_size: u32,
-    /// `(obj_idx, sec_idx)` members in emitted order.
-    pub members: Vec<(u32, u32)>,
-    /// Offset and size of synthetic import thunks appended to `.text`.
-    pub thunk_offset: u32,
-    pub thunk_size: u32,
-    /// Zero-initialized tail bytes appended to `.data` (`.bss` and COMMON symbols).
-    pub bss_size: u32,
-    pub bss_offset: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImportTableKind {
-    Descriptor(&'static [u8]),
-    NullDescriptor,
-    NullThunk(&'static [u8]),
-}
-
-#[derive(Default)]
-pub struct IdataLayout {
-    pub sec_idx: Option<usize>,
-    pub has_classic: bool,
-    pub has_classic_terminator: bool,
-    pub bytes: Vec<u8>,
-    pub short_idt_off: u32,
-    pub short_idt_bytes: Vec<u8>,
-    pub short_tail_off: u32,
-    pub classic_idt_bytes_len: u32,
-    pub classic_iat_off: u32,
-    pub classic_iat_len: u32,
-    pub idt_rva: u32,
-    pub idt_size: u32,
-    pub iat_rva: u32,
-    pub iat_size: u32,
-    pub table_syms: Vec<(SymbolId, ImportTableKind)>,
-    pub table_sym_rvas: Vec<(SymbolId, u32)>,
-}
-
-#[derive(Default)]
-pub struct RelocLayout {
-    pub sec_idx: Option<usize>,
-    pub bytes: Vec<u8>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct PseudoRelocEntry {
-    pub imp_sym_id: SymbolId,
-    pub target_obj: u32,
-    pub target_sec: u32,
-    pub reloc_off: u32,
-    pub bits: u32,
-}
-
-#[derive(Default)]
-pub struct MinGwLayout {
-    pub rdata_sec_idx: Option<usize>,
-    pub ctor_header_off: Option<u32>,
-    pub dtor_header_off: Option<u32>,
-    pub pseudo_relocs: Vec<PseudoRelocEntry>,
-    pub pseudo_off: u32,
-    pub pseudo_bytes: Vec<u8>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ResolvedExport {
-    pub name: String,
-    pub import_symbol: Option<String>,
-    pub undecorate: bool,
-    pub sym_id: Option<SymbolId>,
-    pub forward_to: Option<String>,
-    pub ordinal: u16,
-    pub noname: bool,
-    pub data: bool,
-    pub private: bool,
-}
-
-#[derive(Default)]
-pub struct EdataLayout {
-    pub sec_idx: Option<usize>,
-    pub bytes: Vec<u8>,
-}
-
-#[derive(Default)]
-pub struct RsrcLayout {
-    pub sec_idx: Option<usize>,
-    pub bytes: Vec<u8>,
-    pub rva: u32,
-    pub size: u32,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct GuardTarget {
-    pub obj_idx: u32,
-    pub target: RelocTarget,
-}
-
-#[derive(Default)]
-pub struct GuardLayout {
-    pub fids: Vec<GuardTarget>,
-    pub longjmp: Vec<GuardTarget>,
-    pub iat: Vec<GuardTarget>,
-    pub ehcont: Vec<GuardTarget>,
-    pub safeseh: Vec<GuardTarget>,
-    pub fids_rva: u32,
-    pub longjmp_rva: u32,
-    pub iat_rva: u32,
-    pub ehcont_rva: u32,
-    pub safeseh_rva: u32,
-    pub rdata_off: u32,
-    pub rdata_bytes: Vec<u8>,
-}
-
-#[derive(Default)]
-pub struct RangeIsland {
-    pub after_member_count: usize,
-    pub offset: u32,
-    pub entries: Vec<(u32, GuardTarget)>, // (thunk_rva, target)
-}
-
-#[derive(Default)]
-pub struct DebugLayout {
-    pub dir_off: u32,
-    pub dir_rva: u32,
-    pub dir_size: u32,
-    pub bytes: Vec<u8>,
-    pub pdb_guid: [u8; 16],
-    pub pdb_age: u32,
-    pub rsds_path: Vec<u8>,
-}
-
-#[derive(Default)]
-pub struct DelayDllLayout {
-    pub dll_name: Vec<u8>,
-    pub import_indices: Vec<usize>,
-    pub desc_rva: u32,
-    pub module_handle_off: u32,
-    pub iat_off: u32,
-    pub int_off: u32,
-    pub tail_merge_rva: u32,
-}
-
-#[derive(Default)]
-pub struct DelayLayout {
-    pub rdata_off: u32,
-    pub rdata_size: u32,
-    pub rdata_bytes: Vec<u8>,
-    pub data_off: u32,
-    pub data_size: u32,
-    pub text_off: u32,
-    pub text_size: u32,
-    pub unwind_off: u32,
-    pub pdata_off: u32,
-    pub helper_sym_id: Option<SymbolId>,
-    pub dlls: Vec<DelayDllLayout>,
+/// Symbols shared by symbol resolution, layout and the PE data directories.
+/// Their IDs are stable even if a later archive supplies the definition.
+pub struct SyntheticSymbols {
+    pub image_base: SymbolId,
+    pub enclave_config: SymbolId,
+    pub tls_used: SymbolId,
+    pub load_config: SymbolId,
+    pub guard: [[SymbolId; 2]; 4],
+    pub guard_flags: SymbolId,
+    pub dll_startup: SymbolId,
+    pub startup: [(SymbolId, SymbolId); 4],
 }
 
 pub struct Context<E: Target> {
-    pub args: ParsedArgs,
-    pub objs: Vec<ObjectFile>,
-    pub lto_modules: Vec<crate::lto::LtoModule>,
-    pub lto_plugin: Option<crate::lto::LtoPlugin>,
-    pub imports: Vec<ImportMember>,
-    pub archives: Vec<ArchiveFile>,
+    pub args: Args,
+    pub files: Vec<InputFile>,
+    /// Selected regular objects in input order after archive extraction
+    /// and LTO. Keep the original IDs so symbol references stay valid.
+    pub object_ids: Vec<FileId>,
     pub symbols: SymbolTable,
-    pub forced_roots: Vec<SymbolId>,
-    pub output_sections: Vec<OutputSection>,
-    pub exports: Vec<ResolvedExport>,
-    pub resources: Vec<ResourceEntry>,
-    pub idata: IdataLayout,
-    pub edata: EdataLayout,
-    pub rsrc: RsrcLayout,
-    pub delay: DelayLayout,
+    pub syms: SyntheticSymbols,
+    pub roots: Vec<SymbolId>,
+    /// Pairs of __imp_f and f defined in the same image.
     pub local_imports: Vec<(SymbolId, SymbolId)>,
-    pub local_imports_rdata_off: u32,
-    pub guard: GuardLayout,
-    pub debug: DebugLayout,
-    pub reloc: RelocLayout,
-    pub mingw: MinGwLayout,
-    pub coff_strtab: Vec<u8>,
-    pub range_islands: Vec<RangeIsland>,
-    pub range_thunk_map: HashMap<(u32, u32, u32), u32>,
+    pub delay_helper: Option<SymbolId>,
+    pub entry: Option<SymbolId>,
     pub image_base: u64,
-    pub entry_sym: Option<SymbolId>,
-    pub entry_rva: u32,
-    pub base_of_code: u32,
-    pub size_of_code: u32,
-    pub size_of_initialized_data: u32,
-    pub size_of_uninitialized_data: u32,
-    pub size_of_headers: u32,
-    pub size_of_image: u32,
-    pub load_config_rva: u32,
-    pub load_config_size: u32,
-    pub tls_rva: u32,
-    pub tls_size: u32,
-    pub tls_align: u32,
-    pub exception_rva: u32,
-    pub exception_size: u32,
-    pub exception_sec_idx: Option<usize>,
-    pub exception_sec_off: u32,
+
+    // A PE section can contain many input sections and synthetic
+    // chunks. The data directories refer to the individual chunks.
+    pub output_sections: Vec<OutputSection>,
+    chunk_locations: [Location; ChunkId::Reloc as usize + 1],
+    pub headers_size: u32,
+    pub file_size: u32,
+    pub image_size: u32,
+    pub tls_alignment: u32,
+    pub pdata: Location,
+
+    pub imports: Imports,
+    pub delay_imports: DelayImports,
+    pub exports: Exports,
+    pub guard: GuardTables,
+    pub resources: Resources,
+    pub relocs: Vec<u8>,
+
     pub timers: Timers,
-    _marker: PhantomData<E>,
+    target: PhantomData<E>,
 }
 
 impl<E: Target> Context<E> {
-    pub fn new(args: ParsedArgs) -> Self {
-        let image_base = args.image_base.unwrap_or(E::DEFAULT_IMAGE_BASE);
-        let timers = if args.verbose { Timers::new() } else { Timers::disabled() };
+    pub fn new(args: Args) -> Self {
+        let image_base = args.image_base.unwrap_or(if args.dll {
+            E::DEFAULT_DLL_IMAGE_BASE
+        } else {
+            E::DEFAULT_IMAGE_BASE
+        });
+        let mut symbols = SymbolTable::new();
+        let mut sym = |name: &[u8]| symbols.intern(name);
+        let syms = SyntheticSymbols {
+            image_base: sym(b"__ImageBase"),
+            enclave_config: sym(b"__enclave_config"),
+            tls_used: sym(b"_tls_used"),
+            load_config: sym(b"_load_config_used"),
+            // Pointer/count pairs in the order of the guard tables.
+            guard: [
+                [sym(b"__guard_fids_table"), sym(b"__guard_fids_count")],
+                [sym(b"__guard_iat_table"), sym(b"__guard_iat_count")],
+                [sym(b"__guard_longjmp_table"), sym(b"__guard_longjmp_count")],
+                [sym(b"__guard_eh_cont_table"), sym(b"__guard_eh_cont_count")],
+            ],
+            guard_flags: sym(b"__guard_flags"),
+            dll_startup: sym(b"_DllMainCRTStartup"),
+            startup: [
+                (sym(b"main"), sym(b"mainCRTStartup")),
+                (sym(b"wmain"), sym(b"wmainCRTStartup")),
+                (sym(b"WinMain"), sym(b"WinMainCRTStartup")),
+                (sym(b"wWinMain"), sym(b"wWinMainCRTStartup")),
+            ],
+        };
         Self {
+            timers: if args.perf { Timers::new() } else { Timers::disabled() },
             args,
-            objs: Vec::new(),
-            lto_modules: Vec::new(),
-            lto_plugin: None,
-            imports: Vec::new(),
-            archives: Vec::new(),
-            symbols: SymbolTable::default(),
-            forced_roots: Vec::new(),
-            output_sections: Vec::new(),
-            exports: Vec::new(),
-            resources: Vec::new(),
-            idata: IdataLayout::default(),
-            edata: EdataLayout::default(),
-            rsrc: RsrcLayout::default(),
-            delay: DelayLayout::default(),
-            local_imports: Vec::new(),
-            local_imports_rdata_off: 0,
-            guard: GuardLayout::default(),
-            debug: DebugLayout::default(),
-            reloc: RelocLayout::default(),
-            mingw: MinGwLayout::default(),
-            coff_strtab: Vec::new(),
-            range_islands: Vec::new(),
-            range_thunk_map: HashMap::new(),
+            files: vec![],
+            object_ids: vec![],
+            symbols,
+            syms,
+            roots: vec![],
+            local_imports: vec![],
+            delay_helper: None,
+            entry: None,
             image_base,
-            entry_sym: None,
-            entry_rva: 0,
-            base_of_code: 0,
-            size_of_code: 0,
-            size_of_initialized_data: 0,
-            size_of_uninitialized_data: 0,
-            size_of_headers: 0,
-            size_of_image: 0,
-            load_config_rva: 0,
-            load_config_size: 0,
-            tls_rva: 0,
-            tls_size: 0,
-            tls_align: 1,
-            exception_rva: 0,
-            exception_size: 0,
-            exception_sec_idx: None,
-            exception_sec_off: 0,
-            timers,
-            _marker: PhantomData,
+            output_sections: vec![],
+            chunk_locations: Default::default(),
+            headers_size: 0,
+            file_size: 0,
+            image_size: 0,
+            tls_alignment: 1,
+            pdata: Location::default(),
+            imports: Imports::default(),
+            delay_imports: DelayImports::default(),
+            exports: Exports::default(),
+            guard: GuardTables::default(),
+            resources: Resources::default(),
+            relocs: vec![],
+            target: PhantomData,
         }
     }
 
-    pub fn wants_pdb(&self) -> bool {
-        !self.args.strip_debug && self.args.debug_info
+    pub fn chunk_location(&self, id: ChunkId) -> Location {
+        self.chunk_locations[id as usize]
     }
 
-    pub fn timer(&self, name: &str) -> Timer {
+    pub fn chunk_location_mut(&mut self, id: ChunkId) -> &mut Location {
+        &mut self.chunk_locations[id as usize]
+    }
+
+    pub fn chunk_rva(&self, id: ChunkId) -> u32 {
+        self.chunk_location(id).addr.rva
+    }
+
+    /// Starts a /time timer for a pass.
+    pub fn timer(&self, name: &str) -> mold_common::perf::Timer {
         self.timers.start(name)
     }
 
-    pub fn resolved_output_path(&self) -> PathBuf {
-        if let Some(out) = &self.args.output {
-            return out.clone();
+    // Import thunks are synthesized after GC. Make their helper available
+    // during archive extraction and LTO, then let the live imports decide
+    // whether to keep its code.
+    pub fn resolution_roots(&self) -> impl Iterator<Item = SymbolId> + '_ {
+        self.roots.iter().copied().chain(self.delay_helper)
+    }
+
+    #[cfg(test)]
+    pub fn push_object(&mut self, file: InputFile) {
+        self.object_ids.push(FileId(self.files.len() as u32));
+        self.files.push(file);
+    }
+
+    pub fn par_objects(&self) -> impl IndexedParallelIterator<Item = (FileId, &InputFile)> {
+        self.object_ids.par_iter().map(|&id| (id, &self.files[id.index()]))
+    }
+
+    #[inline]
+    pub fn section(&self, id: SectionId) -> &InputSection {
+        id.get(&self.files)
+    }
+
+    // Archive extraction follows synthetic aliases up to the first real
+    // owner. Ordinary lookups follow aliases but stop at an import slot.
+    // Use Brent's cycle detection to allow long chains without allocating
+    // storage or traversing any link twice in an acyclic chain.
+    #[inline]
+    pub fn follow_aliases(
+        &self,
+        mut id: SymbolId,
+        mut next: impl FnMut(&Symbol) -> Option<SymbolId>,
+    ) -> Option<SymbolId> {
+        let mut checkpoint = id;
+        let mut steps = 0usize;
+        while let Some(other) = next(&self.symbols[id]) {
+            if other == checkpoint {
+                return None;
+            }
+            id = other;
+            steps += 1;
+            if steps.is_power_of_two() {
+                checkpoint = id;
+            }
         }
-        let stem = self
-            .args
-            .inputs
-            .first()
-            .and_then(|p| p.file_stem())
-            .unwrap_or_else(|| std::ffi::OsStr::new("a"));
-        let mut name = stem.to_os_string();
-        name.push(if self.args.dll { ".dll" } else { ".exe" });
-        PathBuf::from(name)
+        Some(id)
+    }
+
+    #[inline]
+    pub fn try_canonical(&self, id: SymbolId) -> Option<SymbolId> {
+        self.follow_aliases(id, |sym| match sym.origin {
+            Origin::Alias(target) => Some(target),
+            _ => None,
+        })
+    }
+
+    /// Only actual definitions participate in /entry and /export name
+    /// matching. An /alternatename fallback applies to its exact spelling.
+    /// A weak external has a defining object but needs a defined target.
+    pub fn is_defined(&self, id: SymbolId) -> bool {
+        let sym = &self.symbols[id];
+        if sym.owner().is_none() && matches!(sym.origin, Origin::Alias(_)) {
+            return false;
+        }
+        // A weak external in an unselected library member can refer
+        // to a definition in another file. Check every required member.
+        let mut defined = false;
+        self.follow_aliases(id, |sym| {
+            if sym.owner().is_some_and(|d| !self.files[d.file.index()].is_compatible::<E>()) {
+                return None;
+            }
+            if let Origin::Alias(next) = sym.origin {
+                return Some(next);
+            }
+            defined = sym.origin != Origin::Undefined;
+            None
+        });
+        defined
+    }
+
+    /// A plain /entry or /export can stand for a unique C++ definition.
+    /// Do not make the undecorated name an alias in the symbol table.
+    /// Ordinary C references to that name still require a C definition.
+    /// Keep the original ID if there is no match. A library added in
+    /// the next round can still provide a definition of that name.
+    pub fn resolve_undecorated(
+        &self,
+        names: &MangledNames,
+        plain: SymbolId,
+    ) -> Result<SymbolId, String> {
+        let name = self.symbols[plain].name;
+        if self.is_defined(plain) {
+            return Ok(plain);
+        }
+        let mut matches = names.get(name).iter().copied().filter(|&id| self.is_defined(id));
+        let Some(id) = matches.next() else { return Ok(plain) };
+        if let Some(other) = matches.next() {
+            return Err(format!(
+                "cannot find unique match for symbol {}: {} and {}",
+                display(name),
+                display(self.symbols[id].name),
+                display(self.symbols[other].name)
+            ));
+        }
+        Ok(id)
+    }
+
+    #[inline]
+    pub fn canonical(&self, id: SymbolId) -> SymbolId {
+        self.try_canonical(id).unwrap_or_else(|| fatal!("cyclic alias for {}", self.symbols[id]))
+    }
+
+    #[inline]
+    pub fn symbol_addr(&self, id: SymbolId) -> Option<Address> {
+        self.symbols[self.canonical(id)].addr
+    }
+
+    #[cfg(test)]
+    pub fn lookup_addr(&self, name: &[u8]) -> Option<Address> {
+        self.symbols.lookup(name).and_then(|id| self.symbol_addr(id))
+    }
+
+    // Base relocation collection and CodeView segment references only
+    // need the section number. Do not compute a local symbol's address.
+    pub fn symbol_section(&self, file: FileId, raw: u32) -> Option<u16> {
+        let obj = &self.files[file.index()];
+        let id = obj.symbols[raw as usize];
+        if id.is_global() {
+            return self.symbol_addr(id).map(|addr| addr.section);
+        }
+        match obj.local_origin(file, raw) {
+            Origin::Section(sec, _) => sec.output_section(&self.files),
+            Origin::Absolute(_) => Some(0),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn address(&self, file: FileId, raw: u32) -> Option<Address> {
+        let obj = &self.files[file.index()];
+        let id = obj.symbols[raw as usize];
+        if id.is_global() {
+            return self.symbol_addr(id);
+        }
+        match obj.local_origin(file, raw) {
+            Origin::Section(sec, offset) => sec.addr(&self.files).map(|a| a.plus(offset)),
+            Origin::Absolute(value) => Some(Address::absolute(value)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::X86_64;
+
+    #[test]
+    fn undecorated_names() {
+        let mut ctx = Context::<X86_64>::new(Args::default());
+        let plain = ctx.symbols.intern(b"answer");
+        let cpp = ctx.symbols.intern(b"?answer@@YAHH@Z");
+        let alt = ctx.symbols.intern(b"fallback");
+        let other = ctx.symbols.intern(b"?answer@ns@@YAHH@Z");
+        let missing = ctx.symbols.intern(b"missing");
+        let mut names = MangledNames::default();
+        names.find(&ctx.symbols, [plain, other, cpp].into_iter());
+        ctx.symbols[alt].origin = Origin::Absolute(1);
+        ctx.symbols[other].origin = Origin::Alias(missing);
+        assert_eq!(ctx.resolve_undecorated(&names, plain).unwrap(), plain);
+
+        // A decorated alternate does not add an overload, even when
+        // its target exists. A plain alternate is a last resort.
+        ctx.symbols[other].origin = Origin::Alias(alt);
+        assert_eq!(ctx.resolve_undecorated(&names, other).unwrap(), other);
+        assert_eq!(ctx.resolve_undecorated(&names, plain).unwrap(), plain);
+        ctx.symbols[plain].origin = Origin::Alias(alt);
+        assert_eq!(ctx.resolve_undecorated(&names, plain).unwrap(), plain);
+        ctx.symbols[cpp].origin = Origin::Absolute(2);
+        assert_eq!(ctx.resolve_undecorated(&names, plain).unwrap(), cpp);
+
+        // A later library can introduce an overload whose name sorts
+        // first. The diagnostic must not depend on symbol ID allocation.
+        let overload = ctx.symbols.intern(b"?answer@@YAHF@Z");
+        ctx.symbols[overload].origin = Origin::Absolute(4);
+        names.find(&ctx.symbols, [plain].into_iter());
+        assert_eq!(
+            ctx.resolve_undecorated(&names, plain).unwrap_err(),
+            "cannot find unique match for symbol answer: ?answer@@YAHF@Z and ?answer@@YAHH@Z"
+        );
+
+        ctx.symbols[plain].origin = Origin::Absolute(3);
+        assert_eq!(ctx.resolve_undecorated(&names, plain).unwrap(), plain);
+        assert_eq!(ctx.resolve_undecorated(&names, cpp).unwrap(), cpp);
     }
 }
