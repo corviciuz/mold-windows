@@ -140,9 +140,17 @@ fn strip_verbatim_prefix(s: &str) -> String {
     }
 }
 
+fn is_empty_pdb_module(obj: &ObjectFile) -> bool {
+    !obj.sections.iter().any(|s| {
+        (s.live && s.raw_size > 0) || matches!(s.name, b".debug$S" | b".debug$T" | b".debug$P")
+    })
+}
+
 fn compute_pdb_guid<E: Target>(ctx: &Context<E>) -> [u8; 16] {
+    let active_objs: Vec<&ObjectFile> =
+        ctx.objs.iter().filter(|o| !is_empty_pdb_module(o)).collect();
     let mut h1: u64 = 0x6c62_272e_07bb_0142 ^ u64::from(ctx.args.timestamp);
-    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15 ^ (ctx.objs.len() as u64);
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15 ^ (active_objs.len() as u64);
 
     let mix = |acc: &mut u64, bytes: &[u8]| {
         for &b in bytes {
@@ -154,7 +162,7 @@ fn compute_pdb_guid<E: Target>(ctx: &Context<E>) -> [u8; 16] {
     // Always derive the PDB GUID deterministically from content hashes (independent of time/PID).
     mix(&mut h1, ctx.args.machine.as_bytes());
     mix(&mut h2, &ctx.image_base.to_le_bytes());
-    for obj in &ctx.objs {
+    for obj in active_objs {
         mix(&mut h1, &obj.sections.len().to_le_bytes());
         for sec in &obj.sections {
             if sec.live {
@@ -196,11 +204,20 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
     // 1. Merge `.debug$T` / `.debug$H` / `.debug$P` / TypeServers into global TPI & IPI
     let merged = cv::merge_all_types(ctx);
 
+    // Leave objects with neither live sections nor debug info out of the PDB module list (4f270c43d).
+    let mut active_objs: Vec<usize> = Vec::with_capacity(ctx.objs.len());
+    let mut obj_to_mod: Vec<Option<usize>> = vec![None; ctx.objs.len()];
+    for (obj_idx, obj) in ctx.objs.iter().enumerate() {
+        if !is_empty_pdb_module(obj) {
+            obj_to_mod[obj_idx] = Some(active_objs.len());
+            active_objs.push(obj_idx);
+        }
+    }
+
     // 2. Collect file checksums in parallel, then intern `/names` string table (PDB path first at offset 1 just like LLD)
-    let prep_files: Vec<(Vec<RawFileChecksum>, FxHashMap<(usize, u32), u32>)> = ctx
-        .objs
+    let prep_files: Vec<(Vec<RawFileChecksum>, FxHashMap<(usize, u32), u32>)> = active_objs
         .par_iter()
-        .map(|obj| prepare_obj_file_checksums(obj, ctx))
+        .map(|&obj_idx| prepare_obj_file_checksums(&ctx.objs[obj_idx], ctx))
         .collect();
 
     let mut names = StringTableBuilder::new();
@@ -222,19 +239,19 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
         mod_file_maps.push(off_map);
     }
 
-    // 3. Rewrite all module `.debug$S` streams in parallel
-    let rewritten_mods: Vec<RewrittenModule> = ctx
-        .objs
+    // 3. Rewrite all active module `.debug$S` streams in parallel
+    let rewritten_mods: Vec<RewrittenModule> = active_objs
         .par_iter()
         .enumerate()
-        .map(|(obj_idx, obj)| {
+        .map(|(mod_idx, &obj_idx)| {
             rewrite_module_debug_s(
                 ctx,
                 obj_idx,
-                obj,
+                mod_idx,
+                &ctx.objs[obj_idx],
                 &merged,
-                &mod_file_tables[obj_idx],
-                &mod_file_maps[obj_idx],
+                &mod_file_tables[mod_idx],
+                &mod_file_maps[mod_idx],
             )
         })
         .collect();
@@ -243,7 +260,7 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
     let linker_mod_stream = build_linker_module_stream(ctx, &pdb_display);
     let sec_hdr_stream = build_section_headers_stream(ctx);
     let sec_map_bytes = build_section_map(ctx);
-    let sec_contribs_bytes = build_section_contribs(ctx);
+    let sec_contribs_bytes = build_section_contribs(ctx, &obj_to_mod);
     let ec_substream = {
         let mut ec = StringTableBuilder::new();
         ec.intern(pdb_display.as_bytes());
@@ -283,6 +300,7 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
                     || {
                         let dbi = build_dbi_stream(
                             ctx,
+                            &active_objs,
                             &rewritten_mods,
                             total_mods,
                             pdb_ni,
@@ -357,6 +375,7 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
         let empty_ec = StringTableBuilder::new().finish();
         let stripped_dbi = build_dbi_stream(
             ctx,
+            &[],
             &[],
             0,
             0,
@@ -718,6 +737,7 @@ fn resolve_reloc_target<E: Target>(
 fn rewrite_module_debug_s<E: Target>(
     ctx: &Context<E>,
     obj_idx: usize,
+    mod_idx: usize,
     obj: &ObjectFile,
     merged: &MergedTypes,
     file_entries: &[FileChecksumEntry],
@@ -729,7 +749,7 @@ fn rewrite_module_debug_s<E: Target>(
     let mut c13_out = Vec::new();
     let mut proc_refs = Vec::new();
     let mut global_syms = Vec::new();
-    let imod = (obj_idx + 1) as u16;
+    let imod = (mod_idx + 1) as u16;
 
     for (sec_idx, sec) in obj.sections.iter().enumerate() {
         if sec.name != b".debug$S" || sec.data.len() < 4 || read_ul32(&sec.data[0..4]) != CV_SIGNATURE_C13 {
@@ -1626,10 +1646,13 @@ fn build_section_map<E: Target>(ctx: &Context<E>) -> Vec<u8> {
     out
 }
 
-fn build_section_contribs<E: Target>(ctx: &Context<E>) -> Vec<u8> {
+fn build_section_contribs<E: Target>(ctx: &Context<E>, obj_to_mod: &[Option<usize>]) -> Vec<u8> {
     let mut entries = Vec::new();
     for (obj_idx, obj) in ctx.objs.iter().enumerate() {
-        let imod = obj_idx as u16;
+        let Some(mod_idx) = obj_to_mod[obj_idx] else {
+            continue;
+        };
+        let imod = mod_idx as u16;
         for sec in &obj.sections {
             if !sec.live || sec.raw_size == 0 {
                 continue;
@@ -1659,6 +1682,7 @@ fn build_section_contribs<E: Target>(ctx: &Context<E>) -> Vec<u8> {
 #[allow(clippy::too_many_arguments)]
 fn build_dbi_stream<E: Target>(
     ctx: &Context<E>,
+    active_objs: &[usize],
     mods: &[RewrittenModule],
     total_mods: usize,
     linker_pdb_ni: u32,
@@ -1673,10 +1697,11 @@ fn build_dbi_stream<E: Target>(
     // 1. Module Info substream
     let mut mod_info = Vec::new();
     if !stripped {
-        for (obj_idx, obj) in ctx.objs.iter().enumerate() {
-            let m = &mods[obj_idx];
-            let mod_stream = (FIRST_MOD_STREAM + obj_idx) as u16;
-            let num_files = mod_file_tables[obj_idx].len() as u16;
+        for (mod_idx, &obj_idx) in active_objs.iter().enumerate() {
+            let obj = &ctx.objs[obj_idx];
+            let m = &mods[mod_idx];
+            let mod_stream = (FIRST_MOD_STREAM + mod_idx) as u16;
+            let num_files = mod_file_tables[mod_idx].len() as u16;
             let name_s = strip_verbatim_prefix(&obj.name.to_string_lossy());
             let mut first_sc = None::<(u16, i32, i32, u32, u32)>;
             for sec in &obj.sections {
@@ -1722,7 +1747,7 @@ fn build_dbi_stream<E: Target>(
 
     // 2. FileInfo substream
     let mut file_info = Vec::new();
-    if !stripped && !ctx.objs.is_empty() {
+    if !stripped && !active_objs.is_empty() {
         let num_mods = total_mods as u16;
         let mut total_files: u32 = 0;
         let mut mod_indices = Vec::with_capacity(total_mods);
@@ -2095,5 +2120,56 @@ mod tests {
         let id1 = resolve_file_id(&off_map, 1, 0).unwrap();
         assert_ne!(id0, id1);
         assert_eq!(entries[1].checksum[..4], [0x22, 0x33, 0x44, 0x55]);
+    }
+
+    #[test]
+    fn omits_empty_objects_from_pdb_modules_and_guid() {
+        let mk_obj = |name: &str, secs: Vec<InputSection>| ObjectFile {
+            name: PathBuf::from(name),
+            sections: secs,
+            drectve: &[],
+            ext_symbols: Vec::new(),
+            reloc_targets: Vec::new(),
+            num_raw_syms: 0,
+            guard_fids: Vec::new(),
+            guard_longjmp: Vec::new(),
+            guard_iat: Vec::new(),
+            guard_ehcont: Vec::new(),
+            sxdata: Vec::new(),
+            feat_00: None,
+            has_addrsig: false,
+            addrsig_syms: Vec::new(),
+            llvm_lto_bitcode: None,
+            is_archive_member: false,
+        };
+        let empty = mk_obj("tmp1/symbols.o", Vec::new());
+        let pch = mk_obj(
+            "header.obj",
+            vec![InputSection {
+                name: b".debug$P",
+                base_name: b".debug$P",
+                suffix: b"",
+                characteristics: 0,
+                align: 4,
+                raw_size: 4,
+                data: &[4, 0, 0, 0],
+                relocs: &[],
+                comdat_selection: 0,
+                comdat_assoc_sec: None,
+                comdat_leader_sym: None,
+                live: false,
+                addrsig: false,
+                folded_into: None,
+                out_sec_idx: 0,
+                out_offset: 0,
+            }],
+        );
+        assert!(is_empty_pdb_module(&empty));
+        assert!(!is_empty_pdb_module(&pch));
+        let mut ctx1 = Context::<X86_64>::new(ParsedArgs::default());
+        ctx1.objs = vec![empty];
+        let mut ctx2 = Context::<X86_64>::new(ParsedArgs::default());
+        ctx2.objs = vec![mk_obj("tmp2/symbols.o", Vec::new())];
+        assert_eq!(compute_pdb_guid(&ctx1), compute_pdb_guid(&ctx2));
     }
 }

@@ -191,6 +191,7 @@ pub struct ParsedArgs {
     pub linkrepro_dir: Option<PathBuf>,
     pub ignore_env: bool,
     pub functionpadmin: bool,
+    pub unsupported_warnings: Vec<String>,
     pub strip_debug: bool,
     pub output_def: Option<PathBuf>,
     pub kill_at: bool,
@@ -289,6 +290,7 @@ impl Default for ParsedArgs {
             linkrepro_dir: None,
             ignore_env: false,
             functionpadmin: false,
+            unsupported_warnings: Vec::new(),
             strip_debug: false,
             output_def: None,
             kill_at: false,
@@ -834,7 +836,9 @@ fn apply_flag(
         } else if key.eq_ignore_ascii_case("swaprun")
             || key.eq_ignore_ascii_case("mapinfo")
             || key.eq_ignore_ascii_case("errorlimit")
-            || key.eq_ignore_ascii_case("incremental")
+        {
+            parsed.unsupported_warnings.push(format!("ignoring unsupported /{key}"));
+        } else if key.eq_ignore_ascii_case("incremental")
             || key.eq_ignore_ascii_case("errorreport")
             || key.eq_ignore_ascii_case("tlbid")
         {
@@ -897,6 +901,9 @@ pub fn parse_args(args: &[Cow<'static, OsStr>]) -> ParsedArgs {
 
     if parsed.functionpadmin {
         warn!("ignoring unsupported /functionpadmin");
+    }
+    for msg in parsed.unsupported_warnings.drain(..) {
+        warn!("{msg}");
     }
 
     if !parsed.ignore_env

@@ -172,6 +172,8 @@ pub struct DelayLayout {
     pub data_size: u32,
     pub text_off: u32,
     pub text_size: u32,
+    pub unwind_off: u32,
+    pub pdata_off: u32,
     pub helper_sym_id: Option<SymbolId>,
     pub dlls: Vec<DelayDllLayout>,
 }

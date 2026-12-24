@@ -482,6 +482,14 @@ pub fn build_delay_rdata<E: Target>(ctx: &mut Context<E>, rdata_rva: u32, data_r
         desc.write(&mut buf[d_off..d_off + size_of::<DelayLoadDescriptor>()]);
     }
 
+    if !E::DELAY_UNWIND.is_empty() {
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+        ctx.delay.unwind_off = base_off + buf.len() as u32;
+        buf.extend_from_slice(E::DELAY_UNWIND);
+    }
+
     ctx.delay.rdata_size = buf.len() as u32;
     ctx.delay.rdata_bytes = buf;
 }

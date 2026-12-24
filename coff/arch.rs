@@ -16,6 +16,7 @@ pub trait Target: Copy + Default + Send + Sync + 'static {
     const PDATA_ENTRY_SIZE: usize;
     const DELAY_THUNK_SIZE: u32;
     const DELAY_TAIL_MERGE_SIZE: u32;
+    const DELAY_UNWIND: &'static [u8] = &[];
     const RANGE_THUNK_SIZE: u32;
 
     /// Returns byte slice width read/written for `reloc_type`.
@@ -48,6 +49,9 @@ pub trait Target: Copy + Default + Send + Sync + 'static {
 
     /// Writes a per-DLL `__tailMerge` stub invoking `__delayLoadHelper2(desc_va, ...)`.
     fn write_delay_tail_merge(buf: &mut [u8], stub_va: u64, desc_va: u64, helper_va: u64);
+
+    /// Writes a `RUNTIME_FUNCTION` entry covering one `__tailMerge` stub at `stub_rva`.
+    fn write_delay_pdata(_buf: &mut [u8], _stub_rva: u32, _unwind_rva: u32) {}
 
     /// Returns optional base-reloc offsets (relative to thunk/stub start) for non-64-bit targets.
     fn delay_thunk_relocs(_thunk_rva: u32) -> &'static [u32] {

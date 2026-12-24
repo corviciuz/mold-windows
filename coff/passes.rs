@@ -315,6 +315,14 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
             IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
             &mut osecs,
         );
+        if !E::DELAY_UNWIND.is_empty() && E::PDATA_ENTRY_SIZE > 0 {
+            let pdata_target = resolve_merge_target(b".pdata", &merges, ctx.args.mingw);
+            ensure_osec(
+                pdata_target,
+                IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+                &mut osecs,
+            );
+        }
     }
 
     let has_local_imports = !ctx.local_imports.is_empty();
@@ -462,11 +470,19 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
             .cmp(&section_order_rank(&b.name, b.characteristics))
     });
 
+    let pdata_target = resolve_merge_target(b".pdata", &merges, ctx.args.mingw);
+    let delay_pdata_size = if has_delay && !E::DELAY_UNWIND.is_empty() && E::PDATA_ENTRY_SIZE > 0 {
+        (ctx.delay.dlls.len() * E::PDATA_ENTRY_SIZE) as u64
+    } else {
+        0
+    };
+
     // Drop empty output sections (Windows PE loader rejects VirtualSize == 0)
     // before assigning intra-section offsets and appending `.idata` / `.edata`.
     osecs.retain(|o| {
         o.thunk_size > 0
             || (o.name == b".text" && has_delay)
+            || (o.name == pdata_target && delay_pdata_size > 0)
             || (o.name == b".data" && (!common_syms.is_empty() || has_delay))
             || (o.name == b".rdata" && (need_mingw_rdata || has_delay || has_guard_tables || has_debug_dir || has_local_imports))
             || o.members
@@ -594,10 +610,26 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
 
         let slot_sz = if E::IS_64 { 8u64 } else { 4u64 };
         let mut pdata_range: Option<(u32, u32)> = None;
+        let is_pdata_osec = osec.name == pdata_target;
+        let mut delay_pdata_inserted = false;
         for (m_pos, &(obj_idx, sec_idx)) in osec.members.iter().enumerate() {
             let sec = &mut ctx.objs[obj_idx as usize].sections[sec_idx as usize];
             if sec.is_bss() && sec.base_name != b".tls" {
                 continue;
+            }
+            if is_pdata_osec
+                && delay_pdata_size > 0
+                && !delay_pdata_inserted
+                && pdata_range.is_some()
+                && !(sec.base_name == b".pdata" || sec.base_name.starts_with(b".pdata."))
+            {
+                init_off = align_to(init_off, 4);
+                let start = init_off as u32;
+                ctx.delay.pdata_off = start;
+                init_off += delay_pdata_size;
+                let end = init_off as u32;
+                pdata_range = Some((pdata_range.unwrap().0, end));
+                delay_pdata_inserted = true;
             }
             if sec.base_name == b".tls" {
                 ctx.tls_align = ctx.tls_align.max(sec.align);
@@ -662,6 +694,18 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
                 classic_iat_end = init_off as u32;
             }
             let _ = m_pos;
+        }
+        if is_pdata_osec && delay_pdata_size > 0 && !delay_pdata_inserted {
+            init_off = align_to(init_off, 4);
+            let start = init_off as u32;
+            ctx.delay.pdata_off = start;
+            init_off += delay_pdata_size;
+            let end = init_off as u32;
+            pdata_range = Some(match pdata_range {
+                Some((prev_s, _)) => (prev_s, end),
+                None => (start, end),
+            });
+            has_init = true;
         }
         if let Some((start, end)) = pdata_range {
             ctx.exception_sec_idx = Some(osec_idx);
@@ -2035,6 +2079,29 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
                     thunk_cursor_rva += E::DELAY_THUNK_SIZE;
                 }
                 thunk_cursor_rva += E::DELAY_TAIL_MERGE_SIZE;
+            }
+        }
+
+        // Write synthetic `.pdata` entries for delay-load `__tailMerge` stubs before sorting.
+        if ctx.exception_sec_idx == Some(osec_idx)
+            && !E::DELAY_UNWIND.is_empty()
+            && E::PDATA_ENTRY_SIZE > 0
+            && !ctx.delay.dlls.is_empty()
+        {
+            let rdata_rva = ctx
+                .output_sections
+                .iter()
+                .find(|o| o.name == b".rdata")
+                .map_or(0, |o| o.rva);
+            let unwind_rva = rdata_rva + ctx.delay.unwind_off;
+            let mut cursor = ctx.delay.pdata_off as usize;
+            for dll in &ctx.delay.dlls {
+                E::write_delay_pdata(
+                    &mut sec_buf[cursor..cursor + E::PDATA_ENTRY_SIZE],
+                    dll.tail_merge_rva,
+                    unwind_rva,
+                );
+                cursor += E::PDATA_ENTRY_SIZE;
             }
         }
 

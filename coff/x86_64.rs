@@ -20,6 +20,8 @@ impl Target for X86_64 {
     const PDATA_ENTRY_SIZE: usize = 12;
     const DELAY_THUNK_SIZE: u32 = 12;
     const DELAY_TAIL_MERGE_SIZE: u32 = 119;
+    // UNWIND_INFO v1: prologue 24 bytes (after `sub rsp, 0x68`), 1 code: UWOP_ALLOC_SMALL(104).
+    const DELAY_UNWIND: &'static [u8] = &[1, 24, 1, 0, 24, 0xC2, 0, 0];
     const RANGE_THUNK_SIZE: u32 = 0;
 
     fn reloc_width(reloc_type: u16) -> usize {
@@ -140,6 +142,12 @@ impl Target for X86_64 {
         write_il32(&mut buf[54..58], desc_disp);
         let call_disp = (helper_va as i64).wrapping_sub((stub_va + 63) as i64) as i32;
         write_il32(&mut buf[59..63], call_disp);
+    }
+
+    fn write_delay_pdata(buf: &mut [u8], stub_rva: u32, unwind_rva: u32) {
+        write_il32(&mut buf[0..4], stub_rva as i32);
+        write_il32(&mut buf[4..8], (stub_rva + Self::DELAY_TAIL_MERGE_SIZE) as i32);
+        write_il32(&mut buf[8..12], unwind_rva as i32);
     }
 }
 
