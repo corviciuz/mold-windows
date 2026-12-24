@@ -11,16 +11,34 @@ use mold_common::path::clean_path;
 use mold_common::response_file::append_argument;
 use mold_common::tar::TarWriter;
 
-use crate::cmdline::{ParsedArgs, VERSION_BANNER};
+use crate::cmdline::{ParsedArgs, VERSION_BANNER, find_library};
 
 static CAPTURE: OnceLock<Mutex<BTreeMap<PathBuf, Vec<u8>>>> = OnceLock::new();
-
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
 static RAW_ARGV: OnceLock<Vec<OsString>> = OnceLock::new();
 
 pub fn init(enabled: bool) {
     if enabled {
         CAPTURE.get_or_init(Default::default);
     }
+}
+
+pub fn set_root(root: PathBuf) {
+    let _ = ROOT.set(root);
+}
+
+pub fn replaying() -> bool {
+    ROOT.get().is_some()
+}
+
+pub fn is_under_root(path: &Path) -> bool {
+    ROOT.get().is_some_and(|r| path.starts_with(r))
+}
+
+/// Redirects an absolute path (e.g. inside a thin archive) into `--repro-root` when replaying.
+pub fn rooted(path: &Path) -> Option<PathBuf> {
+    let root = ROOT.get()?;
+    archive_path(root, path)
 }
 
 pub fn set_argv(argv: &[Cow<'static, OsStr>]) {
@@ -106,7 +124,7 @@ fn push_path_arg(out: &mut Vec<u8>, prefix: &[u8], path: &Path) {
 }
 
 fn build_response(args: &ParsedArgs, raw_argv: &[Cow<'static, OsStr>], output: &Path) -> Vec<u8> {
-    let mut out = b"/lldignoreenv\n".to_vec();
+    let mut out = b"/lldignoreenv\n--repro-root=files\n".to_vec();
     for dir in std::iter::once(Path::new(".")).chain(args.lib_paths.iter().map(PathBuf::as_path)) {
         if let Some(rel) = relative_archive_path(dir) {
             push_path_arg(&mut out, b"/libpath:", &rel);
@@ -128,15 +146,17 @@ fn build_response(args: &ParsedArgs, raw_argv: &[Cow<'static, OsStr>], output: &
             };
             let k = key.to_ascii_lowercase();
             match k.as_str() {
-                "repro" | "linkrepro" | "libpath" | "lldignoreenv" | "lldltocache" | "out" => {
+                "repro" | "repro-root" | "linkrepro" | "libpath" | "lldignoreenv" | "lldltocache" | "out" => {
                     continue;
                 }
                 "wholearchive" => {
-                    if let Some(v) = val
-                        && let Some(rel) = relative_archive_path(Path::new(v))
-                    {
-                        push_path_arg(&mut out, b"/wholearchive:", &rel);
-                        continue;
+                    if let Some(v) = val {
+                        let resolved = find_library(v, &args.lib_paths)
+                            .unwrap_or_else(|| PathBuf::from(v));
+                        if let Some(rel) = relative_archive_path(&resolved) {
+                            push_path_arg(&mut out, b"/wholearchive:", &rel);
+                            continue;
+                        }
                     }
                 }
                 "def" | "manifestinput" | "natvis" => {
@@ -160,8 +180,10 @@ fn build_response(args: &ParsedArgs, raw_argv: &[Cow<'static, OsStr>], output: &
             }
             append_argument(&mut out, arg.as_encoded_bytes());
         } else {
-            let p = Path::new(arg);
-            if let Some(rel) = relative_archive_path(p) {
+            let s = arg.to_string_lossy();
+            let resolved = find_library(&s, &args.lib_paths)
+                .unwrap_or_else(|| PathBuf::from(arg));
+            if let Some(rel) = relative_archive_path(&resolved) {
                 push_path_arg(&mut out, b"", &rel);
             } else {
                 append_argument(&mut out, arg.as_encoded_bytes());

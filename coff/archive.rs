@@ -166,13 +166,14 @@ impl ArchiveFile {
         if self.is_thin {
             let rel = PathBuf::from(mold_common::bytes::os_str(member_name));
             let resolved = if rel.is_absolute() {
-                rel
+                crate::repro::rooted(&rel).unwrap_or(rel)
             } else if let Some(dir) = self.mf.name.parent() {
                 dir.join(rel)
             } else {
                 rel
             };
             let mf = MappedFile::must_open(&resolved);
+            crate::repro::record(&resolved, mf.data());
             return Some((resolved, mf.data()));
         }
         let body_start = offset + HEADER_SIZE;

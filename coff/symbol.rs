@@ -139,15 +139,44 @@ impl SymbolTable {
         self.map.get(name).copied()
     }
 
-    /// Resolves alias chains to the concrete target `SymbolId`.
+    /// Resolves alias chains of arbitrary length to the concrete target `SymbolId`.
+    /// Stops cleanly on cycles (returning the cycle entry node).
     pub fn resolve_alias(&self, mut id: SymbolId) -> SymbolId {
-        for _ in 0..32 {
-            match self.syms[id as usize].kind {
-                SymbolKind::Alias(target) => id = target,
-                _ => break,
+        let mut slow = id;
+        let mut step = false;
+        while let SymbolKind::Alias(target) = self.syms[id as usize].kind {
+            id = target;
+            if step {
+                if let SymbolKind::Alias(next_slow) = self.syms[slow as usize].kind {
+                    slow = next_slow;
+                }
+                if id == slow {
+                    break;
+                }
             }
+            step = !step;
         }
         id
+    }
+
+    /// Returns `true` if following `SymbolKind::Alias` edges from `start` enters a cycle.
+    pub fn has_alias_cycle(&self, start: SymbolId) -> bool {
+        let mut slow = start;
+        let mut fast = start;
+        while let SymbolKind::Alias(t1) = self.syms[fast as usize].kind {
+            let SymbolKind::Alias(t2) = self.syms[t1 as usize].kind else {
+                return false;
+            };
+            let SymbolKind::Alias(s1) = self.syms[slow as usize].kind else {
+                return false;
+            };
+            slow = s1;
+            fast = t2;
+            if slow == fast {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -194,5 +223,25 @@ mod tests {
         assert_eq!(demangle_name(b"__Z3fooi").as_deref(), Some("foo(int)"));
         assert_eq!(demangle_name(b"_ZN3foo3barE").as_deref(), Some("foo::bar"));
         assert_eq!(demangle_name(b"plain_c_sym"), None);
+    }
+
+    #[test]
+    fn resolves_long_alias_chains_and_detects_cycles() {
+        let mut st = SymbolTable::default();
+        let mut ids = Vec::new();
+        for i in 0..310 {
+            let name: &'static [u8] = Vec::leak(format!("x{i}").into_bytes());
+            ids.push(st.get_or_intern(name));
+        }
+        for i in 0..300 {
+            st.syms[ids[i] as usize].kind = SymbolKind::Alias(ids[i + 1]);
+        }
+        st.syms[ids[300] as usize].kind = SymbolKind::DefinedSection;
+        assert!(!st.has_alias_cycle(ids[0]));
+        assert_eq!(st.resolve_alias(ids[0]), ids[300]);
+
+        // Introduce cycle x300 -> x137.
+        st.syms[ids[300] as usize].kind = SymbolKind::Alias(ids[137]);
+        assert!(st.has_alias_cycle(ids[0]));
     }
 }

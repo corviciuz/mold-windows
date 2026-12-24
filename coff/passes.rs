@@ -293,6 +293,15 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
     let has_bss_members = osecs.iter().any(|o| {
         o.members.iter().any(|&(oi, si)| ctx.objs[oi as usize].sections[si as usize].is_bss())
     });
+    // Order COMMON symbols by winning owner object, alignment, then symbol table order.
+    common_syms.sort_by_key(|&sid| {
+        let sym = &ctx.symbols.syms[sid as usize];
+        let f = match sym.file {
+            Some(FileId::Obj(oi)) => oi,
+            _ => u32::MAX,
+        };
+        (f, sym.common_align, sid)
+    });
     if !common_syms.is_empty() || has_bss_members {
         ensure_osec(
             b".data",

@@ -456,17 +456,7 @@ fn add_object<E: Target>(
                 }
             } else if ext.value > 0 {
                 let size = u64::from(ext.value);
-                let align = if size >= 16 {
-                    16
-                } else if size >= 8 {
-                    8
-                } else if size >= 4 {
-                    4
-                } else if size >= 2 {
-                    2
-                } else {
-                    1
-                };
+                let align = 1u32 << (63 - size.leading_zeros()).min(5);
                 let sym = &mut ctx.symbols.syms[gid as usize];
                 match sym.kind {
                     SymbolKind::Undefined | SymbolKind::WeakExternal => {
@@ -1079,14 +1069,14 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
 
             let mut alias_activated = false;
             for &(from_id, to_id) in &state.alternates {
-                if !ctx.symbols.syms[from_id as usize].is_defined()
-                    && ctx.symbols.resolve_alias(to_id) != from_id
-                {
+                if !ctx.symbols.syms[from_id as usize].is_defined() {
                     ctx.symbols.syms[from_id as usize].kind = SymbolKind::Alias(to_id);
-                    if !ctx.symbols.syms[to_id as usize].is_defined() {
-                        state.undef_queue.push_back(to_id);
+                    if ctx.symbols.resolve_alias(to_id) != from_id {
+                        if !ctx.symbols.syms[to_id as usize].is_defined() {
+                            state.undef_queue.push_back(to_id);
+                        }
+                        alias_activated = true;
                     }
-                    alias_activated = true;
                 }
             }
             if alias_activated {
@@ -1095,14 +1085,14 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
 
             let mut weak_activated = false;
             for &(sym_id, target_id, _chars) in &state.weak_externals {
-                if ctx.symbols.syms[sym_id as usize].kind == SymbolKind::WeakExternal
-                    && ctx.symbols.resolve_alias(target_id) != sym_id
-                {
+                if ctx.symbols.syms[sym_id as usize].kind == SymbolKind::WeakExternal {
                     ctx.symbols.syms[sym_id as usize].kind = SymbolKind::Alias(target_id);
-                    if !ctx.symbols.syms[target_id as usize].is_defined() {
-                        state.undef_queue.push_back(target_id);
+                    if ctx.symbols.resolve_alias(target_id) != sym_id {
+                        if !ctx.symbols.syms[target_id as usize].is_defined() {
+                            state.undef_queue.push_back(target_id);
+                        }
+                        weak_activated = true;
                     }
-                    weak_activated = true;
                 }
             }
             if weak_activated {
@@ -1208,7 +1198,12 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                 if let Some(RelocTarget::Global(gid)) = obj.reloc_targets.get(sym_idx) {
                     let resolved = ctx.symbols.resolve_alias(*gid);
                     let sym = &ctx.symbols.syms[resolved as usize];
-                    if !sym.is_defined() {
+                    if !sym.is_defined() || ctx.symbols.has_alias_cycle(*gid) {
+                        if ctx.symbols.has_alias_cycle(*gid) {
+                            let start_name = ctx.symbols.syms[*gid as usize].name;
+                            error!("cyclic alias for {}", format_symbol_name(start_name));
+                            continue;
+                        }
                         let slot = *undef_map.entry(sym.name).or_insert_with(|| {
                             let i = undef_entries.len();
                             undef_entries.push(UndefEntry {
@@ -1904,7 +1899,12 @@ fn pull_mingw_auto_import_stubs<E: Target>(
                 if let Some(RelocTarget::Global(gid)) = obj.reloc_targets.get(sym_idx) {
                     let resolved = ctx.symbols.resolve_alias(*gid);
                     let sym = &ctx.symbols.syms[resolved as usize];
-                    if !sym.is_defined() {
+                    if !sym.is_defined() || ctx.symbols.has_alias_cycle(*gid) {
+                        if ctx.symbols.has_alias_cycle(*gid) {
+                            let start_name = ctx.symbols.syms[*gid as usize].name;
+                            error!("cyclic alias for {}", format_symbol_name(start_name));
+                            continue;
+                        }
                         undef_names.push(sym.name);
                     }
                 }

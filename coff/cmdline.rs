@@ -734,6 +734,9 @@ fn apply_flag(
             let v = val.unwrap_or_else(|| fatal!("missing value for /linkrepro:"));
             parsed.repro = true;
             parsed.linkrepro_dir = Some(PathBuf::from(v));
+        } else if key.eq_ignore_ascii_case("repro-root") {
+            let v = val.unwrap_or_else(|| fatal!("missing value for --repro-root="));
+            crate::repro::set_root(PathBuf::from(v));
         } else if key.eq_ignore_ascii_case("threads") || key.eq_ignore_ascii_case("thread-count") {
             let v = val.unwrap_or_else(|| fatal!("missing value for /{key}:"));
             if parse_u64("/threads", v) == 0 {
@@ -754,6 +757,7 @@ fn apply_flag(
                 }
             }
         } else if key.eq_ignore_ascii_case("incremental")
+            || key.eq_ignore_ascii_case("lldignoreenv")
             || key.eq_ignore_ascii_case("errorreport")
             || key.eq_ignore_ascii_case("tlbid")
             || key.eq_ignore_ascii_case("natvis")
@@ -858,8 +862,14 @@ pub fn parse_directives(
 /// using case-insensitive filename matching on Windows.
 pub fn find_library(name: &str, lib_paths: &[PathBuf]) -> Option<PathBuf> {
     let p = Path::new(name);
-    if p.is_file() {
+    if (!crate::repro::replaying() || crate::repro::is_under_root(p)) && p.is_file() {
         return Some(p.to_path_buf());
+    }
+    if p.is_absolute()
+        && let Some(rooted) = crate::repro::rooted(p)
+        && rooted.is_file()
+    {
+        return Some(rooted);
     }
     if p.components().count() > 1 {
         return None;
