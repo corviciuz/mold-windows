@@ -148,27 +148,17 @@ fn compute_pdb_guid<E: Target>(ctx: &Context<E>) -> [u8; 16] {
         }
     };
 
-    if ctx.args.brepro {
-        // Deterministic hash over input section lengths & checksums + machine/image_base
-        mix(&mut h1, ctx.args.machine.as_bytes());
-        mix(&mut h2, &ctx.image_base.to_le_bytes());
-        for obj in &ctx.objs {
-            mix(&mut h1, &obj.sections.len().to_le_bytes());
-            for sec in &obj.sections {
-                if sec.live {
-                    mix(&mut h1, &sec.raw_size.to_le_bytes());
-                    mix(&mut h2, &raw_crc32(sec.data).to_le_bytes());
-                }
+    // Always derive the PDB GUID deterministically from content hashes (independent of time/PID).
+    mix(&mut h1, ctx.args.machine.as_bytes());
+    mix(&mut h2, &ctx.image_base.to_le_bytes());
+    for obj in &ctx.objs {
+        mix(&mut h1, &obj.sections.len().to_le_bytes());
+        for sec in &obj.sections {
+            if sec.live {
+                mix(&mut h1, &sec.raw_size.to_le_bytes());
+                mix(&mut h2, &raw_crc32(sec.data).to_le_bytes());
             }
         }
-    } else {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        mix(&mut h1, &now.to_le_bytes());
-        mix(&mut h2, &std::process::id().to_le_bytes());
-        mix(&mut h1, &ctx.debug.rsds_path);
     }
 
     let mut guid = [0u8; 16];
@@ -1190,7 +1180,15 @@ fn build_linker_module_stream<E: Target>(ctx: &Context<E>, pdb_display: &str) ->
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "mold".to_owned());
-    let cmd = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    let cmd = std::env::args()
+        .skip(1)
+        .filter(|a| {
+            let l = a.to_ascii_lowercase();
+            let t = l.strip_prefix('/').or_else(|| l.strip_prefix("--")).or_else(|| l.strip_prefix('-')).unwrap_or(&l);
+            !t.starts_with("threads:") && !t.starts_with("thread-count:") && t != "no-threads"
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     push_sym_rec(&mut out, S_ENVBLOCK, |b| {
         b.push(0); // flags
         for (k, v) in [("cwd", cwd.as_str()), ("exe", exe.as_str()), ("pdb", pdb_display), ("cmd", cmd.as_str())] {

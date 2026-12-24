@@ -707,7 +707,7 @@ fn pull_archives<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) -
         }
         let sym_name = ctx.symbols.syms[sym_id as usize].name;
         let strip_imp = sym_name.strip_prefix(b"__imp_");
-        let has_imp = if ctx.args.mingw && strip_imp.is_none() {
+        let has_imp = if (ctx.args.mingw || !ctx.lto_modules.is_empty()) && strip_imp.is_none() {
             imp_buf.clear();
             imp_buf.extend_from_slice(b"__imp_");
             imp_buf.extend_from_slice(sym_name);
@@ -929,9 +929,18 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
         .args
         .inputs
         .iter()
-        .map(|p| {
+        .enumerate()
+        .map(|(idx, p)| {
             if let Some(found) = find_library(&p.to_string_lossy(), &ctx.args.lib_paths) {
                 found
+            } else if p.extension().is_none() {
+                let ext = if ctx.args.whole_archive_indices.contains(&idx) { "lib" } else { "obj" };
+                let with_ext = p.with_extension(ext);
+                if let Some(found) = find_library(&with_ext.to_string_lossy(), &ctx.args.lib_paths) {
+                    found
+                } else {
+                    fatal!("cannot open input file: {}", p.display());
+                }
             } else {
                 fatal!("cannot open input file: {}", p.display());
             }
@@ -2093,6 +2102,13 @@ fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
         let sym = &ctx.symbols.syms[resolved as usize];
         if sym.kind == SymbolKind::DefinedLto {
             preserve_set.insert(sym.name);
+        } else if let Some(base) = sym.name.strip_prefix(b"__imp_")
+            && let Some(base_id) = ctx.symbols.lookup(base)
+        {
+            let base_res = ctx.symbols.resolve_alias(base_id);
+            if ctx.symbols.syms[base_res as usize].kind == SymbolKind::DefinedLto {
+                preserve_set.insert(ctx.symbols.syms[base_res as usize].name);
+            }
         }
     };
 

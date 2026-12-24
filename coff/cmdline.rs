@@ -763,7 +763,12 @@ fn apply_flag(
                     let _ = parse_u64("/ignore", tok);
                 }
             }
-        } else if key.eq_ignore_ascii_case("incremental")
+        } else if key.eq_ignore_ascii_case("functionpadmin") {
+            warn!("ignoring unsupported /functionpadmin");
+        } else if key.eq_ignore_ascii_case("swaprun")
+            || key.eq_ignore_ascii_case("mapinfo")
+            || key.eq_ignore_ascii_case("errorlimit")
+            || key.eq_ignore_ascii_case("incremental")
             || key.eq_ignore_ascii_case("lldignoreenv")
             || key.eq_ignore_ascii_case("errorreport")
             || key.eq_ignore_ascii_case("tlbid")
