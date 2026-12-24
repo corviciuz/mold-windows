@@ -1471,9 +1471,11 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                         || ctx.forced_roots.contains(&from_id)
                         || ctx.entry_sym == Some(from_id);
                     ctx.symbols.syms[from_id as usize].kind = SymbolKind::Alias(to_id);
-                    if ctx.symbols.resolve_alias(to_id) != from_id {
-                        if is_ref && !ctx.symbols.syms[to_id as usize].is_defined() {
-                            state.undef_queue.push_back(to_id);
+                    let leaf = ctx.symbols.resolve_alias(to_id);
+                    if leaf != from_id {
+                        if is_ref && !ctx.symbols.syms[leaf as usize].is_defined() {
+                            state.unresolved_refs.push(leaf);
+                            state.undef_queue.push_back(leaf);
                         }
                         alias_activated = true;
                     }
