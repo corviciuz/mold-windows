@@ -308,7 +308,7 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
 
     if machine != IMAGE_FILE_MACHINE_UNKNOWN && machine != expected_machine {
         fatal!(
-            "{}: object machine 0x{machine:04x} does not match target 0x{expected_machine:04x}",
+            "{}: incompatible machine type 0x{machine:04x}, expected 0x{expected_machine:04x}",
             name.display()
         );
     }
@@ -364,8 +364,12 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
         let chars = sh.characteristics.get();
         let raw_size = sh.size_of_raw_data.get();
         let raw_ptr = sh.pointer_to_raw_data.get() as usize;
-        let sec_data: &'static [u8] = if (chars & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0 || raw_ptr == 0 || raw_size == 0 {
+        let sec_data: &'static [u8] = if raw_size == 0
+            || (raw_ptr == 0 && (chars & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0)
+        {
             &[]
+        } else if raw_ptr == 0 {
+            fatal!("{}: missing COFF section data", name.display());
         } else {
             data.get(raw_ptr..raw_ptr.saturating_add(raw_size as usize))
                 .unwrap_or_else(|| {
@@ -402,8 +406,10 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
         let relocs: &'static [CoffReloc] = {
             let rel_ptr = sh.pointer_to_relocations.get() as usize;
             let nrel = sh.number_of_relocations.get() as usize;
-            if rel_ptr == 0 || (nrel == 0 && (chars & IMAGE_SCN_LNK_NRELOC_OVFL) == 0) {
+            if nrel == 0 && (chars & IMAGE_SCN_LNK_NRELOC_OVFL) == 0 {
                 &[]
+            } else if rel_ptr == 0 {
+                fatal!("{}: missing COFF relocation table", name.display());
             } else if (chars & IMAGE_SCN_LNK_NRELOC_OVFL) != 0 && nrel == 0xFFFF {
                 let rel_slice = data
                     .get(rel_ptr..)

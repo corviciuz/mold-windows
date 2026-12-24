@@ -2208,6 +2208,42 @@ fn is_discardable_debug_sec(sec: &crate::input_files::InputSection) -> bool {
     (sec.characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0 && sec.name.starts_with(b".debug_")
 }
 
+/// Prints linker statistics enabled by `/stats`, matching `origin/main` keys.
+pub fn show_stats<E: Target>(ctx: &Context<E>) {
+    let mut total_input_bytes = 0i64;
+    let mut input_sections = 0i64;
+    let mut selected_sections = 0i64;
+    let mut symbol_records = 0i64;
+    let mut live_sections = 0i64;
+    let mut relocations = 0i64;
+    for obj in &ctx.objs {
+        input_sections += obj.sections.len() as i64;
+        symbol_records += obj.num_raw_syms as i64;
+        for sec in &obj.sections {
+            total_input_bytes += sec.data.len() as i64;
+            if sec.folded_into.is_none() && (sec.live || (sec.characteristics & IMAGE_SCN_LNK_COMDAT) == 0) {
+                selected_sections += 1;
+            }
+            if sec.live {
+                live_sections += 1;
+                relocations += sec.relocs.len() as i64;
+            }
+        }
+    }
+    let selected_files = ctx.objs.len() as i64 + ctx.imports.len() as i64;
+    mold_common::perf::Counter::print([
+        ("total_input_bytes", total_input_bytes),
+        ("input_files", selected_files + ctx.archives.len() as i64),
+        ("selected_files", selected_files),
+        ("symbol_records", symbol_records),
+        ("global_symbols", ctx.symbols.syms.len() as i64),
+        ("input_sections", input_sections),
+        ("selected_sections", selected_sections),
+        ("live_sections", live_sections),
+        ("relocations", relocations),
+    ]);
+}
+
 fn find_defined_section_sym<E: Target>(
     ctx: &Context<E>,
     names: &[&[u8]],

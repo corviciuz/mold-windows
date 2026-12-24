@@ -619,8 +619,12 @@ pub fn write_pe_headers<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
             image_base: U64::new(ctx.image_base),
             section_alignment: U32::new(ctx.args.section_align),
             file_alignment: U32::new(ctx.args.file_align),
-            major_operating_system_version: U16::new(ctx.args.subsystem_major),
-            minor_operating_system_version: U16::new(ctx.args.subsystem_minor),
+            major_operating_system_version: U16::new(
+                ctx.args.os_version.map_or(ctx.args.subsystem_major, |v| v.0),
+            ),
+            minor_operating_system_version: U16::new(
+                ctx.args.os_version.map_or(ctx.args.subsystem_minor, |v| v.1),
+            ),
             major_image_version: U16::new(ctx.args.image_version.0),
             minor_image_version: U16::new(ctx.args.image_version.1),
             major_subsystem_version: U16::new(ctx.args.subsystem_major),
@@ -659,8 +663,12 @@ pub fn write_pe_headers<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
             image_base: U32::new(ctx.image_base as u32),
             section_alignment: U32::new(ctx.args.section_align),
             file_alignment: U32::new(ctx.args.file_align),
-            major_operating_system_version: U16::new(ctx.args.subsystem_major),
-            minor_operating_system_version: U16::new(ctx.args.subsystem_minor),
+            major_operating_system_version: U16::new(
+                ctx.args.os_version.map_or(ctx.args.subsystem_major, |v| v.0),
+            ),
+            minor_operating_system_version: U16::new(
+                ctx.args.os_version.map_or(ctx.args.subsystem_minor, |v| v.1),
+            ),
             major_image_version: U16::new(ctx.args.image_version.0),
             minor_image_version: U16::new(ctx.args.image_version.1),
             major_subsystem_version: U16::new(ctx.args.subsystem_major),

@@ -201,6 +201,10 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
         }
     }
 
+    if ctx.args.stats {
+        passes::show_stats(&ctx);
+    }
+
     if ctx.args.repro {
         crate::repro::write_repro_tar_from_saved_argv(&ctx.args, &ctx.resolved_output_path());
     }

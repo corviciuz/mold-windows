@@ -162,6 +162,15 @@ fn compute_addrsig<E: Target>(ctx: &mut Context<E>) {
                     if (tsec.characteristics & IMAGE_SCN_LNK_COMDAT) == 0 {
                         continue;
                     }
+                    // Allow folding MSVC (??_7) and Itanium (_ZTV) C++ vtables (origin/main 141e15fe8).
+                    let is_vtable = tsec.comdat_leader_sym.is_some_and(|raw| {
+                        matches!(ctx.objs[toi as usize].reloc_targets.get(raw as usize), Some(RelocTarget::Global(gid))
+                            if ctx.symbols.syms[*gid as usize].name.starts_with(b"??_7")
+                                || ctx.symbols.syms[*gid as usize].name.starts_with(b"_ZTV"))
+                    });
+                    if is_vtable {
+                        continue;
+                    }
                     let is_code = (tsec.characteristics & IMAGE_SCN_CNT_CODE) != 0;
                     if !is_code
                         || !is_direct_branch_reloc(

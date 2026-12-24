@@ -166,6 +166,8 @@ pub struct ParsedArgs {
     pub whole_archive_all: bool,
     pub whole_archive_libs: HashSet<String>,
     pub image_version: (u16, u16),
+    pub os_version: Option<(u16, u16)>,
+    pub stats: bool,
     pub timestamp: u32,
     pub brepro: bool,
     pub opt_ref: Option<bool>,
@@ -259,6 +261,8 @@ impl Default for ParsedArgs {
             whole_archive_all: false,
             whole_archive_libs: HashSet::new(),
             image_version: (0, 0),
+            os_version: None,
+            stats: false,
             timestamp: 0,
             brepro: false,
             opt_ref: None,
@@ -424,7 +428,10 @@ fn apply_flag(
         let (from, to) = v
             .split_once('=')
             .unwrap_or_else(|| fatal!("invalid /merge: value (expected from=to): {v}"));
-        parsed.merges.push((from.to_owned(), to.to_owned()));
+        // Match link.exe / origin/main: first /merge: for a given source section wins.
+        if !parsed.merges.iter().any(|(f, _)| f == from) {
+            parsed.merges.push((from.to_owned(), to.to_owned()));
+        }
     } else if key.eq_ignore_ascii_case("subsystem") {
         let v = val.unwrap_or_else(|| fatal!("missing value for /subsystem:"));
         let (sub, ver) = parse_subsystem(v);
@@ -773,11 +780,18 @@ fn apply_flag(
             parsed.functionpadmin = true;
         } else if key.eq_ignore_ascii_case("lldignoreenv") {
             parsed.ignore_env = true;
+        } else if key.eq_ignore_ascii_case("osversion") {
+            let v = val.unwrap_or_else(|| fatal!("missing value for /osversion:"));
+            let (maj_s, min_s) = v.split_once('.').unwrap_or((v, "0"));
+            let maj = maj_s.parse::<u16>().unwrap_or_else(|_| fatal!("invalid /osversion: {v}"));
+            let min = min_s.parse::<u16>().unwrap_or_else(|_| fatal!("invalid /osversion: {v}"));
+            parsed.os_version = Some((maj, min));
+        } else if key.eq_ignore_ascii_case("stats") {
+            parsed.stats = true;
+            mold_common::perf::Counter::enable();
         } else if key.eq_ignore_ascii_case("swaprun")
             || key.eq_ignore_ascii_case("mapinfo")
             || key.eq_ignore_ascii_case("errorlimit")
-            || key.eq_ignore_ascii_case("osversion")
-            || key.eq_ignore_ascii_case("stats")
             || key.eq_ignore_ascii_case("incremental")
             || key.eq_ignore_ascii_case("errorreport")
             || key.eq_ignore_ascii_case("tlbid")
@@ -874,6 +888,9 @@ pub fn parse_directives(
         let Ok(s) = std::str::from_utf8(&tok) else {
             continue;
         };
+        if s.contains('\0') {
+            fatal!("{}: NUL byte in directive", file_name.display());
+        }
         let Some((_, body)) = strip_option_prefix(s) else {
             continue;
         };

@@ -292,7 +292,14 @@ fn add_object<E: Target>(
                 continue;
             }
 
-            if incoming_sel == IMAGE_COMDAT_SELECT_LARGEST && sec.raw_size > winner.raw_size {
+            // Prefer LARGEST over ANY (MSVC uses LARGEST for vftables with RTTI and ANY without).
+            let replace_winner = match (winner_sel, incoming_sel) {
+                (IMAGE_COMDAT_SELECT_ANY, IMAGE_COMDAT_SELECT_LARGEST) => true,
+                (IMAGE_COMDAT_SELECT_LARGEST, IMAGE_COMDAT_SELECT_ANY) => false,
+                (_, IMAGE_COMDAT_SELECT_LARGEST) if sec.raw_size > winner.raw_size => true,
+                _ => false,
+            };
+            if replace_winner {
                 ctx.objs[win_obj as usize].sections[win_sec as usize].live = false;
                 propagate_associative(&mut ctx.objs[win_obj as usize]);
                 state.comdat_winners.insert(leader_gid, (obj_idx, sec_idx as u32));
@@ -2292,7 +2299,11 @@ fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
     let cross_refs: Vec<&'static [u8]> = cross_set.into_iter().collect();
     let compiled = crate::lto::compile_lto_modules(ctx, &preserve, &cross_refs);
 
+    let mut prev_commons: FxHashMap<&'static [u8], (u64, u32)> = FxHashMap::default();
     for sym in &mut ctx.symbols.syms {
+        if sym.kind == SymbolKind::DefinedCommon {
+            prev_commons.insert(sym.name, (sym.value, sym.common_align));
+        }
         if matches!(sym.file, Some(FileId::Lto(_))) {
             sym.kind = SymbolKind::Undefined;
             sym.file = None;
@@ -2307,6 +2318,17 @@ fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
             _ => parse_object(name, bytes, E::MACHINE, false),
         };
         add_object(ctx, state, obj);
+    }
+
+    // Preserve the largest tentative COMMON size/alignment across ThinLTO (origin/main 1522fe047).
+    for (name, (prev_sz, prev_align)) in prev_commons {
+        if let Some(id) = ctx.symbols.lookup(name) {
+            let sym = &mut ctx.symbols.syms[id as usize];
+            if sym.kind == SymbolKind::DefinedCommon {
+                sym.value = sym.value.max(prev_sz);
+                sym.common_align = sym.common_align.max(prev_align);
+            }
+        }
     }
 }
 
