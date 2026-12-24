@@ -111,6 +111,7 @@ pub struct Directives {
     pub stack: Option<(u64, u64)>,
     pub checksum: bool,
     pub manifest_dependencies: Vec<String>,
+    pub align_comm: Vec<(String, u32)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -161,6 +162,7 @@ pub struct Args {
     pub nx_compat: bool,
     pub high_entropy_va: bool,
     pub large_address_aware: bool,
+    pub large_address_aware_set: bool,
     pub ts_aware: bool,
     pub allow_bind: bool,
     pub allow_isolation: bool,
@@ -193,6 +195,7 @@ pub struct Args {
     pub gc: bool,
     pub icf: bool,
     pub icf_safe: bool,
+    pub safeseh: Option<bool>,
     pub machine: Option<&'static str>,
     pub mingw: bool,
     pub export_all_symbols: bool,
@@ -214,6 +217,7 @@ pub struct Args {
     pub lto_jobs: usize,
     pub mllvm: Vec<String>,
     pub thin_lto_cache: Option<PathBuf>,
+    pub archive_list: bool,
     pub thread_count: Option<usize>,
     pub verbose: bool,
     pub stats: bool,
@@ -538,7 +542,7 @@ impl Export {
     }
 }
 
-fn read_def_file(path: &Path, args: &mut Args) -> Result<()> {
+pub(crate) fn read_def_file(path: &Path, args: &mut Args) -> Result<()> {
     let data = must_read(path);
     repro::record(path, data);
     let bytes = decode_text(data).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -759,6 +763,18 @@ impl Directives {
             "stack" => self.stack = Some(sizes(required(value)?)?),
             "release" if value.is_none() => self.checksum = true,
             "manifestdependency" => self.manifest_dependencies.push(required(value)?.into()),
+            "aligncomm" => {
+                let raw = required(value)?;
+                if let Some((sym, exp)) = raw.split_once(',')
+                    && let Ok(pow2) = exp.parse::<u32>()
+                    && pow2 <= 30
+                {
+                    self.align_comm.push((sym.to_owned(), 1u32 << pow2));
+                }
+            }
+            "exclude-symbols" => {
+                let _ = required(value)?;
+            }
             // Compiler hints and features meaningful only for other targets.
             "editandcontinue" | "guardsym" | "throwingnew" | "inferasanlibs" => (),
             _ => return Ok(false),
@@ -1011,7 +1027,7 @@ impl Args {
             "pdbsourcepath" => self.pdb_source_path = Some(path()?),
             "natvis" => self.natvis.push(path()?),
             "lto-library" => self.lto_library = Some(path()?),
-            "lldltocache" => self.thin_lto_cache = Some(path()?),
+            "lldltocache" | "lld-lto-cache" | "lto-cache" => self.thin_lto_cache = Some(path()?),
             "linkrepro" => self.linkrepro_dir = Some(path()?),
             "map" => self.map = Some(if raw.is_none() { PathBuf::new() } else { path()? }),
             _ => {
@@ -1045,6 +1061,7 @@ impl Args {
             }
             "dll" if value.is_none() => self.dll = true,
             "lib" if value.is_none() => opts.lib = true,
+            "list" if value.is_none() => self.archive_list = true,
             "llvmlibthin" if value.is_none() => opts.thin = true,
             "llvmlibempty" if value.is_none() => opts.empty = true,
             "delayload" => self.delay_loads.push(required(value)?.into()),
@@ -1068,7 +1085,10 @@ impl Args {
             "fixed" => self.fixed = boolean(value)?,
             "dynamicbase" => opts.dynamic_base = Some(boolean(value)?),
             "highentropyva" => self.high_entropy_va = boolean(value)?,
-            "largeaddressaware" => self.large_address_aware = boolean(value)?,
+            "largeaddressaware" => {
+                self.large_address_aware = boolean(value)?;
+                self.large_address_aware_set = true;
+            }
             "nxcompat" => self.nx_compat = boolean(value)?,
             "tsaware" => opts.ts_aware = Some(boolean(value)?),
             "allowbind" => self.allow_bind = boolean(value)?,
@@ -1137,8 +1157,9 @@ impl Args {
             // Always do a full link. LLVM bitcode is recognized by its magic.
             "incremental" | "ilk" | "ltcg" | "ltcgout" => (),
             // Accepted compiler compatibility flags.
-            "ignore" | "errorreport" | "safeseh" | "pdbcompress" | "novcfeature" | "tlbid"
+            "ignore" | "errorreport" | "pdbcompress" | "novcfeature" | "tlbid"
             | "tlbout" => (),
+            "safeseh" => self.safeseh = Some(boolean(value)?),
             "force" => match value.unwrap_or("").to_ascii_lowercase().as_str() {
                 "" => {
                     self.force_unresolved = true;
@@ -1223,6 +1244,13 @@ impl Args {
             }
         }
         if opts.lib {
+            if self.archive_list {
+                if self.inputs.is_empty() {
+                    return Err("no input files".into());
+                }
+                self.output_kind = OutputKind::Archive { thin: false };
+                return Ok(());
+            }
             if self.dll || self.def.is_some() {
                 return Err("/lib cannot combine object files with /dll or /def".into());
             }
@@ -1564,7 +1592,7 @@ mod tests {
         for bad in [
             "/threads:0",
             "/libpath:",
-            "/machine:ARM64",
+            "/machine:mips",
             "/noentry",
             "/entry",
             "/subsystem:bogus",
@@ -1580,7 +1608,6 @@ mod tests {
             "/merge:.reloc=.custom",
             "/driver",
             "/kernel",
-            "/force:unresolved",
             "/dependentloadflag:0x800",
         ] {
             assert!(options(&["a.obj", bad]).is_err(), "{bad}");

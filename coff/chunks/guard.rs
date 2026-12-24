@@ -202,6 +202,9 @@ impl GuardTables {
     /// The CRT provides the load configuration, including the relocations
     /// against our symbols. Check the relocated fields read by the loader.
     pub fn check_load_config<E: Target>(ctx: &Context<E>, align: u32, off: u32, data: &[u8]) {
+        if !E::IS_64 {
+            return;
+        }
         if !ctx.args.guard_cf {
             return;
         }

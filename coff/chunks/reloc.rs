@@ -23,8 +23,12 @@ pub fn collect<E: Target>(ctx: &Context<E>) -> Vec<u8> {
                 let rva = out.hdr.virtual_address.get() + member.offset;
                 match member.piece {
                     Piece::Input(id) => {
+                        let sec = ctx.section(id);
+                        if sec.is_dwarf() {
+                            return v;
+                        }
                         let file = &ctx.files[id.file.index()];
-                        for r in ctx.section(id).relocs(file) {
+                        for r in sec.relocs(file) {
                             if let Some(ty) = E::base_reloc(r.ty.get())
                                 && let Some(section) = ctx.symbol_section(id.file, r.symbol.get())
                                 && section != 0
@@ -52,6 +56,11 @@ pub fn collect<E: Target>(ctx: &Context<E>) -> Vec<u8> {
                         };
                         for off in ctx.delay_imports.base_relocs(id) {
                             v.push((rva + off, rtype));
+                        }
+                    }
+                    Piece::Synthetic(ChunkId::Thunks) if !E::IS_64 => {
+                        for off in ctx.imports.thunk_base_relocs::<E>() {
+                            v.push((rva + off, IMAGE_REL_BASED_HIGHLOW));
                         }
                     }
                     Piece::Synthetic(ChunkId::DelayThunks) if !E::IS_64 => {

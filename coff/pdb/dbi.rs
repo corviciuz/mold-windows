@@ -288,6 +288,32 @@ pub(super) struct Dbi {
     tail: [Vec<u8>; 3],
 }
 
+pub(super) fn build_stripped(machine: u16, sections: &[SectionHeader]) -> Result<Dbi, String> {
+    let map = section_map(sections);
+    let mut header = Vec::with_capacity(64);
+    header.u32(u32::MAX);
+    header.u32(19990903); // VC70
+    header.u32(1); // age
+    header.u16(GLOBALS);
+    header.u16(0x8e0b);
+    header.u16(PUBLICS);
+    header.u16(0);
+    header.u16(SYMBOLS);
+    header.u16(0);
+    for len in [0usize, 0, map.len(), 0] {
+        header.u32(len as u32);
+    }
+    header.u32(0); // type server map
+    header.u32(0); // MFC type server index
+    header.u32(22); // optional debug header
+    header.u32(0); // EC substream
+    header.u16(0x0002); // DBI_FLAG_STRIPPED
+    header.u16(machine);
+    header.u32(0);
+    let size = header.len() + map.len() + 22;
+    Ok(Dbi { size, header, info: Vec::new(), records: Vec::new(), tail: [map, Vec::new(), Vec::new()] })
+}
+
 pub(super) fn build(
     path: &[u8],
     machine: u16,

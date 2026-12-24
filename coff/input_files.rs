@@ -344,7 +344,7 @@ impl InputFile {
 
     pub fn is_compatible<E: Target>(&self) -> bool {
         if let FileKind::Bitcode(triple) = self.kind {
-            return lto::supports(triple);
+            return lto::supports_machine(triple, E::MACHINE);
         }
         // OLDNAMES.lib and the CRT contain machine-independent alias objects.
         let machine = self.machine();
@@ -353,7 +353,14 @@ impl InputFile {
 
     pub fn check_machine<E: Target>(&self) -> Result<(), String> {
         if let FileKind::Bitcode(triple) = self.kind {
-            return lto::check_target(triple);
+            if lto::supports_machine(triple, E::MACHINE) {
+                return Ok(());
+            }
+            return Err(format!(
+                "incompatible bitcode target '{}', expected {}",
+                String::from_utf8_lossy(triple),
+                E::NAME
+            ));
         }
         if self.is_compatible::<E>() {
             return Ok(());

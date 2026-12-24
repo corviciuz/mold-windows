@@ -71,7 +71,11 @@ pub fn link<E: Target>(argv: Vec<OsString>) {
     link_args::<E>(args);
 }
 
-pub fn link_args<E: Target>(args: Args) {
+pub fn link_args<E: Target>(mut args: Args) {
+    if !E::IS_64 && !args.large_address_aware_set {
+        args.large_address_aware = false;
+    }
+    crate::lto::set_library(args.lto_library.as_deref());
     let mut ctx = Context::<E>::new(args);
     let t_all = ctx.timer("all");
     mold_common::subprocess::install_signal_handler();
@@ -89,8 +93,12 @@ pub fn link_args<E: Target>(args: Args) {
     match args.output_kind {
         OutputKind::Image => link_image(&mut ctx),
         OutputKind::Archive { thin } => {
-            let _t = ctx.timer("write_archive");
-            archive::write(args, thin).unwrap_or_else(|e| fatal!("{e}"));
+            if args.archive_list {
+                archive::list(args).unwrap_or_else(|e| fatal!("{e}"));
+            } else {
+                let _t = ctx.timer("write_archive");
+                archive::write(args, thin).unwrap_or_else(|e| fatal!("{e}"));
+            }
         }
         // A .def file on its own describes an import library. Sorting
         // the exports also uses the thread pool configured above.
@@ -150,6 +158,7 @@ fn link_image<E: Target>(ctx: &mut Context<E>) {
     writer::assign_symbol_addresses(ctx);
     ctx.relocs = reloc::collect(ctx);
     output_section::add_relocs(ctx);
+    output_section::finalize_coff_strtab(ctx);
     error::checkpoint();
     drop(t_before_copy);
 

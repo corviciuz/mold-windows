@@ -133,6 +133,12 @@ pub fn write<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
         ChunkId::Delay,
         Some(ctx.delay_imports.directory()),
     );
+    if ctx.classic_idata_dir.1 != 0 {
+        dirs[IMAGE_DIRECTORY_ENTRY_IMPORT] = ctx.classic_idata_dir;
+    }
+    if dirs[IMAGE_DIRECTORY_ENTRY_IAT].1 == 0 && ctx.classic_iat_dir.1 != 0 {
+        dirs[IMAGE_DIRECTORY_ENTRY_IAT] = ctx.classic_iat_dir;
+    }
     if dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE].1 == 0
         && let Some(rsrc) = ctx.output_sections.iter().find(|s| s.name == b".rsrc")
     {
@@ -183,6 +189,10 @@ pub fn write<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
         warn!("Control Flow Guard is enabled but '_load_config_used' is missing");
     }
     write_headers(ctx, dirs, image);
+    if !ctx.coff_strtab.is_empty() {
+        let off = ctx.coff_strtab_offset as usize;
+        image[off..off + ctx.coff_strtab.len()].copy_from_slice(&ctx.coff_strtab);
+    }
 }
 
 fn at_address<'a, E: Target>(
@@ -224,6 +234,9 @@ fn write_headers<E: Target>(ctx: &Context<E>, directories: [(u32, u32); 16], buf
     buf[PE..COFF].copy_from_slice(b"PE\0\0");
 
     let mut flags = IMAGE_FILE_EXECUTABLE_IMAGE;
+    if !E::IS_64 {
+        flags |= 0x0100; // IMAGE_FILE_32BIT_MACHINE
+    }
     if args.large_address_aware {
         flags |= IMAGE_FILE_LARGE_ADDRESS_AWARE;
     }
@@ -237,6 +250,8 @@ fn write_headers<E: Target>(ctx: &Context<E>, directories: [(u32, u32); 16], buf
         machine: U16::new(E::MACHINE),
         num_sections: U16::new(sections.len() as u16),
         timestamp: U32::new(args.timestamp),
+        symbol_offset: U32::new(if ctx.coff_strtab.is_empty() { 0 } else { ctx.coff_strtab_offset }),
+        num_symbols: U32::new(0),
         optional_header_size: U16::new(opt_header_size::<E>() as u16),
         characteristics: U16::new(flags),
         ..Default::default()
@@ -297,7 +312,7 @@ fn write_headers<E: Target>(ctx: &Context<E>, directories: [(u32, u32); 16], buf
             image_size: U32::new(ctx.image_size),
             headers_size: U32::new(ctx.headers_size),
             subsystem: U16::new(args.subsystem.unwrap()),
-            dll_characteristics: U16::new(dll_characteristics(args)),
+            dll_characteristics: U16::new(dll_characteristics::<E>(args)),
             stack_reserve: U64::new(args.stack.0),
             stack_commit: U64::new(args.stack.1),
             heap_reserve: U64::new(args.heap.0),
@@ -326,7 +341,7 @@ fn write_headers<E: Target>(ctx: &Context<E>, directories: [(u32, u32); 16], buf
             image_size: U32::new(ctx.image_size),
             headers_size: U32::new(ctx.headers_size),
             subsystem: U16::new(args.subsystem.unwrap()),
-            dll_characteristics: U16::new(dll_characteristics(args)),
+            dll_characteristics: U16::new(dll_characteristics::<E>(args)),
             stack_reserve: U32::new(args.stack.0 as u32),
             stack_commit: U32::new(args.stack.1 as u32),
             heap_reserve: U32::new(args.heap.0 as u32),
@@ -345,9 +360,9 @@ pub fn section_headers<E: Target>(image: &[u8], count: usize) -> &[u8] {
     &image[sections_off..header_size::<E>(count) as usize]
 }
 
-fn dll_characteristics(args: &Args) -> u16 {
+fn dll_characteristics<E: Target>(args: &Args) -> u16 {
     let mut flags = 0;
-    if args.high_entropy_va {
+    if E::IS_64 && args.high_entropy_va {
         flags |= IMAGE_DLL_CHARACTERISTICS_HIGH_ENTROPY_VA;
     }
     if args.dynamic_base {

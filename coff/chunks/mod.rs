@@ -20,6 +20,7 @@ use crate::context::Context;
 pub enum ChunkId {
     LocalIat,
     Imports,
+    ShortIdt,
     Thunks,
     Delay,
     DelayIat,
@@ -29,6 +30,12 @@ pub enum ChunkId {
     Guard,
     Debug,
     Resources,
+    MinGwCtorHead,
+    MinGwCtorTail,
+    MinGwDtorHead,
+    MinGwDtorTail,
+    MinGwPseudoRelocs,
+    SafeSeh,
     Reloc,
 }
 
@@ -57,6 +64,7 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
             }
         }
         ChunkId::Imports => ctx.imports.write::<E>(buf, rva),
+        ChunkId::ShortIdt => ctx.imports.write_descriptors(buf, ctx.chunk_rva(ChunkId::Imports)),
         ChunkId::Thunks => ctx.imports.write_thunks::<E>(
             buf,
             rva,
@@ -71,6 +79,34 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
         ChunkId::Guard => ctx.guard.write(buf),
         ChunkId::Debug => debug::write(&ctx.args, loc, buf),
         ChunkId::Resources => ctx.resources.write(buf, rva),
+        ChunkId::MinGwCtorHead | ChunkId::MinGwDtorHead => buf.fill(0xff),
+        ChunkId::MinGwCtorTail | ChunkId::MinGwDtorTail => buf.fill(0),
+        ChunkId::MinGwPseudoRelocs => {
+            buf.fill(0);
+            if buf.len() >= 12 {
+                write_ul32(&mut buf[8..12], 1); // MinGW pseudo-reloc v2
+                for (i, &(imp_sym, sec_id, rel_off, bits)) in ctx.pseudo_relocs.iter().enumerate() {
+                    let off = 12 + i * 12;
+                    let imp_rva = ctx.symbol_addr(imp_sym).map_or(0, |a| a.rva);
+                    let target_rva = ctx.section(sec_id).assigned_addr().map_or(0, |a| a.rva) + rel_off;
+                    write_ul32(&mut buf[off..off + 4], imp_rva);
+                    write_ul32(&mut buf[off + 4..off + 8], target_rva);
+                    write_ul32(&mut buf[off + 8..off + 12], bits);
+                }
+            }
+        }
+        ChunkId::SafeSeh => {
+            let mut rvas: Vec<u32> = ctx
+                .safeseh_syms
+                .iter()
+                .filter_map(|&id| ctx.symbol_addr(id).map(|a| a.rva))
+                .collect();
+            rvas.sort_unstable();
+            rvas.dedup();
+            for (rva, slot) in rvas.into_iter().zip(buf.chunks_mut(4)) {
+                write_ul32(slot, rva);
+            }
+        }
         ChunkId::Reloc => buf.copy_from_slice(&ctx.relocs),
     }
 }

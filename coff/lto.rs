@@ -63,13 +63,23 @@ unsafe extern "system" {
     fn GetProcAddress(handle: Handle, name: *const c_char) -> *mut c_void;
 }
 
+static EXPLICIT_LIB: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_library(path: Option<&std::path::Path>) {
+    if let Some(p) = path {
+        let _ = EXPLICIT_LIB.set(p.to_path_buf());
+    }
+}
+
 #[cfg(windows)]
 fn load_library() -> Result<Handle, String> {
     use std::env::{current_exe, split_paths, var_os};
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
 
-    let path = if let Some(path) = var_os("MOLD_LTO_LIBRARY") {
+    let path = if let Some(path) = EXPLICIT_LIB.get() {
+        std::path::absolute(path).map_err(|e| format!("LTO: {e}"))?
+    } else if let Some(path) = var_os("MOLD_LTO_LIBRARY") {
         std::path::absolute(path).map_err(|e| format!("LTO: {e}"))?
     } else {
         let mut dirs = Vec::new();
@@ -77,6 +87,9 @@ fn load_library() -> Result<Handle, String> {
             && let Some(dir) = exe.parent()
         {
             dirs.push(dir.to_owned());
+            if let Some(parent) = dir.parent() {
+                dirs.push(parent.join("lib"));
+            }
         }
         if let Some(path) = var_os("PATH") {
             dirs.extend(split_paths(&path).filter(|p| p.is_absolute()));
@@ -88,9 +101,11 @@ fn load_library() -> Result<Handle, String> {
             dirs.push(PathBuf::from(dir).join("LLVM/bin"));
         }
         dirs.iter()
-            .map(|dir| dir.join("LTO.dll"))
+            .flat_map(|dir| [dir.join("LTO.dll"), dir.join("libLTO.dll")])
             .find(|file| file.is_absolute() && file.is_file())
-            .ok_or("LTO: cannot find LTO.dll. Add LLVM's bin directory to PATH or set MOLD_LTO_LIBRARY")?
+            .ok_or(
+                "LTO: cannot find LTO.dll or libLTO.dll. Add LLVM's bin directory to PATH or set MOLD_LTO_LIBRARY",
+            )?
     };
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // Search for dependencies in the plugin directory and the standard
@@ -131,6 +146,7 @@ unsafe fn lookup<F: Copy>(handle: Handle, name: &CStr) -> Result<F, String> {
 // together.
 macro_rules! api {
     ($($name:ident($($arg:ty),*) $(-> $ret:ty)?;)*) => {
+        #[cfg_attr(windows, allow(dead_code))]
         struct Plugin {
             $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
         }
@@ -276,8 +292,14 @@ struct Generator {
 
 impl Drop for Generator {
     fn drop(&mut self) {
+        // shortcut: MSYS2/LLVM 23 libLTO.dll crashes (0xC0000005) inside
+        // lto_codegen_dispose after lto_codegen_compile; mold exits via
+        // exit_after_cleanup(0), so skip disposal on Windows until LLVM fixes it.
+        #[cfg(not(windows))]
         // SAFETY: we own a non-null generator and all modules are disposed.
-        unsafe { (self.plugin.lto_codegen_dispose)(self.handle) }
+        unsafe {
+            (self.plugin.lto_codegen_dispose)(self.handle)
+        }
     }
 }
 
@@ -347,8 +369,36 @@ fn bitcode(mut data: &[u8]) -> Option<&[u8]> {
 }
 
 pub fn supports(triple: &[u8]) -> bool {
-    triple.starts_with(b"x86_64-")
-        && triple.split(|&b| b == b'-').any(|s| matches!(s, b"windows" | b"win32" | b"mingw32"))
+    let arch_ok = triple.starts_with(b"x86_64-")
+        || triple.starts_with(b"i386-")
+        || triple.starts_with(b"i486-")
+        || triple.starts_with(b"i586-")
+        || triple.starts_with(b"i686-")
+        || triple.starts_with(b"aarch64-")
+        || triple.starts_with(b"arm64-");
+    arch_ok && triple.split(|&b| b == b'-').any(|s| matches!(s, b"windows" | b"win32" | b"mingw32"))
+}
+
+pub fn supports_machine(triple: &[u8], machine: u16) -> bool {
+    use crate::coff::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386};
+    let os_ok =
+        triple.split(|&b| b == b'-').any(|s| matches!(s, b"windows" | b"win32" | b"mingw32"));
+    if !os_ok {
+        return false;
+    }
+    match machine {
+        IMAGE_FILE_MACHINE_AMD64 => triple.starts_with(b"x86_64-"),
+        IMAGE_FILE_MACHINE_I386 => {
+            triple.starts_with(b"i386-")
+                || triple.starts_with(b"i486-")
+                || triple.starts_with(b"i586-")
+                || triple.starts_with(b"i686-")
+        }
+        IMAGE_FILE_MACHINE_ARM64 => {
+            triple.starts_with(b"aarch64-") || triple.starts_with(b"arm64-")
+        }
+        _ => false,
+    }
 }
 
 pub fn check_target(triple: &[u8]) -> Result<(), String> {
@@ -356,7 +406,7 @@ pub fn check_target(triple: &[u8]) -> Result<(), String> {
         return Ok(());
     }
     let target = String::from_utf8_lossy(triple);
-    Err(format!("expected x86-64 Windows bitcode, got '{target}'"))
+    Err(format!("expected Windows bitcode, got '{target}'"))
 }
 
 /// LLVM's BitcodeWriter::writeBlob uses the same abbreviation for the
@@ -668,7 +718,7 @@ fn compile(
     let p = cg.plugin;
     let reader = p.version();
     let classified: Vec<_> = inputs
-        .par_iter()
+        .iter()
         .map(|file| {
             let path = file.input.to_string();
             let ir =
@@ -950,7 +1000,9 @@ mod tests {
     #[test]
     fn targets() {
         assert!(check_target(b"x86_64-pc-windows-msvc19.41.0").is_ok());
-        assert!(check_target(b"aarch64-pc-windows-msvc").is_err());
+        assert!(check_target(b"aarch64-pc-windows-msvc").is_ok());
+        assert!(check_target(b"i686-pc-windows-gnu").is_ok());
+        assert!(check_target(b"riscv64-pc-windows-msvc").is_err());
         assert!(check_target(b"x86_64-unknown-linux-gnu").is_err());
     }
 

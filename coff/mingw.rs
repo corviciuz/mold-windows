@@ -159,6 +159,7 @@ fn resolve_mingw_library(spec: &str, static_only: bool, libpaths: &[PathBuf]) ->
 pub fn parse_args(argv: &[OsString]) -> Args {
     let mut args = Args::new();
     args.mingw = true;
+    args.debug_dwarf = true;
     args.gc = false;
     args.icf = false;
     args.dynamic_base = true;
@@ -168,20 +169,20 @@ pub fn parse_args(argv: &[OsString]) -> Args {
     let mut tokens = Vec::new();
     let mut static_mode = false;
     let mut whole_archive = false;
-    let mut i = 1;
+    let mut i = 0;
 
     let expanded = mold_common::response_file::expand_response_files(argv[1..].to_vec(), false);
 
-    while i <= expanded.len() {
-        let arg = &expanded[i - 1];
+    while i < expanded.len() {
+        let arg = &expanded[i];
         i += 1;
         let raw = arg.to_string_lossy();
         let s = raw.as_ref();
 
         if s == "--" {
-            while i <= expanded.len() {
+            while i < expanded.len() {
                 tokens.push(InputToken::File {
-                    path: PathBuf::from(&*expanded[i - 1]),
+                    path: PathBuf::from(&*expanded[i]),
                     whole_archive,
                 });
                 i += 1;
@@ -326,8 +327,10 @@ pub fn parse_args(argv: &[OsString]) -> Args {
             args.high_entropy_va = false;
         } else if k == "-large-address-aware" {
             args.large_address_aware = true;
+            args.large_address_aware_set = true;
         } else if k == "-disable-large-address-aware" {
             args.large_address_aware = false;
+            args.large_address_aware_set = true;
         } else if k == "-no-entry" {
             args.no_entry = true;
         } else if k == "-shared" {
@@ -503,6 +506,8 @@ pub fn parse_args(argv: &[OsString]) -> Args {
             || k.starts_with("-error-limit=")
             || k.starts_with("-color-diagnostics=")
             || k.starts_with("-sort-section")
+            || k.starts_with("-plugin=")
+            || k.starts_with("-plugin-opt=")
         {
             if let Some(v) = k.strip_prefix("-Map=") {
                 args.map = Some(PathBuf::from(v));
@@ -524,6 +529,8 @@ pub fn parse_args(argv: &[OsString]) -> Args {
         match tok {
             InputToken::File { path, whole_archive: wa } => {
                 if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("def")) {
+                    crate::cmdline::read_def_file(&path, &mut args)
+                        .unwrap_or_else(|e| fatal!("{e}"));
                     args.def = Some(path);
                 } else {
                     if wa {

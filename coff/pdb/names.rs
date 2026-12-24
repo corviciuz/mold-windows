@@ -207,6 +207,12 @@ pub(super) struct NamedStreams {
     sources: Vec<Vec<u8>>,
 }
 
+pub(super) fn stripped_info(guid: &[u8; 16]) -> Vec<u8> {
+    let mut out = info(&[]);
+    set_guid(&mut out, guid);
+    out
+}
+
 pub(super) fn build(
     first_source: usize,
     modules: &mut [ModuleData],

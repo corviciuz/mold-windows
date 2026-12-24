@@ -270,6 +270,9 @@ name = "mold"
 version = "3.1.0"
 dependencies = [
  "mold-coff",
+ "mold-coff-arm64",
+ "mold-coff-i386",
+ "mold-coff-x86_64",
  "mold-elf",
  "mold-elf-arm32",
  "mold-elf-arm32be",
@@ -303,8 +306,37 @@ dependencies = [
 name = "mold-coff"
 version = "3.1.0"
 dependencies = [
+ "blake3",
+ "bstr",
+ "crc32fast",
+ "hashbrown",
+ "libc",
+ "memchr",
  "mold-common",
  "msvc-demangler",
+ "portable-atomic",
+ "rayon",
+]
+
+[[package]]
+name = "mold-coff-arm64"
+version = "3.1.0"
+dependencies = [
+ "mold-coff",
+]
+
+[[package]]
+name = "mold-coff-i386"
+version = "3.1.0"
+dependencies = [
+ "mold-coff",
+]
+
+[[package]]
+name = "mold-coff-x86_64"
+version = "3.1.0"
+dependencies = [
+ "mold-coff",
 ]
 
 [[package]]

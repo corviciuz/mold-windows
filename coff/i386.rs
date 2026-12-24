@@ -15,7 +15,7 @@ impl Target for I386 {
     const IS_64: bool = false;
     const SECTION_RELOCATION: u16 = IMAGE_REL_I386_SECTION;
     const IMPORT_THUNK_SIZE: u32 = 6;
-    const DELAY_THUNK_SIZE: u32 = 10;
+    const DELAY_THUNK_SIZE: u32 = 20;
     const DELAY_STUB_SIZE: u32 = 0;
     const DELAY_UNWIND: &'static [u8] = &[];
     const RUNTIME_FUNCTION_SIZE: usize = 0;

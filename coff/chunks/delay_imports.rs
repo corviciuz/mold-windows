@@ -167,6 +167,13 @@ impl DelayImports {
                 out.push(tail + ro);
             }
         }
+        if !E::IS_64 {
+            let base = self.call_thunks::<E>();
+            let stride = self.tables.stride::<E>();
+            for i in 0..self.tables.thunks.len() as u32 {
+                out.push(base + i * stride + 2);
+            }
+        }
         out
     }
 

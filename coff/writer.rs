@@ -39,11 +39,21 @@ pub fn exports(args: &Args) -> Exports {
     if !dll.contains('.') {
         dll.push_str(if args.dll { ".dll" } else { ".exe" });
     }
-    Exports::new(dll.as_bytes(), &args.directives.exports, args.timestamp)
+    let machine = match args.machine {
+        Some("i386") => crate::coff::IMAGE_FILE_MACHINE_I386,
+        Some("arm64") => crate::coff::IMAGE_FILE_MACHINE_ARM64,
+        _ => crate::coff::IMAGE_FILE_MACHINE_AMD64,
+    };
+    Exports::new_for_machine(dll.as_bytes(), &args.directives.exports, args.timestamp, machine)
         .unwrap_or_else(|e| fatal!("{e}"))
 }
 
 fn write_import_library(args: &Args, exports: &Exports) {
+    if let Some(def_path) = &args.output_def {
+        exports
+            .write_output_def(def_path)
+            .unwrap_or_else(|e| fatal!("{}: {e}", def_path.display()));
+    }
     if args.no_implib || !args.dll && exports.size() == 0 {
         return;
     }
@@ -51,8 +61,88 @@ fn write_import_library(args: &Args, exports: &Exports) {
     exports.write_implib(&path).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
 }
 
+fn collect_safeseh<E: Target>(ctx: &mut Context<E>) {
+    if ctx.args.safeseh == Some(true) {
+        for &fid in &ctx.object_ids {
+            let file = &ctx.files[fid.index()];
+            if file.features & 1 == 0 {
+                fatal!("{}: /SAFESEH: image is not compatible with SafeSEH", file.input);
+            }
+        }
+    }
+    if ctx.args.safeseh == Some(false) {
+        ctx.safeseh_syms.clear();
+        return;
+    }
+    let mut syms = Vec::new();
+    for &fid in &ctx.object_ids {
+        let file = &ctx.files[fid.index()];
+        for sec in &file.sections {
+            if sec.name != b".sxdata" {
+                continue;
+            }
+            for chunk in sec.data(file).as_chunks::<4>().0 {
+                let idx = mold_common::endian::read_ul32(chunk) as usize;
+                if let Some(&sym_id) = file.symbols.get(idx)
+                    && sym_id.is_global()
+                {
+                    syms.push(sym_id);
+                }
+            }
+        }
+    }
+    syms.sort_unstable();
+    syms.dedup();
+    ctx.safeseh_syms = syms;
+}
+
+fn collect_pseudo_relocs<E: Target>(ctx: &mut Context<E>) {
+    use crate::coff::*;
+    use crate::input_sections::SectionId;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let set: hashbrown::HashSet<_> = ctx.auto_import_syms.iter().copied().collect();
+    let mut out = Vec::new();
+    for &fid in &ctx.object_ids {
+        let file = &ctx.files[fid.index()];
+        for (si, sec) in file.sections.iter().enumerate() {
+            if !sec.is_live() || !sec.is_output() {
+                continue;
+            }
+            for rel in sec.relocs(file) {
+                let Some(&sym_id) = file.symbols.get(rel.symbol.get() as usize) else {
+                    continue;
+                };
+                if !set.contains(&sym_id) {
+                    continue;
+                }
+                let imp_id = ctx.symbols[sym_id].origin;
+                let Origin::Alias(imp_sym) = imp_id else { continue };
+                let rty = rel.ty.get();
+                let bits = match (E::MACHINE, rty) {
+                    (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR64) => 64,
+                    (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR64) => 64,
+                    (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32 | IMAGE_REL_AMD64_ADDR32NB | IMAGE_REL_AMD64_REL32..=IMAGE_REL_AMD64_REL32_5) => 32,
+                    (IMAGE_FILE_MACHINE_I386, IMAGE_REL_I386_DIR32 | IMAGE_REL_I386_DIR32NB | IMAGE_REL_I386_REL32) => 32,
+                    (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR32 | IMAGE_REL_ARM64_ADDR32NB | IMAGE_REL_ARM64_REL32) => 32,
+                    _ => continue,
+                };
+                ctx.symbols[imp_sym].referenced.store(true, Relaxed);
+                out.push((imp_sym, SectionId::new(fid, si), rel.offset.get(), bits));
+            }
+        }
+    }
+    ctx.pseudo_relocs = out;
+}
+
 pub fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("create_synthetic_sections");
+    if ctx.args.mingw && !ctx.auto_import_syms.is_empty() {
+        collect_pseudo_relocs(ctx);
+    }
+    if !E::IS_64 {
+        collect_safeseh(ctx);
+    }
     (ctx.imports, ctx.delay_imports) = Imports::collect(ctx);
     ctx.guard = GuardTables::collect(ctx);
     ctx.exports = exports(&ctx.args);
@@ -86,7 +176,7 @@ pub fn assign_symbol_addresses<E: Target>(ctx: &mut Context<E>) {
     });
     let local_iat = ctx.chunk_location(ChunkId::LocalIat).addr;
     for (i, &(id, _)) in ctx.local_imports.iter().enumerate() {
-        ctx.symbols[id].addr = Some(local_iat.plus(i as u32 * 8));
+        ctx.symbols[id].addr = Some(local_iat.plus(i as u32 * E::POINTER_SIZE));
     }
     let idata = ctx.chunk_location(ChunkId::Imports).addr;
     let thunks = ctx.chunk_location(ChunkId::Thunks).addr;
@@ -94,6 +184,22 @@ pub fn assign_symbol_addresses<E: Target>(ctx: &mut Context<E>) {
     let iat = ctx.chunk_location(ChunkId::DelayIat).addr;
     let thunks = ctx.chunk_location(ChunkId::DelayThunks).addr;
     ctx.delay_imports.assign_addresses::<E>(&mut ctx.symbols, iat, thunks);
+    if ctx.args.mingw {
+        ctx.symbols[ctx.syms.ctor_list].addr = Some(ctx.chunk_location(ChunkId::MinGwCtorHead).addr);
+        ctx.symbols[ctx.syms.dtor_list].addr = Some(ctx.chunk_location(ChunkId::MinGwDtorHead).addr);
+        let pseudo = ctx.chunk_location(ChunkId::MinGwPseudoRelocs).addr;
+        let pseudo_size = 12 + (ctx.pseudo_relocs.len() as u32) * 12;
+        ctx.symbols[ctx.syms.pseudo_reloc_start].addr = Some(pseudo);
+        ctx.symbols[ctx.syms.pseudo_reloc_end].addr = Some(pseudo.plus(pseudo_size));
+    }
+    if !E::IS_64 {
+        if !ctx.safeseh_syms.is_empty() {
+            ctx.symbols[ctx.syms.safeseh_table].addr =
+                Some(ctx.chunk_location(ChunkId::SafeSeh).addr);
+        }
+        ctx.symbols[ctx.syms.safeseh_count].addr =
+            Some(Address::absolute(ctx.safeseh_syms.len() as u32));
+    }
     GuardTables::finalize(ctx);
 }
 

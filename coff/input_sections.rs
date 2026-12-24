@@ -187,6 +187,12 @@ impl InputSection {
         self.output_section.store(addr.section, Relaxed);
     }
 
+    pub fn clear_addr(&self) {
+        if !self.icf_removed.load(Relaxed) {
+            self.output_section.store(0, Relaxed);
+        }
+    }
+
     pub fn is_live(&self) -> bool {
         self.live.load(Relaxed)
     }
@@ -225,21 +231,29 @@ impl InputSection {
             )
     }
 
+    pub fn is_dwarf(&self) -> bool {
+        self.name.starts_with(b".debug_")
+    }
+
     pub fn is_output(&self) -> bool {
         !self.is_metadata() && self.is_live() && !self.icf_removed.load(Relaxed)
     }
 
+    pub fn is_output_or_dwarf(&self, include_dwarf: bool) -> bool {
+        self.is_output() || (include_dwarf && self.is_dwarf() && self.is_live())
+    }
+
     // The PE writer owns a disjoint part of the output buffer for this
     // section. Apply relocations immediately after copying its contents.
-    pub fn write_to<E: Target>(&self, ctx: &Context<E>, file: FileId, buf: &mut [u8]) {
-        let data = self.data(&ctx.files[file.index()]);
+    pub fn write_to<E: Target>(&self, ctx: &Context<E>, id: SectionId, buf: &mut [u8]) {
+        let data = self.data(&ctx.files[id.file.index()]);
         if !data.is_empty() {
             buf.copy_from_slice(data);
         }
-        self.apply_relocations(ctx, file, buf);
+        self.apply_relocations(ctx, id.file, id.index, buf);
     }
 
-    fn apply_relocations<E: Target>(&self, ctx: &Context<E>, file: FileId, buf: &mut [u8]) {
+    fn apply_relocations<E: Target>(&self, ctx: &Context<E>, file: FileId, sec_idx: u32, buf: &mut [u8]) {
         let base = self.assigned_addr().unwrap_or_default();
         for rel in self.relocs(&ctx.files[file.index()]) {
             if rel.ty.get() == 0 {
@@ -252,7 +266,7 @@ impl InputSection {
                     "relocation offset out of bounds",
                 );
             };
-            self.apply_relocation(ctx, file, base, rel, dest);
+            self.apply_relocation(ctx, file, sec_idx, base, rel, dest);
         }
     }
 
@@ -260,13 +274,19 @@ impl InputSection {
         &self,
         ctx: &Context<E>,
         file: FileId,
+        sec_idx: u32,
         base: Address,
         rel: &Reloc,
         dest: &mut [u8],
     ) {
         let fail = |msg| -> ! { self.bad_relocation(&ctx.files[file.index()], rel, msg) };
         let sym = rel.symbol.get();
-        let target = if rel.ty.get() == E::SECTION_RELOCATION {
+        let target = if let Some(&thunk_rva) = (E::RANGE_THUNK_SIZE > 0)
+            .then(|| ctx.range_thunk_map.get(&(SectionId { file, index: sec_idx }, rel.offset.get())))
+            .flatten()
+        {
+            Some(Address { rva: thunk_rva, section: base.section, offset: 0 })
+        } else if rel.ty.get() == E::SECTION_RELOCATION {
             ctx.symbol_section(file, sym).map(|section| Address { section, ..Address::default() })
         } else {
             ctx.address(file, sym)
@@ -276,6 +296,14 @@ impl InputSection {
             // A shared CodeView record may refer to a discarded section.
             // Leave its segment unchanged so the PDB writer can drop it.
             None if self.name == b".debug$S" => return,
+            None if self.name.starts_with(b".debug_") => Address::absolute(0),
+            None if ctx.args.force_unresolved
+                && ctx.files[file.index()].symbols.get(sym as usize).is_some_and(|s| {
+                    s.is_global() && ctx.symbols[ctx.canonical(*s)].origin == Origin::Undefined
+                }) =>
+            {
+                return;
+            }
             None => fail("relocation to a discarded section"),
         };
         E::relocate(ctx, dest, rel.ty.get(), target, base.plus(rel.offset.get()))

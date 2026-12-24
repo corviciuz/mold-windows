@@ -21,6 +21,7 @@ const DIRECTORY_SIZE: usize = 40;
 #[derive(Default)]
 pub struct Exports {
     dll: Vec<u8>,
+    machine: u16,
     timestamp: u32,
     entries: Vec<Export>,
     // Keep user-specified ordinals in Export for the import library.
@@ -33,6 +34,15 @@ pub struct Exports {
 
 impl Exports {
     pub fn new(dll_name: &[u8], exports: &[Export], timestamp: u32) -> Result<Self, String> {
+        Self::new_for_machine(dll_name, exports, timestamp, IMAGE_FILE_MACHINE_AMD64)
+    }
+
+    pub fn new_for_machine(
+        dll_name: &[u8],
+        exports: &[Export],
+        timestamp: u32,
+        machine: u16,
+    ) -> Result<Self, String> {
         let dll = dll_name.rsplit(|c| matches!(c, b'/' | b'\\')).next().unwrap().to_vec();
         if dll.is_empty() {
             return Err("invalid DLL name".into());
@@ -96,7 +106,7 @@ impl Exports {
             u32::try_from(DIRECTORY_SIZE + 4 * num_addresses + 6 * num_names + strings)
                 .map_err(|_| "export table is too large")?
         };
-        Ok(Self { dll, timestamp, entries, ordinals, base, num_addresses, num_names, size })
+        Ok(Self { dll, machine, timestamp, entries, ordinals, base, num_addresses, num_names, size })
     }
 
     pub fn size(&self) -> u32 {
@@ -165,6 +175,30 @@ impl Exports {
         Ok(())
     }
 
+    pub fn write_output_def(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+        writeln!(out, "EXPORTS")?;
+        for (e, &ord) in self.entries.iter().zip(&self.ordinals) {
+            write!(out, "    {}", e.name)?;
+            if e.target != e.name {
+                write!(out, " = {}", e.target)?;
+            }
+            write!(out, " @{ord}")?;
+            if e.noname {
+                write!(out, " NONAME")?;
+            }
+            if e.data {
+                write!(out, " DATA")?;
+            }
+            if e.private {
+                write!(out, " PRIVATE")?;
+            }
+            writeln!(out)?;
+        }
+        out.flush()
+    }
+
     fn import_library(&self) -> Archive<'_> {
         let count = 3 + self.entries.iter().filter(|e| !e.private).count();
         let mut lib = Archive { dll: &self.dll, index: Index::new(false, count), data: Vec::new() };
@@ -174,6 +208,13 @@ impl Exports {
         // exports occupy a slot there even though they have no member here.
         let mut name_idx = 0;
         for e in &self.entries {
+            // On i386, undecorated C exports need a leading '_' in the import
+            // library so callers find `_fn` / `__imp__data`.
+            let i386_prefixed = (self.machine == IMAGE_FILE_MACHINE_I386
+                && e.import_symbol.is_none()
+                && !e.name.starts_with('_')
+                && !e.undecorate)
+                .then(|| format!("_{}", e.name));
             // An explicit ordinal requests import by ordinal even when
             // the DLL also exports the symbol by name.
             let (name_type, hint) = if let Some(ordinal) = e.ordinal {
@@ -182,6 +223,8 @@ impl Exports {
                 (IMPORT_NAME_UNDECORATE, name_idx)
             } else if e.import_symbol.is_some() {
                 (IMPORT_NAME_EXPORTAS, name_idx)
+            } else if i386_prefixed.is_some() {
+                (IMPORT_NAME_NOPREFIX, name_idx)
             } else {
                 (IMPORT_NAME, name_idx)
             };
@@ -194,7 +237,12 @@ impl Exports {
 
             // EXPORTAS adds the name to look up in the DLL as a third
             // string when it differs from the one seen by the caller.
-            let name = e.import_symbol.as_deref().unwrap_or(&e.name).as_bytes();
+            let name = e
+                .import_symbol
+                .as_deref()
+                .or(i386_prefixed.as_deref())
+                .unwrap_or(&e.name)
+                .as_bytes();
             let (alias, nul) = if name_type == IMPORT_NAME_EXPORTAS {
                 (e.name.as_bytes(), b"\0".as_slice())
             } else {
@@ -209,7 +257,7 @@ impl Exports {
             };
             let header = ImportHeader {
                 sig2: U16::new(0xffff),
-                machine: U16::new(IMAGE_FILE_MACHINE_AMD64),
+                machine: U16::new(self.machine),
                 size: U32::new((name.len() + self.dll.len() + 2 + alias.len() + nul.len()) as u32),
                 hint: U16::new(hint),
                 type_info: U16::new(name_type << 2 | ty),

@@ -33,7 +33,10 @@ fn is_eligible<E: Target>(ctx: &Context<E>, sec: &InputSection) -> bool {
     let name = name_without_suffix(sec.name);
     // The number of CRT registrations matters, and the TLS template
     // is copied to writable memory for each thread.
-    if matches!(name, b".CRT" | b".tls") {
+    if matches!(name, b".CRT" | b".tls" | b".ctors" | b".dtors")
+        || name.starts_with(b".ctors.")
+        || name.starts_with(b".dtors.")
+    {
         return false;
     }
     // /section applies to the output name after /merge.
@@ -45,6 +48,9 @@ fn is_eligible<E: Target>(ctx: &Context<E>, sec: &InputSection) -> bool {
         return false;
     }
 
+    if ctx.args.icf_safe {
+        return !sec.address_taken.load(Relaxed);
+    }
     // /opt:icf permits folding even address-taken functions, unwind
     // tables and vtables. Other read-only data needs an explicit
     // indication that its address is insignificant.
@@ -210,8 +216,13 @@ impl<E: Target> Icf for Context<E> {
             }
         };
 
-        h.update(&sec.name.len().to_ne_bytes());
-        h.update(sec.name);
+        let hash_name = if self.args.mingw && sec.flags & IMAGE_SCN_MEM_EXECUTE != 0 {
+            name_without_suffix(sec.name)
+        } else {
+            sec.name
+        };
+        h.update(&hash_name.len().to_ne_bytes());
+        h.update(hash_name);
         h.update(&(sec.flags & OUTPUT_FLAGS).to_ne_bytes());
         let data = sec.data(file);
         h.update(&data.len().to_ne_bytes());

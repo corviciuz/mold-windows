@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 
 use mold_common::bytes::display;
 use mold_common::endian::{read_ul16, read_ul32};
+use mold_common::output_file::OutputFile;
 use mold_common::perf::Timer;
 use rayon::prelude::*;
 
@@ -205,6 +206,59 @@ pub(super) fn append_path(out: &mut Vec<u8>, name: &[u8], source_path: Option<&P
         }
         out.extend_from_slice(part);
     }
+}
+
+pub fn write_stripped(
+    path: &Path,
+    machine: u16,
+    guid: [u8; 16],
+    page_size: Option<u32>,
+    section_headers: &[u8],
+    publics: Vec<Public<'_>>,
+) -> Result<OutputFile, String> {
+    let sections = records_from_bytes::<SectionHeader>(section_headers);
+    let (psi, pubs) = gsi::publics(publics)?;
+    let (gsi, records) = gsi::globals(&mut [], pubs)?;
+    let dbi = dbi::build_stripped(machine, sections)?;
+    let info = names::stripped_info(&guid);
+    let empty_type = |hash_stream: u16| {
+        let mut h = vec![0u8; 56];
+        mold_common::endian::write_ul32(&mut h[..4], 20040203); // TPI v80
+        mold_common::endian::write_ul32(&mut h[4..8], 56);
+        mold_common::endian::write_ul32(&mut h[8..12], 0x1000);
+        mold_common::endian::write_ul32(&mut h[12..16], 0x1000);
+        h[20..22].copy_from_slice(&hash_stream.to_le_bytes());
+        h[22..24].copy_from_slice(&u16::MAX.to_le_bytes());
+        mold_common::endian::write_ul32(&mut h[24..28], 4); // HashKeySize
+        mold_common::endian::write_ul32(&mut h[28..32], 0x3ffff); // NumHashBuckets
+        h
+    };
+    let tpi_hdr = empty_type(TPI_HASH);
+    let ipi_hdr = empty_type(IPI_HASH);
+    let mut lengths = vec![0usize; MODULES as usize];
+    lengths[INFO] = info.len();
+    lengths[TPI] = tpi_hdr.len();
+    lengths[DBI] = dbi.size();
+    lengths[IPI] = ipi_hdr.len();
+    lengths[GLOBALS as usize] = gsi.size();
+    lengths[PUBLICS as usize] = psi.size();
+    lengths[SYMBOLS as usize] = records.size();
+    lengths[SECTIONS as usize] = section_headers.len();
+
+    let layout = msf::layout(&lengths, page_size)?;
+    let mut output = OutputFile::open(path, layout.file_size(), 0o666, false, true);
+    let out = output.buf();
+    let mut buffers = layout.streams(out);
+    buffers[INFO].copy_from_slice(&info);
+    buffers[TPI].copy_from_slice(&tpi_hdr);
+    buffers[IPI].copy_from_slice(&ipi_hdr);
+    dbi.write(buffers[DBI]);
+    gsi.write(buffers[GLOBALS as usize]);
+    psi.write(buffers[PUBLICS as usize]);
+    records.write(&[], buffers[SYMBOLS as usize]);
+    buffers[SECTIONS as usize].copy_from_slice(section_headers);
+    layout.finish(out);
+    Ok(output)
 }
 
 /// Plan a complete PDB. Collect symbols and section contributions

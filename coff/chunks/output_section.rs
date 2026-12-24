@@ -35,6 +35,7 @@ pub(crate) const OUTPUT_FLAGS: u32 = CONTENTS | ATTRS;
 pub enum Piece {
     Input(SectionId),
     Synthetic(ChunkId),
+    RangeIsland(u32),
 }
 
 pub struct Member {
@@ -107,6 +108,7 @@ fn order(name: &[u8]) -> u8 {
         b".tls" => 4,
         b".rsrc" => 6,
         b".reloc" => 7,
+        n if n.starts_with(b".debug_") => 8,
         _ => 5,
     }
 }
@@ -178,8 +180,21 @@ impl OutputSection {
                 let (own, padding) = slice.split_at_mut(m.size as usize);
                 if !own.is_empty() {
                     match m.piece {
-                        Piece::Input(id) => ctx.section(id).write_to(ctx, id.file, own),
+                        Piece::Input(id) => ctx.section(id).write_to(ctx, id, own),
                         Piece::Synthetic(id) => chunks::copy_buf(ctx, id, own),
+                        Piece::RangeIsland(idx) => {
+                            let isl = &ctx.range_islands[idx as usize];
+                            let thunk_sz = E::RANGE_THUNK_SIZE as usize;
+                            let base_rva = self.hdr.virtual_address.get() + m.offset;
+                            for (k, &(_, _, target_rva)) in isl.entries.iter().enumerate() {
+                                let off = k * thunk_sz;
+                                E::write_range_thunk(
+                                    &mut own[off..off + thunk_sz],
+                                    base_rva + off as u32,
+                                    target_rva,
+                                );
+                            }
+                        }
                     }
                 }
                 // /merge may put code and data in the same section.
@@ -234,20 +249,39 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
         .flat_map_iter(|(id, file)| {
             file.sections.iter().enumerate().map(move |(j, sec)| (SectionId::new(id, j), sec))
         })
-        .filter(|(_, sec)| sec.is_output())
+        .filter(|(_, sec)| sec.is_output_or_dwarf(ctx.args.debug_dwarf))
         .fold(HashMap::new, |mut groups, (id, sec)| {
+            let base = name_without_suffix(sec.name);
+            let group_name = if base.starts_with(b".pdata.") {
+                b".pdata"
+            } else if ctx.args.mingw && base.starts_with(b".ctors.") {
+                b".ctors"
+            } else if ctx.args.mingw && base.starts_with(b".dtors.") {
+                b".dtors"
+            } else if ctx.args.mingw && (base.starts_with(b".text.") || base.starts_with(b".text$")) {
+                b".text"
+            } else if ctx.args.mingw && base.starts_with(b".xdata.") {
+                b".xdata"
+            } else {
+                base
+            };
             let out = groups
                 .entry(sec.name)
-                .or_insert_with(|| OutputSection::new(name_without_suffix(sec.name)));
-            let flags = match out.name.as_slice() {
-                b".CRT" | b".xdata" | b".pdata" | b".idata" | b".rsrc" => RDATA,
-                // The TLS template is a single range ending at _tls_end.
-                // Moving zero-filled fields to the BSS tail could put them
-                // outside the template. Keep their bytes in the image.
-                b".tls" => {
-                    (sec.flags & !IMAGE_SCN_CNT_UNINITIALIZED_DATA) | IMAGE_SCN_CNT_INITIALIZED_DATA
+                .or_insert_with(|| OutputSection::new(group_name));
+            let flags = if sec.is_dwarf() {
+                RDATA | IMAGE_SCN_MEM_DISCARDABLE
+            } else {
+                match out.name.as_slice() {
+                    b".CRT" | b".xdata" | b".pdata" | b".idata" | b".rsrc" => RDATA,
+                    // The TLS template is a single range ending at _tls_end.
+                    // Moving zero-filled fields to the BSS tail could put them
+                    // outside the template. Keep their bytes in the image.
+                    b".tls" => {
+                        (sec.flags & !IMAGE_SCN_CNT_UNINITIALIZED_DATA)
+                            | IMAGE_SCN_CNT_INITIALIZED_DATA
+                    }
+                    _ => sec.flags,
                 }
-                _ => sec.flags,
             };
             // RUNTIME_FUNCTION records must be consecutive even if
             // an input requests stronger alignment.
@@ -289,6 +323,98 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
         .collect()
 }
 
+/// Group classic GNU `dlltool` `.idata$2`..`.idata$7` members per DLL as
+/// `(Head, Stubs..., Tail)` so each DLL's ILT/IAT arrays stay contiguous.
+fn sort_classic_idata<E: Target>(ctx: &Context<E>, members: &mut [Member]) {
+    let mut iname_to_tail: HashMap<crate::symbol::SymbolId, u32> = HashMap::new();
+    let mut file_group: HashMap<u32, (u32, u8)> = HashMap::new();
+
+    for id in 0..ctx.symbols.len() {
+        let sym_id = crate::symbol::SymbolId::new(id);
+        let sym = &ctx.symbols[sym_id];
+        if !sym.name.ends_with(b"_iname") {
+            continue;
+        }
+        let crate::symbol::Origin::Section(sec_id, _) = sym.origin else { continue };
+        let file = &ctx.files[sec_id.file.index()];
+        if !file.alive || file.sections.iter().any(|s| s.name == b".idata$2") {
+            continue;
+        }
+        iname_to_tail.insert(ctx.canonical(sym_id), sec_id.file.0);
+        file_group.insert(sec_id.file.0, (sec_id.file.0, 2));
+    }
+    if iname_to_tail.is_empty() {
+        return;
+    }
+
+    let mut head_files: HashMap<u32, u32> = HashMap::new();
+    for &fid in &ctx.object_ids {
+        let file = &ctx.files[fid.index()];
+        for sec in &file.sections {
+            if sec.name == b".idata$2" {
+                for r in sec.relocs(file) {
+                    if let Some(&sid) = file.symbols.get(r.symbol.get() as usize)
+                        && sid.is_global()
+                        && let Some(&tail) = iname_to_tail.get(&ctx.canonical(sid))
+                    {
+                        file_group.insert(fid.0, (tail, 0));
+                        head_files.insert(fid.0, tail);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut head_to_tail: HashMap<crate::symbol::SymbolId, u32> = HashMap::new();
+    for id in 0..ctx.symbols.len() {
+        let sym_id = crate::symbol::SymbolId::new(id);
+        let sym = &ctx.symbols[sym_id];
+        if let crate::symbol::Origin::Section(sec_id, _) = sym.origin
+            && let Some(&tail) = head_files.get(&sec_id.file.0)
+        {
+            head_to_tail.insert(ctx.canonical(sym_id), tail);
+        }
+    }
+
+    for &fid in &ctx.object_ids {
+        if file_group.contains_key(&fid.0) {
+            continue;
+        }
+        let file = &ctx.files[fid.index()];
+        'sec: for sec in &file.sections {
+            if sec.name.starts_with(b".idata$") {
+                for r in sec.relocs(file) {
+                    if let Some(&sid) = file.symbols.get(r.symbol.get() as usize)
+                        && sid.is_global()
+                        && let Some(&tail) = head_to_tail.get(&ctx.canonical(sid))
+                    {
+                        file_group.insert(fid.0, (tail, 1));
+                        break 'sec;
+                    }
+                }
+            }
+        }
+    }
+
+    members.sort_by_key(|m| match m.piece {
+        Piece::Synthetic(ChunkId::ShortIdt) => (b".idata$2".as_slice(), u32::MAX, 9u8, u32::MAX),
+        Piece::Input(id) => {
+            let name = ctx.section(id).name;
+            let &(grp, role) = file_group.get(&id.file.0).unwrap_or(&(u32::MAX, 1));
+            match name {
+                b".idata$2" => (b".idata$2".as_slice(), grp, 0, id.file.0),
+                b".idata$3" => (b".idata$3".as_slice(), u32::MAX, 0, id.file.0),
+                b".idata$4" => (b".idata$4".as_slice(), grp, role, id.file.0),
+                b".idata$5" => (b".idata$5".as_slice(), grp, role, id.file.0),
+                b".idata$6" => (b".idata$6".as_slice(), grp, role, id.file.0),
+                b".idata$7" => (b".idata$7".as_slice(), grp, role, id.file.0),
+                other => (other, grp, role, id.file.0),
+            }
+        }
+        _ => (b".idata$9".as_slice(), u32::MAX, 3u8, u32::MAX),
+    });
+}
+
 impl Location {
     fn append_pdata(&mut self, loc: Location) {
         if loc.size == 0 {
@@ -312,6 +438,16 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
 
     let _t = ctx.timer("bin_sections");
     ctx.output_sections = bin_sections(ctx);
+    let has_classic_idata = ctx
+        .output_sections
+        .iter()
+        .find(|s| s.name == b".idata")
+        .is_some_and(|s| {
+            s.members
+                .iter()
+                .any(|m| matches!(m.piece, Piece::Input(id) if ctx.section(id).name == b".idata$2"))
+        });
+    let short_idt_sz = if has_classic_idata { ctx.imports.short_descriptors_size() } else { 0 };
     let sections = &mut ctx.output_sections;
     if let Some(tls) = sections.iter().find(|o| o.name == b".tls") {
         ctx.tls_alignment = tls.members.iter().map(Member::alignment).max().unwrap_or(1);
@@ -323,6 +459,9 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
     let delay = &ctx.delay_imports;
     add_chunk(sections, C::LocalIat, b".rdata", local_size, ptr, RDATA);
     add_chunk(sections, C::Imports, b".idata", ctx.imports.size(), ptr, RDATA);
+    if short_idt_sz > 0 {
+        add_chunk(sections, C::ShortIdt, b".idata", short_idt_sz, 4, RDATA);
+    }
     add_chunk(sections, C::Thunks, b".text", ctx.imports.thunk_size::<E>(), 16, CODE);
     add_chunk(sections, C::Delay, b".didat", delay.size(), ptr, RDATA);
     add_chunk(sections, C::DelayIat, b".data", delay.data_size(), ptr, DATA);
@@ -331,7 +470,22 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
     add_chunk(sections, C::Exports, b".edata", ctx.exports.size(), 4, RDATA);
     add_chunk(sections, C::Guard, b".rdata", ctx.guard.size(), 4, RDATA);
     add_chunk(sections, C::Debug, b".rdata", debug::size(&ctx.args), 4, RDATA);
+    if !E::IS_64 && !ctx.safeseh_syms.is_empty() {
+        add_chunk(sections, C::SafeSeh, b".rdata", ctx.safeseh_syms.len() as u32 * 4, 4, RDATA);
+    }
     add_chunk(sections, C::Resources, b".rsrc", ctx.resources.size(), 8, RDATA);
+    if ctx.args.mingw {
+        let pseudo_size = 12 + (ctx.pseudo_relocs.len() as u32) * 12;
+        add_chunk(sections, C::MinGwPseudoRelocs, b".rdata", pseudo_size, 4, RDATA);
+    }
+    if has_classic_idata {
+        let mut idata_idx = ctx.output_sections.iter().position(|s| s.name == b".idata");
+        if let Some(idx) = idata_idx.take() {
+            let mut members = std::mem::take(&mut ctx.output_sections[idx].members);
+            sort_classic_idata(ctx, &mut members);
+            ctx.output_sections[idx].members = members;
+        }
+    }
 }
 
 fn add_chunk(
@@ -388,8 +542,60 @@ fn merge_sections(sections: &mut Vec<OutputSection>, args: &Args) {
 pub fn assign_addresses<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("assign_addresses");
     merge_sections(&mut ctx.output_sections, &ctx.args);
+    if ctx.args.mingw {
+        let ptr = E::POINTER_SIZE;
+        let wrap_list = |sections: &mut Vec<OutputSection>,
+                         name: &[u8],
+                         head: ChunkId,
+                         tail: ChunkId| {
+            let idx = sections.iter().position(|s| s.name == name).unwrap_or_else(|| {
+                sections.push(OutputSection::new(name));
+                sections.len() - 1
+            });
+            sections[idx].members.insert(
+                0,
+                Member {
+                    piece: Piece::Synthetic(head),
+                    offset: 0,
+                    size: ptr,
+                    p2align: ptr.trailing_zeros() as u8,
+                    code: false,
+                    uninitialized: false,
+                    pdata: false,
+                },
+            );
+            sections[idx].push(Piece::Synthetic(tail), ptr, ptr, RDATA);
+        };
+        wrap_list(&mut ctx.output_sections, b".ctors", ChunkId::MinGwCtorHead, ChunkId::MinGwCtorTail);
+        wrap_list(&mut ctx.output_sections, b".dtors", ChunkId::MinGwDtorHead, ChunkId::MinGwDtorTail);
+    }
     ctx.output_sections
         .sort_by(|a, b| order(&a.name).cmp(&order(&b.name)).then(a.name.cmp(&b.name)));
+    if ctx.args.mingw
+        && let Some(text) = ctx.output_sections.iter_mut().find(|s| s.name == b".text")
+    {
+        let files = &ctx.files;
+        text.members.sort_by_key(|m| {
+            let Piece::Input(id) = m.piece else { return 2u8 };
+            let name = id.get(files).name;
+            if name == b".text.startup" || name.starts_with(b".text.startup.") {
+                0
+            } else if name == b".text.exit" || name.starts_with(b".text.exit.") {
+                1
+            } else {
+                2
+            }
+        });
+    }
+    layout_sections(ctx);
+    assign_members(ctx);
+    if E::RANGE_THUNK_SIZE > 0 {
+        insert_range_islands(ctx);
+    }
+    record_classic_idata_dirs(ctx);
+}
+
+fn layout_sections<E: Target>(ctx: &mut Context<E>) {
     ctx.output_sections.par_iter_mut().for_each(|s| s.compute_size(&ctx.args));
     // Reserve a header slot for the base relocation table. Its
     // exact size depends on the RVAs we are about to assign.
@@ -405,7 +611,254 @@ pub fn assign_addresses<E: Target>(ctx: &mut Context<E>) {
         ctx.image_size =
             align_to(add(ctx.image_size, out.hdr.virtual_size.get()), ctx.args.section_align);
     }
-    assign_members(ctx);
+}
+
+fn record_classic_idata_dirs<E: Target>(ctx: &mut Context<E>) {
+    let mut idt_start: Option<u32> = None;
+    let mut idt_end: u32 = 0;
+    let mut iat_start: Option<u32> = None;
+    let mut iat_end: u32 = 0;
+    for out in &ctx.output_sections {
+        let base_rva = out.hdr.virtual_address.get();
+        for m in &out.members {
+            let rva = base_rva + m.offset;
+            let end = rva + m.size;
+            match m.piece {
+                Piece::Synthetic(ChunkId::ShortIdt) => {
+                    if idt_start.is_none() {
+                        idt_start = Some(rva);
+                    }
+                    idt_end = idt_end.max(end);
+                }
+                Piece::Input(id) => {
+                    let name = ctx.section(id).name;
+                    if matches!(name, b".idata$2" | b".idata$3") {
+                        if idt_start.is_none() && name == b".idata$2" {
+                            idt_start = Some(rva);
+                        }
+                        if idt_start.is_some() {
+                            idt_end = idt_end.max(end);
+                        }
+                    } else if name == b".idata$5" {
+                        iat_start.get_or_insert(rva);
+                        iat_end = iat_end.max(end);
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+    if let Some(s) = idt_start {
+        ctx.classic_idata_dir = (s, idt_end.saturating_sub(s));
+    }
+    if let Some(s) = iat_start {
+        ctx.classic_iat_dir = (s, iat_end.saturating_sub(s));
+    }
+}
+
+/// Inserts ARM64 range-extension thunk islands into `.text` whenever a
+/// `BRANCH26` relocation exceeds +/-128 MiB.
+fn insert_range_islands<E: Target>(ctx: &mut Context<E>) {
+    let Some(text_idx) = ctx.output_sections.iter().position(|o| o.name == b".text") else {
+        return;
+    };
+    let orig_members: Vec<(Piece, u32, u8, bool, bool, bool)> = ctx.output_sections[text_idx]
+        .members
+        .iter()
+        .map(|m| (m.piece, m.size, m.p2align, m.code, m.uninitialized, m.pdata))
+        .collect();
+    if orig_members.is_empty() {
+        return;
+    }
+
+    let mut islands_by_pos: std::collections::BTreeMap<usize, Vec<(SectionId, u32, u32)>> =
+        std::collections::BTreeMap::new();
+    let mut assigned: HashMap<(SectionId, u32), (usize, usize)> = HashMap::new();
+    let thunk_sz = E::RANGE_THUNK_SIZE;
+    crate::writer::assign_symbol_addresses(ctx);
+
+    for _round in 0..8 {
+        let mut changed = false;
+        let text_rva = ctx.output_sections[text_idx].hdr.virtual_address.get();
+        let text_members: Vec<(Piece, u32)> = ctx.output_sections[text_idx]
+            .members
+            .iter()
+            .map(|m| (m.piece, m.offset))
+            .collect();
+
+        // Map original member index to its current offset in `.text`.
+        let mut orig_pos = 0usize;
+        let mut orig_offsets = vec![0u32; orig_members.len()];
+        for &(piece, off) in &text_members {
+            if !matches!(piece, Piece::RangeIsland(_)) {
+                orig_offsets[orig_pos] = off;
+                orig_pos += 1;
+            }
+        }
+
+        for (m_pos, &(piece, size, _, _, _, _)) in orig_members.iter().enumerate() {
+            let Piece::Input(sec_id) = piece else { continue };
+            let file = &ctx.files[sec_id.file.index()];
+            let sec = ctx.section(sec_id);
+            let p_base = text_rva + orig_offsets[m_pos];
+            for rel in sec.relocs(file) {
+                if !E::is_range_extensible_reloc(rel.ty.get()) {
+                    continue;
+                }
+                let Some(target) = ctx.address(sec_id.file, rel.symbol.get()) else {
+                    continue;
+                };
+                let s_rva = target.rva;
+                let p_rva = p_base + rel.offset.get();
+                let key = (sec_id, rel.offset.get());
+                if let Some(&(after_pos, slot_idx)) = assigned.get(&key) {
+                    let thunk_off = ctx
+                        .range_islands
+                        .iter()
+                        .find(|isl| isl.after_member == after_pos)
+                        .map_or(0, |isl| isl.offset + slot_idx as u32 * thunk_sz);
+                    let disp = i64::from(text_rva + thunk_off) - i64::from(p_rva);
+                    if (-134_217_728..134_217_728).contains(&disp) {
+                        continue;
+                    }
+                } else {
+                    let disp = i64::from(s_rva) - i64::from(p_rva);
+                    if (-134_217_728..134_217_728).contains(&disp) {
+                        continue;
+                    }
+                }
+                let after_pos =
+                    if size > 64 * 1024 * 1024 && rel.offset.get() < size / 2 {
+                        m_pos
+                    } else {
+                        m_pos + 1
+                    };
+                let entries = islands_by_pos.entry(after_pos).or_default();
+                let slot_idx = entries.len();
+                entries.push((sec_id, rel.offset.get(), s_rva));
+                assigned.insert(key, (after_pos, slot_idx));
+                changed = true;
+            }
+        }
+
+        if !changed {
+            break;
+        }
+
+        ctx.range_islands = islands_by_pos
+            .iter()
+            .map(|(&pos, entries)| crate::context::RangeIsland {
+                after_member: pos,
+                offset: 0,
+                entries: entries.clone(),
+            })
+            .collect();
+
+        // Refresh target RVAs in existing island entries after layout shifts.
+        let mut rebuilt = Vec::with_capacity(orig_members.len() + ctx.range_islands.len());
+        let mut isl_idx = 0usize;
+        for (m_pos, &(piece, size, p2align, code, uninitialized, pdata)) in
+            orig_members.iter().enumerate()
+        {
+            while isl_idx < ctx.range_islands.len()
+                && ctx.range_islands[isl_idx].after_member == m_pos
+            {
+                let sz = ctx.range_islands[isl_idx].entries.len() as u32 * thunk_sz;
+                rebuilt.push(Member {
+                    piece: Piece::RangeIsland(isl_idx as u32),
+                    offset: 0,
+                    size: sz,
+                    p2align: 2,
+                    code: true,
+                    uninitialized: false,
+                    pdata: false,
+                });
+                isl_idx += 1;
+            }
+            rebuilt.push(Member { piece, offset: 0, size, p2align, code, uninitialized, pdata });
+        }
+        while isl_idx < ctx.range_islands.len() {
+            let sz = ctx.range_islands[isl_idx].entries.len() as u32 * thunk_sz;
+            rebuilt.push(Member {
+                piece: Piece::RangeIsland(isl_idx as u32),
+                offset: 0,
+                size: sz,
+                p2align: 2,
+                code: true,
+                uninitialized: false,
+                pdata: false,
+            });
+            isl_idx += 1;
+        }
+        ctx.output_sections[text_idx].members = rebuilt;
+
+        // Clear previously assigned section addresses before re-running layout.
+        for &fid in &ctx.object_ids {
+            for sec in &ctx.files[fid.index()].sections {
+                sec.clear_addr();
+            }
+        }
+        ctx.pdata = Location::default();
+        layout_sections(ctx);
+        // Record island offsets for the next check and final thunk_map.
+        let out = &ctx.output_sections[text_idx];
+        for m in &out.members {
+            if let Piece::RangeIsland(idx) = m.piece {
+                ctx.range_islands[idx as usize].offset = m.offset;
+            }
+        }
+        assign_members(ctx);
+        crate::writer::assign_symbol_addresses(ctx);
+    }
+
+    if ctx.range_islands.is_empty() {
+        return;
+    }
+    let text_rva = ctx.output_sections[text_idx].hdr.virtual_address.get();
+    // Refresh final target RVAs after all islands settled.
+    let mut islands = std::mem::take(&mut ctx.range_islands);
+    for isl in &mut islands {
+        for &mut (sec_id, rel_off, ref mut target_rva) in &mut isl.entries {
+            let file = &ctx.files[sec_id.file.index()];
+            if let Some(rel) = ctx.section(sec_id).relocs(file).iter().find(|r| r.offset.get() == rel_off)
+                && let Some(addr) = ctx.address(sec_id.file, rel.symbol.get())
+            {
+                *target_rva = addr.rva;
+            }
+        }
+    }
+    ctx.range_islands = islands;
+    ctx.range_thunk_map.clear();
+    for (key, (after_pos, slot_idx)) in assigned {
+        if let Some(isl) = ctx.range_islands.iter().find(|i| i.after_member == after_pos) {
+            ctx.range_thunk_map.insert(key, text_rva + isl.offset + slot_idx as u32 * thunk_sz);
+        }
+    }
+}
+
+pub fn finalize_coff_strtab<E: Target>(ctx: &mut Context<E>) {
+    let mut strtab = Vec::new();
+    for out in &mut ctx.output_sections {
+        if out.name.len() > 8 {
+            if strtab.is_empty() {
+                strtab.extend_from_slice(&0u32.to_le_bytes());
+            }
+            let off = strtab.len();
+            let slash = format!("/{off}");
+            debug_assert!(slash.len() <= 8);
+            out.hdr.name = [0; 8];
+            out.hdr.name[..slash.len()].copy_from_slice(slash.as_bytes());
+            strtab.extend_from_slice(&out.name);
+            strtab.push(0);
+        }
+    }
+    if !strtab.is_empty() {
+        let len = strtab.len() as u32;
+        strtab[0..4].copy_from_slice(&len.to_le_bytes());
+        ctx.coff_strtab_offset = ctx.file_size;
+        ctx.file_size = add(ctx.file_size, len);
+        ctx.coff_strtab = strtab;
+    }
 }
 
 fn assign_members<E: Target>(ctx: &mut Context<E>) {
@@ -436,6 +889,7 @@ fn assign_members<E: Target>(ctx: &mut Context<E>) {
                 match m.piece {
                     Piece::Input(id) => id.get(files).set_addr(addr),
                     Piece::Synthetic(id) => part.chunks.push((id, loc())),
+                    Piece::RangeIsland(_) => (),
                 }
                 if m.pdata {
                     part.pdata.append_pdata(loc());

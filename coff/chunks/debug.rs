@@ -21,7 +21,7 @@ const CODEVIEW: u32 = 2;
 const EX_DLLCHARACTERISTICS: u32 = 20;
 
 pub fn directory_size(args: &Args) -> u32 {
-    ENTRY * (u32::from(args.debug) + u32::from(args.cet_compat))
+    ENTRY * (u32::from(args.debug) + u32::from(args.cet_compat) + u32::from(args.brepro))
 }
 
 pub fn size(args: &Args) -> u32 {
@@ -53,6 +53,10 @@ pub fn write(args: &Args, loc: Location, buf: &mut [u8]) {
         buf[offset + 4..offset + 20].fill(0);
         write_ul32(&mut buf[offset + 20..], 1);
         write_cstr(&mut buf[offset + 24..], path.as_bytes());
+    }
+    if args.brepro {
+        let e = &mut buf[entry..];
+        write_ul32(&mut e[12..], crate::coff::IMAGE_DEBUG_TYPE_REPRO);
     }
 }
 
@@ -137,7 +141,7 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>, image: &mut [u8]) -> Option<Output
 
     let relocate = |id: SectionId, rel: &Reloc, dst: &mut [u8]| {
         if rel.ty.get() != 0 {
-            ctx.section(id).apply_relocation(ctx, id.file, Address::default(), rel, dst);
+            ctx.section(id).apply_relocation(ctx, id.file, id.index, Address::default(), rel, dst);
         }
     };
     let input = pdb::Input {
@@ -172,5 +176,17 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>, image: &mut [u8]) -> Option<Output
         .write(output.buf(), image, &timer)
         .unwrap_or_else(|e| mold_common::fatal!("{}: {e}", path.display()));
     image[offset as usize..][..16].copy_from_slice(&guid);
+    if let Some(stripped_path) = &ctx.args.pdb_stripped {
+        let stripped = pdb::write_stripped(
+            stripped_path,
+            E::MACHINE,
+            guid,
+            ctx.args.pdb_page_size,
+            headers::section_headers::<E>(image, ctx.output_sections.len()),
+            publics(ctx),
+        )
+        .unwrap_or_else(|e| mold_common::fatal!("{}: {e}", stripped_path.display()));
+        stripped.close();
+    }
     Some(output)
 }

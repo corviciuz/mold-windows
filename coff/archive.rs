@@ -16,6 +16,22 @@ use crate::coff::*;
 use crate::input_files::Input;
 use crate::{lto, reader, repro};
 
+pub fn list(args: &Args) -> Result<(), String> {
+    for path in &args.inputs {
+        let file = reader::open(args, path, false);
+        match get_file_type(file.data) {
+            FileType::Archive | FileType::ThinArchive => {
+                let members: Vec<_> = file.members().collect();
+                for member in members {
+                    println!("{}", String::from_utf8_lossy(member.name));
+                }
+            }
+            _ => return Err(format!("{file}: not a COFF archive")),
+        }
+    }
+    Ok(())
+}
+
 pub fn write(args: &Args, thin: bool) -> Result<(), String> {
     let files: Vec<_> = args.inputs.par_iter().map(|p| reader::open(args, p, false)).collect();
 
@@ -171,8 +187,14 @@ fn symbols(file: &Input) -> Result<Vec<&'static [u8]>, String> {
         _ => return Err("expected a COFF object, LLVM bitcode or a resource file".into()),
     };
     // CRT libraries include machine-independent alias objects.
-    if machine != IMAGE_FILE_MACHINE_AMD64 && machine != IMAGE_FILE_MACHINE_UNKNOWN {
-        return Err(format!("incompatible machine type {machine:#x}, expected x64"));
+    if !matches!(
+        machine,
+        IMAGE_FILE_MACHINE_AMD64
+            | IMAGE_FILE_MACHINE_I386
+            | IMAGE_FILE_MACHINE_ARM64
+            | IMAGE_FILE_MACHINE_UNKNOWN
+    ) {
+        return Err(format!("incompatible machine type {machine:#x}"));
     }
     Ok(names)
 }

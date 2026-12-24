@@ -94,6 +94,20 @@ impl Imports {
         self.tables.size
     }
 
+    pub fn short_descriptors_size(&self) -> u32 {
+        self.tables.dlls.len() as u32 * DESCRIPTOR_SIZE
+    }
+
+    pub fn write_descriptors(&self, buf: &mut [u8], rva: u32) {
+        let t = &self.tables;
+        buf.fill(0);
+        for (dll, desc) in t.dlls.iter().zip(buf.chunks_mut(DESCRIPTOR_SIZE as usize)) {
+            write_ul32(desc, rva + t.lookup + dll.first);
+            write_ul32(&mut desc[12..], rva + dll.name_offset);
+            write_ul32(&mut desc[16..], rva + t.iat + dll.first);
+        }
+    }
+
     pub fn directory(&self) -> (u32, u32) {
         (0, if self.tables.dlls.is_empty() { 0 } else { self.tables.directory_size })
     }
@@ -117,6 +131,14 @@ impl Imports {
 
     pub fn thunk_size<E: Target>(&self) -> u32 {
         self.tables.thunk_size::<E>()
+    }
+
+    pub(super) fn thunk_base_relocs<E: Target>(&self) -> Vec<u32> {
+        if E::IS_64 {
+            return Vec::new();
+        }
+        let stride = self.tables.stride::<E>();
+        (0..self.tables.thunks.len() as u32).map(|i| i * stride + 2).collect()
     }
 
     pub fn write_thunks<E: Target>(
@@ -220,7 +242,7 @@ pub(super) struct Tables {
     /// Symbols for explicitly referenced descriptors and terminators.
     table_symbols: Vec<(SymbolId, u32)>,
     /// Direct-call symbols, in code order, with their target IAT slots.
-    thunks: Vec<(SymbolId, u32)>,
+    pub(super) thunks: Vec<(SymbolId, u32)>,
     pub align_thunks: bool,
 }
 
@@ -363,7 +385,7 @@ impl Tables {
         self.dlls.iter().flat_map(|dll| dll.slots().zip(&dll.imports))
     }
 
-    fn stride<E: Target>(&self) -> u32 {
+    pub(super) fn stride<E: Target>(&self) -> u32 {
         // With Control Flow Guard, align each potential indirect call
         // target to 16 bytes so the loader can mark it individually.
         if self.align_thunks {

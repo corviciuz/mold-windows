@@ -30,8 +30,14 @@ pub struct SyntheticSymbols {
     pub load_config: SymbolId,
     pub guard: [[SymbolId; 2]; 4],
     pub guard_flags: SymbolId,
+    pub safeseh_table: SymbolId,
+    pub safeseh_count: SymbolId,
     pub dll_startup: SymbolId,
     pub startup: [(SymbolId, SymbolId); 4],
+    pub ctor_list: SymbolId,
+    pub dtor_list: SymbolId,
+    pub pseudo_reloc_start: SymbolId,
+    pub pseudo_reloc_end: SymbolId,
 }
 
 pub struct Context<E: Target> {
@@ -45,6 +51,12 @@ pub struct Context<E: Target> {
     pub roots: Vec<SymbolId>,
     /// Pairs of __imp_f and f defined in the same image.
     pub local_imports: Vec<(SymbolId, SymbolId)>,
+    /// MinGW auto-imported symbols (aliased to their __imp_ slot).
+    pub auto_import_syms: Vec<SymbolId>,
+    /// MinGW runtime pseudo-relocations: (imp_sym_id, target_sec, rel_off, bits).
+    pub pseudo_relocs: Vec<(SymbolId, SectionId, u32, u32)>,
+    /// i386 SafeSEH handler symbols collected from `.sxdata`.
+    pub safeseh_syms: Vec<SymbolId>,
     pub delay_helper: Option<SymbolId>,
     pub entry: Option<SymbolId>,
     pub image_base: u64,
@@ -65,9 +77,22 @@ pub struct Context<E: Target> {
     pub guard: GuardTables,
     pub resources: Resources,
     pub relocs: Vec<u8>,
+    pub coff_strtab: Vec<u8>,
+    pub coff_strtab_offset: u32,
+    pub classic_idata_dir: (u32, u32),
+    pub classic_iat_dir: (u32, u32),
+    pub range_islands: Vec<RangeIsland>,
+    pub range_thunk_map: hashbrown::HashMap<(SectionId, u32), u32>,
 
     pub timers: Timers,
     target: PhantomData<E>,
+}
+
+#[derive(Clone)]
+pub struct RangeIsland {
+    pub after_member: usize,
+    pub offset: u32,
+    pub entries: Vec<(SectionId, u32, u32)>, // (caller_sec, rel_off, target_rva)
 }
 
 impl<E: Target> Context<E> {
@@ -80,10 +105,10 @@ impl<E: Target> Context<E> {
         let mut symbols = SymbolTable::new();
         let mut sym = |name: &[u8]| symbols.intern(name);
         let syms = SyntheticSymbols {
-            image_base: sym(b"__ImageBase"),
+            image_base: sym(if E::IS_64 { b"__ImageBase" } else { b"___ImageBase" }),
             enclave_config: sym(b"__enclave_config"),
-            tls_used: sym(b"_tls_used"),
-            load_config: sym(b"_load_config_used"),
+            tls_used: sym(if E::IS_64 { b"_tls_used" } else { b"__tls_used" }),
+            load_config: sym(if E::IS_64 { b"_load_config_used" } else { b"__load_config_used" }),
             // Pointer/count pairs in the order of the guard tables.
             guard: [
                 [sym(b"__guard_fids_table"), sym(b"__guard_fids_count")],
@@ -92,13 +117,28 @@ impl<E: Target> Context<E> {
                 [sym(b"__guard_eh_cont_table"), sym(b"__guard_eh_cont_count")],
             ],
             guard_flags: sym(b"__guard_flags"),
-            dll_startup: sym(b"_DllMainCRTStartup"),
-            startup: [
-                (sym(b"main"), sym(b"mainCRTStartup")),
-                (sym(b"wmain"), sym(b"wmainCRTStartup")),
-                (sym(b"WinMain"), sym(b"WinMainCRTStartup")),
-                (sym(b"wWinMain"), sym(b"wWinMainCRTStartup")),
-            ],
+            safeseh_table: sym(b"___safe_se_handler_table"),
+            safeseh_count: sym(b"___safe_se_handler_count"),
+            dll_startup: sym(if E::IS_64 { b"_DllMainCRTStartup" } else { b"__DllMainCRTStartup@12" }),
+            startup: if E::IS_64 {
+                [
+                    (sym(b"main"), sym(b"mainCRTStartup")),
+                    (sym(b"wmain"), sym(b"wmainCRTStartup")),
+                    (sym(b"WinMain"), sym(b"WinMainCRTStartup")),
+                    (sym(b"wWinMain"), sym(b"wWinMainCRTStartup")),
+                ]
+            } else {
+                [
+                    (sym(b"_main"), sym(b"_mainCRTStartup")),
+                    (sym(b"_wmain"), sym(b"_wmainCRTStartup")),
+                    (sym(b"_WinMain@16"), sym(b"_WinMainCRTStartup")),
+                    (sym(b"_wWinMain@16"), sym(b"_wWinMainCRTStartup")),
+                ]
+            },
+            ctor_list: sym(if E::IS_64 { b"__CTOR_LIST__" } else { b"___CTOR_LIST__" }),
+            dtor_list: sym(if E::IS_64 { b"__DTOR_LIST__" } else { b"___DTOR_LIST__" }),
+            pseudo_reloc_start: sym(b"__RUNTIME_PSEUDO_RELOC_LIST__"),
+            pseudo_reloc_end: sym(b"__RUNTIME_PSEUDO_RELOC_LIST_END__"),
         };
         Self {
             timers: if args.perf { Timers::new() } else { Timers::disabled() },
@@ -109,6 +149,9 @@ impl<E: Target> Context<E> {
             syms,
             roots: vec![],
             local_imports: vec![],
+            auto_import_syms: vec![],
+            pseudo_relocs: vec![],
+            safeseh_syms: vec![],
             delay_helper: None,
             entry: None,
             image_base,
@@ -125,6 +168,12 @@ impl<E: Target> Context<E> {
             guard: GuardTables::default(),
             resources: Resources::default(),
             relocs: vec![],
+            coff_strtab: vec![],
+            coff_strtab_offset: 0,
+            classic_idata_dir: (0, 0),
+            classic_iat_dir: (0, 0),
+            range_islands: vec![],
+            range_thunk_map: hashbrown::HashMap::new(),
             target: PhantomData,
         }
     }

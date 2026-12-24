@@ -27,7 +27,7 @@ impl SymbolId {
     pub const LOCAL: Self = Self(u32::MAX);
     pub const AUX: Self = Self(u32::MAX - 1);
 
-    fn new(index: usize) -> Self {
+    pub(crate) fn new(index: usize) -> Self {
         assert!(index < Self::AUX.0 as usize, "too many COFF symbols");
         Self(index as u32)
     }
@@ -157,7 +157,7 @@ impl Symbol {
         }
     }
 
-    fn is_public(&self) -> bool {
+    pub(crate) fn is_public(&self) -> bool {
         matches!(self.binding, Binding::Undefined | Binding::Definition(_))
     }
 
@@ -309,6 +309,10 @@ impl SymbolTable {
             imports.push(id);
         }
         (id, Symbol::new(name))
+    }
+
+    pub fn len(&self) -> usize {
+        self.symbols.len()
     }
 
     pub fn par_iter(&self) -> impl ParallelIterator<Item = &Symbol> {

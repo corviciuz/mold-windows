@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use hashbrown::HashMap;
 use mold_common::bytes::display;
-use mold_common::{error, fatal, notice};
+use mold_common::{error, fatal, notice, warn};
 use rayon::prelude::*;
 
 use crate::arch::Target;
@@ -63,7 +63,12 @@ fn collect_root_set<E: Target>(ctx: &Context<E>, missing: &AtomicBool) -> Vec<Se
         file.sections.iter().enumerate().filter_map(move |(j, sec)| {
             // Keep the CRT's initializer lists intact. A registration
             // can have no normal references.
-            let root = !sec.is_comdat() || !sec.associative && sec.name.starts_with(b".CRT");
+            let root = !sec.is_comdat()
+                || !sec.associative
+                    && (sec.name.starts_with(b".CRT")
+                        || sec.name.starts_with(b".ctors")
+                        || sec.name.starts_with(b".dtors"))
+                || (ctx.args.debug_dwarf && sec.is_dwarf());
             root.then_some(SectionId::new(id, j))
         })
     });
@@ -174,6 +179,59 @@ fn trace<E: Target>(ctx: &Context<E>) -> bool {
         rayon::scope(|scope| {
             roots.par_chunks(GC_BATCH).for_each(|batch| visit_batch(ctx, batch, &missing, scope));
         });
+        // MinGW/gnullvm emits non-associative COMDAT .pdata$<fn>/.pdata.<fn>.
+        // Keep each whose BeginAddress relocation targets a live function, then
+        // trace it so its .xdata and personality routine stay live too.
+        if ctx.args.mingw {
+            loop {
+                let mut added = Vec::new();
+                for (id, file) in
+                    ctx.files.iter().enumerate().filter(|(_, f)| f.alive && f.object().is_some())
+                {
+                    let fid = crate::input_files::FileId(id as u32);
+                    for (j, sec) in file.sections.iter().enumerate() {
+                        if sec.is_live() || sec.associative || !sec.is_comdat() {
+                            continue;
+                        }
+                        if !(sec.name == b".pdata"
+                            || sec.name.starts_with(b".pdata$")
+                            || sec.name.starts_with(b".pdata."))
+                        {
+                            continue;
+                        }
+                        let Some(first) = sec.relocs(file).iter().find(|r| r.offset.get() == 0)
+                        else {
+                            continue;
+                        };
+                        let target_live = match file.symbols.get(first.symbol.get() as usize) {
+                            Some(&sym) if sym.is_global() => ctx
+                                .try_canonical(sym)
+                                .and_then(|c| match ctx.symbols[c].origin {
+                                    Origin::Section(s, _) => Some(ctx.section(s).is_live()),
+                                    _ => None,
+                                })
+                                .unwrap_or(false),
+                            Some(_) => match file.local_origin(fid, first.symbol.get()) {
+                                Origin::Section(s, _) => ctx.section(s).is_live(),
+                                _ => false,
+                            },
+                            None => false,
+                        };
+                        if target_live && mark_section(sec) {
+                            added.push(SectionId::new(fid, j));
+                        }
+                    }
+                }
+                if added.is_empty() {
+                    break;
+                }
+                rayon::scope(|scope| {
+                    added
+                        .par_chunks(GC_BATCH)
+                        .for_each(|batch| visit_batch(ctx, batch, &missing, scope));
+                });
+            }
+        }
     } else {
         // /OPT:NOREF keeps all sections selected by COMDAT resolution.
         // We still need to find imports and unresolved references.
@@ -182,6 +240,22 @@ fn trace<E: Target>(ctx: &Context<E>) -> bool {
         });
         ctx.par_objects().for_each(|(id, file)| {
             file.sections.par_iter().enumerate().for_each(|(j, sec)| {
+                // MinGW emits duplicate non-associative COMDAT .pdata$ sections
+                // with local keys; drop any whose BeginAddress targets a
+                // discarded COMDAT section.
+                if ctx.args.mingw
+                    && sec.is_comdat()
+                    && !sec.associative
+                    && (sec.name == b".pdata"
+                        || sec.name.starts_with(b".pdata$")
+                        || sec.name.starts_with(b".pdata."))
+                    && let Some(first) = sec.relocs(file).first()
+                    && let Some(&sym) = file.symbols.get(first.symbol.get() as usize)
+                    && !sym.is_global()
+                    && !matches!(file.local_origin(id, first.symbol.get()), Origin::Section(..))
+                {
+                    return;
+                }
                 sec.live.store(true, Relaxed);
                 scan_relocations(ctx, SectionId::new(id, j), &missing, |_| {})
                     .unwrap_or_else(|e| fatal!("{}: {e}", file.input));
@@ -263,7 +337,11 @@ pub fn gc_sections<E: Target>(ctx: &mut Context<E>) {
             if err.omitted != 0 {
                 write!(msg, "\n>>> referenced {} more times", err.omitted).unwrap();
             }
-            error!("{msg}");
+            if ctx.args.force_unresolved {
+                warn!("{msg}");
+            } else {
+                error!("{msg}");
+            }
         }
     }
     error::checkpoint();

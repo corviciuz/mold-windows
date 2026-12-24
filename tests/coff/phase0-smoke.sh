@@ -3,7 +3,7 @@
 
 # 1. Flavor flag dispatch (--flavor=coff, -flavor link, /flavor:coff)
 "$MOLD" --flavor=coff --version > "$t/ver1.txt"
-grep -q '^mold-coff ' "$t/ver1.txt"
+grep -q '^mold ' "$t/ver1.txt"
 
 "$MOLD" -flavor link /VERSION > "$t/ver2.txt"
 diff -u "$t/ver1.txt" "$t/ver2.txt"
@@ -29,7 +29,7 @@ fi
 
 # 4. Windows-style help, case-insensitive options, and response file
 "$LLD_LINK_MOLD" "/?" > "$t/help1.txt"
-grep -q '/out:<value>' "$t/help1.txt"
+grep -q '/out:FILE' "$t/help1.txt"
 "$LLD_LINK_MOLD" /HELP > "$t/help2.txt"
 diff -u "$t/help1.txt" "$t/help2.txt"
 

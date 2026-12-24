@@ -260,6 +260,25 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
     if ctx.symbols[ctx.syms.image_base].owner().is_none() {
         ctx.symbols[ctx.syms.image_base].origin = Origin::ImageBase;
     }
+    if ctx.args.mingw {
+        for id in [
+            ctx.syms.ctor_list,
+            ctx.syms.dtor_list,
+            ctx.syms.pseudo_reloc_start,
+            ctx.syms.pseudo_reloc_end,
+        ] {
+            if ctx.symbols[id].owner().is_none() {
+                ctx.symbols[id].origin = Origin::Absolute(0);
+            }
+        }
+    }
+    if !E::IS_64 {
+        for id in [ctx.syms.safeseh_table, ctx.syms.safeseh_count] {
+            if ctx.symbols[id].owner().is_none() {
+                ctx.symbols[id].origin = Origin::Absolute(0);
+            }
+        }
+    }
 
     // Bind the weak references used by aliases before /entry, /export
     // or LTO inspects them. A definition in a newly selected member
@@ -472,6 +491,7 @@ fn add_directives(args: &mut Args, d: Directives) {
     }
     dest.section_flags.extend(d.section_flags);
     dest.manifest_dependencies.extend(d.manifest_dependencies);
+    dest.align_comm.extend(d.align_comm);
     args.entry = args.entry.take().or(d.entry);
     args.subsystem = d.subsystem.unwrap_or(args.subsystem);
     args.subsystem_version = d.subsystem_version.or(args.subsystem_version);
@@ -594,7 +614,20 @@ impl Resolution {
         let first = self.exports.len();
         let added = &args.exports[first..];
         self.exports.par_extend(added.par_iter().map(|e| {
-            if e.forward_to.is_some() { None } else { ctx.symbols.lookup(e.target.as_bytes()) }
+            if e.forward_to.is_some() {
+                None
+            } else {
+                ctx.symbols.lookup(e.target.as_bytes()).or_else(|| {
+                    (!E::IS_64 && !e.target.starts_with('_'))
+                        .then(|| {
+                            let mut buf = Vec::with_capacity(e.target.len() + 1);
+                            buf.push(b'_');
+                            buf.extend_from_slice(e.target.as_bytes());
+                            ctx.symbols.lookup(&buf)
+                        })
+                        .flatten()
+                })
+            }
         }));
         for (e, id) in added.iter().zip(&mut self.exports[first..]) {
             if id.is_none() && e.forward_to.is_none() {
@@ -660,7 +693,11 @@ fn find_roots<E: Target>(
         && !ctx.args.delay_loads.is_empty()
         && ctx.files.iter().any(|file| file.alive && file.is_delayed(&ctx.args))
     {
-        ctx.delay_helper = Some(ctx.symbols.intern(b"__delayLoadHelper2"));
+        ctx.delay_helper = Some(ctx.symbols.intern(if E::IS_64 {
+            b"__delayLoadHelper2"
+        } else {
+            b"___delayLoadHelper2@8"
+        }));
     }
     // Visit provisional roots at the same priority as /alternatename.
     let direct = ctx.roots.len();
@@ -833,6 +870,9 @@ fn resolve_archives<E: Target>(
         let (subsystem, direct) = find_roots(ctx, state);
         selected = mark_live_objects(ctx, selected.as_deref(), &mut refs, direct);
         if selected.is_none() {
+            if ctx.args.mingw && pull_mingw_auto_imports(ctx, &mut selected) {
+                continue;
+            }
             return subsystem.unwrap_or_else(|err| fatal!("{err}"));
         }
     }
@@ -876,6 +916,9 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     select_definitions(ctx, Scope::Live);
     check_duplicate_symbols(ctx);
     resolve_fallbacks(ctx, &mut state);
+    if ctx.args.mingw {
+        alias_mingw_auto_imports(ctx);
+    }
 
     for (i, plain) in state.undecorated {
         let id = state.exports[i].unwrap();
@@ -885,6 +928,36 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     }
     for (e, id) in ctx.args.directives.exports.iter_mut().zip(state.exports) {
         e.symbol = id;
+        if !E::IS_64
+            && e.import_symbol.is_none()
+            && !e.name.starts_with('_')
+            && let Some(sym_id) = id
+        {
+            let sym_name = ctx.symbols[sym_id].name;
+            if let Some(stripped) = sym_name.strip_prefix(b"_")
+                && stripped == e.name.as_bytes()
+            {
+                e.import_symbol = Some(String::from_utf8_lossy(sym_name).into_owned());
+            }
+        }
+    }
+    if ctx.args.dll
+        && !ctx.args.exclude_all_symbols
+        && (ctx.args.export_all_symbols
+            || (ctx.args.mingw && ctx.args.directives.exports.is_empty()))
+    {
+        add_mingw_auto_exports(ctx);
+    }
+    if ctx.args.kill_at {
+        for e in &mut ctx.args.directives.exports {
+            if let Some(pos) = e.name.rfind('@')
+                && pos > 0
+                && e.name[pos + 1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                e.name.truncate(pos);
+                e.target = e.name.clone();
+            }
+        }
     }
     if ctx.args.verbose {
         notice!(
@@ -896,10 +969,199 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     error::checkpoint();
 }
 
+fn is_mingw_auto_export_excluded(name: &str) -> bool {
+    name.is_empty()
+        || name.starts_with('.')
+        || name.starts_with("__imp_")
+        || name.starts_with("__RUNTIME_PSEUDO_RELOC")
+        || name.starts_with("___CTOR_LIST__")
+        || name.starts_with("___DTOR_LIST__")
+        || name.starts_with("__CTOR_LIST__")
+        || name.starts_with("__DTOR_LIST__")
+        || matches!(
+            name,
+            "@feat.00"
+                | "@comp.id"
+                | "__ImageBase"
+                | "DllMain"
+                | "_DllMainCRTStartup"
+                | "DllMainCRTStartup"
+                | "mainCRTStartup"
+                | "WinMainCRTStartup"
+                | "_pei386_runtime_relocator"
+                | "__mingw_DLL_Main"
+        )
+}
+
+fn add_mingw_auto_exports<E: Target>(ctx: &mut Context<E>) {
+    let exclude_all_libs = ctx.args.exclude_libs.contains("all");
+    let mut existing: HashSet<String> =
+        ctx.args.directives.exports.iter().map(|e| e.name.clone()).collect();
+    let mut added = Vec::new();
+    for id in 0..ctx.symbols.len() {
+        let sym = &ctx.symbols[SymbolId::new(id)];
+        if !sym.is_public() {
+            continue;
+        }
+        let Origin::Section(sec_id, _) = sym.origin else { continue };
+        let file = &ctx.files[sec_id.file.index()];
+        if !file.alive || ctx.section(sec_id).is_metadata() {
+            continue;
+        }
+        if let Some(archive_name) = file.input.archive {
+            if exclude_all_libs {
+                continue;
+            }
+            let base = String::from_utf8_lossy(archive_name);
+            let base = base.rsplit(['/', '\\']).next().unwrap_or(&base).to_ascii_lowercase();
+            if ctx.args.exclude_libs.contains(&base) {
+                continue;
+            }
+        }
+        let Ok(name_str) = std::str::from_utf8(sym.name) else { continue };
+        if is_mingw_auto_export_excluded(name_str)
+            || ctx.args.exclude_symbols.contains(name_str)
+            || !existing.insert(name_str.to_owned())
+        {
+            continue;
+        }
+        let is_data = (ctx.section(sec_id).flags & IMAGE_SCN_CNT_CODE) == 0;
+        let export_name = if !E::IS_64 {
+            name_str.strip_prefix('_').unwrap_or(name_str).to_owned()
+        } else {
+            name_str.to_owned()
+        };
+        let sym_id = SymbolId::new(id);
+        added.push(cmdline::Export {
+            name: export_name,
+            target: name_str.to_owned(),
+            symbol: Some(sym_id),
+            data: is_data,
+            ..Default::default()
+        });
+    }
+    added.sort_by(|a, b| a.name.cmp(&b.name));
+    for e in &added {
+        if let Some(id) = e.symbol {
+            ctx.roots.push(id);
+        }
+    }
+    ctx.args.directives.exports.extend(added);
+}
+
+fn find_imp_candidate<E: Target>(ctx: &Context<E>, name: &[u8]) -> Option<SymbolId> {
+    if name.is_empty() || name.starts_with(b"__imp_") || (!E::IS_64 && name.starts_with(b"_imp_")) {
+        return None;
+    }
+    let mut cand = Vec::with_capacity(6 + name.len());
+    cand.extend_from_slice(b"__imp_");
+    cand.extend_from_slice(name);
+    if let Some(id) = ctx.symbols.lookup(&cand)
+        && ctx.symbols[id].owner().is_some()
+    {
+        return Some(id);
+    }
+    if !E::IS_64 {
+        cand.clear();
+        cand.extend_from_slice(b"_imp_");
+        cand.extend_from_slice(name);
+        if let Some(id) = ctx.symbols.lookup(&cand)
+            && ctx.symbols[id].owner().is_some()
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn pull_mingw_auto_imports<E: Target>(
+    ctx: &mut Context<E>,
+    selected: &mut Option<Vec<bool>>,
+) -> bool {
+    let mut to_mark = Vec::new();
+    for id in 0..ctx.symbols.len() {
+        let sym_id = SymbolId::new(id);
+        let sym = &ctx.symbols[sym_id];
+        if !sym.is_public() || sym.owner().is_some() {
+            continue;
+        }
+        let Some(imp_id) = find_imp_candidate(ctx, sym.name) else {
+            continue;
+        };
+        let Some(def) = ctx.symbols[imp_id].owner() else {
+            continue;
+        };
+        let fi = def.file.index();
+        let is_imp = ctx.files[fi].is_import_member()
+            || matches!(ctx.symbols[imp_id].origin, Origin::Section(s, _) if ctx.files[fi].object().is_some_and(|o| o.sections.get(s.index as usize).is_some_and(|sh| sh.name == *b".idata$5")));
+        if !ctx.files[fi].alive && is_imp {
+            to_mark.push(fi);
+        }
+    }
+    if to_mark.is_empty() {
+        return false;
+    }
+    let mut mask = vec![false; ctx.files.len()];
+    for fi in to_mark {
+        if !ctx.files[fi].alive {
+            ctx.files[fi].check_machine::<E>().unwrap_or_else(|e| fatal!("{}: {e}", ctx.files[fi].input));
+            ctx.files[fi].alive = true;
+            mask[fi] = true;
+        }
+    }
+    if !mask.iter().any(|&b| b) {
+        return false;
+    }
+    *selected = Some(mask);
+    true
+}
+
+fn alias_mingw_auto_imports<E: Target>(ctx: &mut Context<E>) {
+    let mut updates = Vec::new();
+    for id in 0..ctx.symbols.len() {
+        let sym_id = SymbolId::new(id);
+        let sym = &ctx.symbols[sym_id];
+        if !sym.is_public() || sym.origin != Origin::Undefined {
+            continue;
+        }
+        let Some(imp_id) = find_imp_candidate(ctx, sym.name) else {
+            continue;
+        };
+        let Some(def) = ctx.symbols[imp_id].owner() else {
+            continue;
+        };
+        let is_imp_origin = match ctx.symbols[imp_id].origin {
+            Origin::Import(..) => true,
+            Origin::Section(sec_id, _) => ctx.section(sec_id).name == b".idata$5",
+            _ => false,
+        };
+        if ctx.files[def.file.index()].alive && is_imp_origin {
+            updates.push((sym_id, imp_id));
+        }
+    }
+    for (sym_id, imp_id) in updates {
+        ctx.symbols[sym_id].origin = Origin::Alias(imp_id);
+        ctx.symbols[imp_id].referenced.store(true, Relaxed);
+        ctx.auto_import_syms.push(sym_id);
+    }
+}
+
 pub fn convert_common_symbols<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("convert_common_symbols");
+    let align_comm: Vec<_> = ctx
+        .args
+        .directives
+        .align_comm
+        .iter()
+        .filter_map(|(name, align)| ctx.symbols.lookup(name.as_bytes()).map(|id| (id, *align)))
+        .collect();
     for &id in &ctx.object_ids {
         ctx.files[id.index()].convert_common_symbols(id, &mut ctx.symbols);
+    }
+    for (sym_id, align) in align_comm {
+        if let Origin::Section(sec_id, _) = ctx.symbols[sym_id].origin {
+            ctx.section(sec_id).update_alignment(align);
+        }
     }
 }
 
