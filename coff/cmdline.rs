@@ -485,7 +485,9 @@ fn apply_flag(
     } else if key.eq_ignore_ascii_case("export") {
         let v = val.unwrap_or_else(|| fatal!("missing value for /export:"));
         if !v.is_empty() {
-            parsed.exports.push(parse_export_arg(v));
+            let mut spec = parse_export_arg(v);
+            spec.from_directive = from_directive;
+            parsed.exports.push(spec);
         }
     } else if key.eq_ignore_ascii_case("failifmismatch") {
         if let Some(v) = val

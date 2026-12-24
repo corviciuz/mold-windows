@@ -701,10 +701,7 @@ fn open_default_libs<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionStat
             continue;
         }
         let Some(path) = find_library(&lib_name, &ctx.args.lib_paths) else {
-            if ctx.args.verbose {
-                notice!("mold-coff: defaultlib not found: {lib_name}");
-            }
-            continue;
+            fatal!("cannot open {lib_name}");
         };
         let canonical = path.to_string_lossy().to_ascii_lowercase();
         if canonical != lib_name && !state.visited_libs.insert(canonical) {
@@ -919,19 +916,21 @@ fn select_entry_symbol<E: Target>(ctx: &mut Context<E>) -> Option<SymbolId> {
         } else {
             (b"_mainCRTStartup", Subsystem::Console)
         }
-    } else if is_defined(b"main") {
+    } else if is_defined(b"main") || is_defined(b"mainCRTStartup") {
         (b"mainCRTStartup", Subsystem::Console)
-    } else if is_defined(b"wmain") {
+    } else if is_defined(b"wmain") || is_defined(b"wmainCRTStartup") {
         (b"wmainCRTStartup", Subsystem::Console)
-    } else if is_defined(b"WinMain") {
+    } else if is_defined(b"WinMain") || is_defined(b"WinMainCRTStartup") {
         (b"WinMainCRTStartup", Subsystem::Windows)
-    } else if is_defined(b"wWinMain") {
+    } else if is_defined(b"wWinMain") || is_defined(b"wWinMainCRTStartup") {
         (b"wWinMainCRTStartup", Subsystem::Windows)
-    } else if is_defined(b"wmainCRTStartup") {
+    } else if in_archive(b"main") {
+        (b"mainCRTStartup", Subsystem::Console)
+    } else if in_archive(b"wmain") {
         (b"wmainCRTStartup", Subsystem::Console)
-    } else if is_defined(b"WinMainCRTStartup") {
+    } else if in_archive(b"WinMain") {
         (b"WinMainCRTStartup", Subsystem::Windows)
-    } else if is_defined(b"wWinMainCRTStartup") {
+    } else if in_archive(b"wWinMain") {
         (b"wWinMainCRTStartup", Subsystem::Windows)
     } else {
         (b"mainCRTStartup", Subsystem::Console)
@@ -1241,6 +1240,66 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                 continue;
             }
 
+            // Pull archive members for undecorated C++ CLI/DEF exports only after exact
+            // resolution finishes (so exact matches and /alternatename: win first).
+            let mut cxx_export_pulled = false;
+            for exp in &ctx.args.exports {
+                if exp.from_directive || exp.forward_to.is_some() {
+                    continue;
+                }
+                let target_name = exp.ext_name.as_deref().unwrap_or(&exp.name);
+                if target_name.starts_with('?') {
+                    continue;
+                }
+                let already_def = ctx
+                    .symbols
+                    .lookup(target_name.as_bytes())
+                    .map(|id| ctx.symbols.resolve_alias(id))
+                    .is_some_and(|id| ctx.symbols.syms[id as usize].is_defined());
+                if already_def {
+                    continue;
+                }
+                let mut prefix = Vec::with_capacity(target_name.len() + 2);
+                prefix.push(b'?');
+                prefix.extend_from_slice(target_name.as_bytes());
+                prefix.push(b'@');
+                if ctx.symbols.syms.iter().any(|s| s.is_strong() && s.name.starts_with(&prefix)) {
+                    continue;
+                }
+                let mut hits: Vec<(usize, usize, &'static [u8])> = Vec::new();
+                for (ar_idx, ar) in ctx.archives.iter().enumerate() {
+                    for (&sym_name, &off) in &ar.sym_to_offset {
+                        if sym_name.starts_with(&prefix) && !ar.loaded_offsets.contains(&off) {
+                            hits.push((ar_idx, off, sym_name));
+                        }
+                    }
+                }
+                if hits.len() == 1 {
+                    let (ar_idx, off, sym_name) = hits[0];
+                    ctx.archives[ar_idx].loaded_offsets.insert(off);
+                    if let Some((member_name, member_bytes)) = ctx.archives[ar_idx].read_member(off) {
+                        if ctx.args.verbose {
+                            notice!(
+                                "mold-coff: loaded {} for {}",
+                                member_name.display(),
+                                String::from_utf8_lossy(sym_name)
+                            );
+                        }
+                        consume_parsed_non_container(
+                            ctx,
+                            state,
+                            parse_member_bytes::<E>(member_name, member_bytes),
+                            true,
+                        );
+                        cxx_export_pulled = true;
+                        break;
+                    }
+                }
+            }
+            if cxx_export_pulled {
+                continue;
+            }
+
             break;
         }
     };
@@ -1290,6 +1349,36 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
     let do_gc = ctx.args.opt_ref.unwrap_or(!ctx.args.mingw && !ctx.args.debug_info);
     if do_gc {
         crate::gc::gc_sections(ctx);
+        // Compact `local_imports` to only slots referenced by live sections so no holes remain.
+        if !ctx.local_imports.is_empty() {
+            let mut live_imps: HashSet<SymbolId> = HashSet::new();
+            for obj in &ctx.objs {
+                for sec in &obj.sections {
+                    if !sec.live {
+                        continue;
+                    }
+                    for rel in sec.relocs {
+                        let si = rel.symbol_table_index.get() as usize;
+                        if let Some(RelocTarget::Global(gid)) = obj.reloc_targets.get(si) {
+                            let res = ctx.symbols.resolve_alias(*gid);
+                            if ctx.symbols.syms[res as usize].kind == SymbolKind::DefinedSynthetic {
+                                live_imps.insert(res);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut next_idx = 0u32;
+            ctx.local_imports.retain(|&(imp_id, _)| {
+                if live_imps.contains(&imp_id) {
+                    ctx.symbols.syms[imp_id as usize].index = next_idx;
+                    next_idx += 1;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
     }
     crate::icf::fold_sections(ctx);
 
@@ -1829,6 +1918,7 @@ fn finalize_exports<E: Target>(ctx: &mut Context<E>) {
                     forward_to: None,
                     import_symbol: None,
                     undecorate: false,
+                    from_directive: false,
                     ordinal: None,
                     noname: false,
                     data,
@@ -1881,15 +1971,25 @@ fn finalize_exports<E: Target>(ctx: &mut Context<E>) {
                     .lookup(format!("_{target_name}").as_bytes())
                     .map(|id| ctx.symbols.resolve_alias(id))
                     .is_some_and(|id| ctx.symbols.syms[id as usize].is_defined()));
-        if !found_literal && !target_name.starts_with('?') {
+        if !found_literal && !exp.from_directive && !target_name.starts_with('?') {
             let mut prefix = Vec::with_capacity(target_name.len() + 2);
             prefix.push(b'?');
             prefix.extend_from_slice(target_name.as_bytes());
             prefix.push(b'@');
-            if let Some(sym) = ctx.symbols.syms.iter().find(|s| {
-                s.is_defined() && s.name.starts_with(&prefix)
-            }) {
-                crate::def::apply_mangled_export(exp, sym.name);
+            let matches: Vec<&'static [u8]> = ctx
+                .symbols
+                .syms
+                .iter()
+                .filter(|s| s.is_strong() && s.name.starts_with(&prefix))
+                .map(|s| s.name)
+                .collect();
+            match matches.as_slice() {
+                [only] => crate::def::apply_mangled_export(exp, only),
+                [] => {}
+                _ => {
+                    error!("cannot find unique match for export {target_name}");
+                    continue;
+                }
             }
         }
     }
