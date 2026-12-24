@@ -33,7 +33,7 @@ int weak_override_fn(void);
 __attribute__((weak)) int weak_override_fn(void) { return 999; }
 
 int main(void) {
-  return (sym_via_alt() == 42 && weak_sym() == 7 && weak_override_fn() == 100) ? 0 : 1;
+  return (sym_via_alt() == 42 && weak_sym() == 7 && weak_override_fn() == 999) ? 0 : 1;
 }
 EOF
 

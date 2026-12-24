@@ -2555,11 +2555,13 @@ mod tests {
     }
 
     #[test]
-    fn reports_lto_duplicates_only_for_non_archive_strong_symbols() {
+    fn reports_lto_duplicates_for_non_archive_and_comdat_vs_regular() {
         assert!(should_report_lto_duplicate(false, false, false, false));
         assert!(!should_report_lto_duplicate(true, false, false, false));
         assert!(!should_report_lto_duplicate(false, true, false, false));
-        assert!(!should_report_lto_duplicate(false, false, true, false));
-        assert!(!should_report_lto_duplicate(false, false, false, true));
+        // COMDAT vs regular conflicts; COMDAT vs COMDAT coalesces (matching lto-selectany).
+        assert!(should_report_lto_duplicate(false, false, true, false));
+        assert!(should_report_lto_duplicate(false, false, false, true));
+        assert!(!should_report_lto_duplicate(false, false, true, true));
     }
 }
