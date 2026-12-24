@@ -11,5 +11,13 @@ repository.workspace = true
 path = "lib.rs"
 
 [dependencies]
+blake3 = "1.8.7"
+bstr = "1"
+crc32fast = "1"
+hashbrown = "0.17.1"
+libc.workspace = true
+memchr = "2.8.3"
 mold-common.workspace = true
-msvc-demangler = "0.11.0"
+msvc-demangler = "0.11"
+portable-atomic = "1"
+rayon = "1"

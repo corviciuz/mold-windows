@@ -1412,14 +1412,16 @@ fn build_globals_and_publics<E: Target>(
         }
         let rec_off = sym_recs.len() as u32;
         let pub_flags: u32 = if is_code { 0x0000_0002 } else { 0 }; // CV_PFLAG_FUNCTION
+        // Keep S_PUB32 record length below u16::MAX (0xff00 - header/null overhead).
+        let pub_name = &sym.name[..sym.name.len().min(0xff00 - 15)];
         push_sym_rec(&mut sym_recs, S_PUB32, |b| {
             b.extend_from_slice(&pub_flags.to_le_bytes());
             b.extend_from_slice(&off.to_le_bytes());
             b.extend_from_slice(&seg.to_le_bytes());
-            b.extend_from_slice(sym.name);
+            b.extend_from_slice(pub_name);
             b.push(0);
         });
-        public_entries.push((sym.name, rec_off, seg, off));
+        public_entries.push((pub_name, rec_off, seg, off));
     }
 
     // Stripped PDB only retains S_PUB32 records in its SymbolRecords stream!

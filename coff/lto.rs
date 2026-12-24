@@ -253,11 +253,12 @@ fn target_matches_triple<E: Target>(triple: &str) -> bool {
     }
 }
 
+// libLTO module creation and codegen are not guaranteed thread-safe across threads.
+static LTO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Extracts defined external symbol names from an LLVM bitcode buffer (used by `mold-lib`).
 pub fn bitcode_defined_symbols(name: &Path, data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
-    // libLTO module creation is not guaranteed thread-safe across parallel archive workers.
-    static LTO_PARSE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LTO_PARSE_LOCK.lock().unwrap();
+    let _guard = LTO_LOCK.lock().unwrap();
     let plugin = load_plugin(None);
     let c_name = CString::new(path_bytes(name)).unwrap_or_default();
     let module = unsafe {
@@ -398,6 +399,7 @@ pub fn parse_bitcode_module<E: Target>(
     name: PathBuf,
     data: &'static [u8],
 ) -> LtoModule {
+    let _guard = LTO_LOCK.lock().unwrap();
     let c_name = CString::new(path_bytes(&name)).unwrap_or_default();
     let module = unsafe {
         (plugin.module_create_from_memory_with_path)(
@@ -586,6 +588,7 @@ pub fn compile_lto_modules<E: Target>(
     preserve: &[&'static [u8]],
     cross_refs: &[&'static [u8]],
 ) -> Vec<(PathBuf, &'static [u8])> {
+    let _guard = LTO_LOCK.lock().unwrap();
     let plugin = ctx
         .lto_plugin
         .unwrap_or_else(|| load_plugin(ctx.args.lto_library.as_deref()));
