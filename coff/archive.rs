@@ -65,6 +65,7 @@ impl ArchiveFile {
         let mut pos = AR_MAGIC.len();
         let mut first_linker_member: Option<&'static [u8]> = None;
         let mut second_linker_member: Option<&'static [u8]> = None;
+        let mut ec_symbols_member: Option<&'static [u8]> = None;
         let mut sym64_member: Option<&'static [u8]> = None;
         let mut longnames: &'static [u8] = &[];
 
@@ -94,8 +95,10 @@ impl ArchiveFile {
                 }
             } else if hdr.raw_name.starts_with(b"// ") {
                 longnames = body;
+            } else if hdr.raw_name.starts_with(b"/<ECSYMBOLS>/") {
+                ec_symbols_member = Some(body);
             } else if hdr.raw_name.starts_with(b"/<") {
-                // Skip special metadata members such as `/<ECSYMBOLS>/`.
+                // Skip other special metadata members.
             } else {
                 break;
             }
@@ -106,6 +109,9 @@ impl ArchiveFile {
         let mut sym_to_offset = FxHashMap::default();
         if let Some(sec) = second_linker_member {
             parse_second_linker_member(mf, sec, &mut sym_to_offset);
+            if let Some(ec) = ec_symbols_member {
+                parse_ec_symbols_member(sec, ec, &mut sym_to_offset);
+            }
         } else if let Some(sym64) = sym64_member {
             parse_sym64_member(mf, sym64, &mut sym_to_offset);
         } else if let Some(first) = first_linker_member {
@@ -293,6 +299,41 @@ fn parse_second_linker_member(
             && member_idx < nmembers
         {
             let member_off = read_ul32(&data[offsets_start + member_idx * 4..]) as usize;
+            out.entry(name).or_insert(member_off);
+        }
+    }
+}
+
+fn parse_ec_symbols_member(
+    second_member: &'static [u8],
+    ec_data: &'static [u8],
+    out: &mut FxHashMap<&'static [u8], usize>,
+) {
+    if second_member.len() < 4 || ec_data.len() < 4 {
+        return;
+    }
+    let nmembers = read_ul32(second_member) as usize;
+    let offsets_end = 4usize.saturating_add(nmembers.saturating_mul(4));
+    if offsets_end > second_member.len() {
+        return;
+    }
+    let nsyms = read_ul32(ec_data) as usize;
+    let indices_end = 4usize.saturating_add(nsyms.saturating_mul(2));
+    if indices_end > ec_data.len() {
+        return;
+    }
+    let mut str_off = indices_end;
+    for i in 0..nsyms {
+        let member_idx_1 = read_ul16(&ec_data[4 + i * 2..]) as usize;
+        if str_off >= ec_data.len() {
+            break;
+        }
+        let name = cstr_at(ec_data, str_off);
+        str_off += name.len() + 1;
+        if let Some(member_idx) = member_idx_1.checked_sub(1)
+            && member_idx < nmembers
+        {
+            let member_off = read_ul32(&second_member[4 + member_idx * 4..]) as usize;
             out.entry(name).or_insert(member_off);
         }
     }

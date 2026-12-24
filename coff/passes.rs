@@ -1032,9 +1032,11 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         let decl_sz = sec_data
             .get(sym.value as usize..sym.value as usize + 4)
             .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        if avail < 4 || decl_sz < 4 || decl_sz > avail {
+            fatal!("invalid _load_config_used size: {decl_sz}");
+        }
         ctx.load_config_rva = lc_rva;
-        ctx.load_config_size =
-            if decl_sz >= 4 { avail.min(decl_sz).min(320) } else { avail.min(320) };
+        ctx.load_config_size = decl_sz.min(320);
     }
     let tls_names: &[&[u8]] = if E::IS_64 {
         &[b"_tls_used"]
@@ -1812,7 +1814,12 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
                         } else {
                             ctx.image_base + sym.out_sec_rva
                         };
-                        (s_va, s_sec_va, sym.out_sec_idx, sym.is_abs())
+                        let sec_idx = if sym.is_abs() || sym.kind == SymbolKind::DefinedImageBase {
+                            (ctx.output_sections.len() + 1) as u16
+                        } else {
+                            sym.out_sec_idx
+                        };
+                        (s_va, s_sec_va, sec_idx, sym.is_abs())
                     }
                     RelocTarget::None => {
                         *reloc_err.lock().unwrap() = Some(format!(

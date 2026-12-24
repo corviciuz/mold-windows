@@ -121,6 +121,43 @@ pub fn build_manifest_xml(
         let bytes = std::fs::read(in_path)
             .unwrap_or_else(|e| fatal!("cannot open /MANIFESTINPUT file {}: {e}", in_path.display()));
         crate::repro::record(in_path, &bytes);
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return bytes;
+        };
+        let uac_trimmed = uac.unwrap_or("level='asInvoker' uiAccess='false'").trim();
+        let need_uac = !uac_trimmed.eq_ignore_ascii_case("NO") && !text.contains("<trustInfo");
+        let need_deps = !deps.is_empty();
+        if !need_uac && !need_deps {
+            return bytes;
+        }
+        let mut insert = String::new();
+        if need_uac {
+            insert.push_str(
+                "  <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n\
+                 \x20   <security>\n\
+                 \x20     <requestedPrivileges>\n\
+                 \x20       <requestedExecutionLevel ",
+            );
+            insert.push_str(uac_trimmed);
+            insert.push_str(
+                "/>\n\
+                 \x20     </requestedPrivileges>\n\
+                 \x20   </security>\n\
+                 \x20 </trustInfo>\n",
+            );
+        }
+        for dep in deps {
+            insert.push_str("  <dependency>\n    <dependentAssembly>\n      <assemblyIdentity ");
+            insert.push_str(dep.trim());
+            insert.push_str("/>\n    </dependentAssembly>\n  </dependency>\n");
+        }
+        if let Some(pos) = text.rfind("</assembly>") {
+            let mut merged = String::with_capacity(text.len() + insert.len());
+            merged.push_str(&text[..pos]);
+            merged.push_str(&insert);
+            merged.push_str(&text[pos..]);
+            return merged.into_bytes();
+        }
         return bytes;
     }
 

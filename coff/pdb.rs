@@ -685,6 +685,16 @@ fn resolve_reloc_target<E: Target>(
                     let off = (target_sec.out_offset as u64).wrapping_add(sym.value) as u32;
                     ResolvedTarget { live: true, seg, off }
                 }
+                SymbolKind::DefinedAbsolute => ResolvedTarget {
+                    live: true,
+                    seg: (ctx.output_sections.len() + 1) as u16,
+                    off: sym.value as u32,
+                },
+                SymbolKind::DefinedImageBase => ResolvedTarget {
+                    live: true,
+                    seg: (ctx.output_sections.len() + 1) as u16,
+                    off: 0,
+                },
                 _ if sym.out_sec_idx > 0 && sym.rva >= sym.out_sec_rva => ResolvedTarget {
                     live: true,
                     seg: sym.out_sec_idx,
@@ -693,7 +703,12 @@ fn resolve_reloc_target<E: Target>(
                 _ => ResolvedTarget { live: false, seg: 0, off: 0 },
             }
         }
-        RelocTarget::Absolute(_) | RelocTarget::None => ResolvedTarget { live: true, seg: 0, off: 0 },
+        RelocTarget::Absolute(val) => ResolvedTarget {
+            live: true,
+            seg: (ctx.output_sections.len() + 1) as u16,
+            off: val as u32,
+        },
+        RelocTarget::None => ResolvedTarget { live: true, seg: 0, off: 0 },
     }
 }
 

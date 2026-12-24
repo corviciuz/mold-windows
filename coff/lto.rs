@@ -592,6 +592,9 @@ pub fn compile_lto_modules<E: Target>(
 
     let n_thin = ctx.lto_modules.iter().filter(|m| m.is_thin).count();
     let n_full = ctx.lto_modules.len() - n_thin;
+    if ctx.args.verbose {
+        mold_common::notice!("LTO: {n_full} full, {n_thin} thin modules");
+    }
     let mllvm: Vec<CString> = ctx
         .args
         .mllvm

@@ -198,8 +198,7 @@ fn should_report_lto_duplicate(
 ) -> bool {
     !existing_is_archive
         && !incoming_is_archive
-        && !existing_is_weak_or_comdat
-        && !incoming_is_weak_or_comdat
+        && !(existing_is_weak_or_comdat && incoming_is_weak_or_comdat)
 }
 
 fn add_object<E: Target>(
@@ -292,12 +291,19 @@ fn add_object<E: Target>(
                 continue;
             }
 
-            // Prefer LARGEST over ANY (MSVC uses LARGEST for vftables with RTTI and ANY without).
-            let replace_winner = match (winner_sel, incoming_sel) {
-                (IMAGE_COMDAT_SELECT_ANY, IMAGE_COMDAT_SELECT_LARGEST) => true,
-                (IMAGE_COMDAT_SELECT_LARGEST, IMAGE_COMDAT_SELECT_ANY) => false,
-                (_, IMAGE_COMDAT_SELECT_LARGEST) if sec.raw_size > winner.raw_size => true,
-                _ => false,
+            // Prefer standalone object over archive member, and LARGEST over ANY.
+            let winner_is_archive = ctx.objs[win_obj as usize].is_archive_member;
+            let replace_winner = if winner_is_archive && !obj.is_archive_member {
+                true
+            } else if !winner_is_archive && obj.is_archive_member {
+                false
+            } else {
+                match (winner_sel, incoming_sel) {
+                    (IMAGE_COMDAT_SELECT_ANY, IMAGE_COMDAT_SELECT_LARGEST) => true,
+                    (IMAGE_COMDAT_SELECT_LARGEST, IMAGE_COMDAT_SELECT_ANY) => false,
+                    (_, IMAGE_COMDAT_SELECT_LARGEST) if sec.raw_size > winner.raw_size => true,
+                    _ => false,
+                }
             };
             if replace_winner {
                 ctx.objs[win_obj as usize].sections[win_sec as usize].live = false;
@@ -339,7 +345,7 @@ fn add_object<E: Target>(
                         sym.file,
                         Some(FileId::Lto(mi)) if ctx.lto_modules[mi as usize].is_archive_member
                     );
-                    if sym.value == 1 {
+                    if sym.value == 1 || (sym.value == 2 && incoming_is_comdat) {
                         sym.kind = SymbolKind::DefinedSection;
                         sym.file = Some(FileId::Obj(obj_idx));
                         sym.index = sec_idx as u32;
@@ -367,7 +373,13 @@ fn add_object<E: Target>(
                     }
                 }
                 SymbolKind::DefinedSection => {
-                    if incoming_is_comdat && sym.comdat_selection != 0 {
+                    let local_comdat_leader = incoming_is_comdat
+                        && obj.sections[sec_idx]
+                            .comdat_leader_sym
+                            .is_some_and(|raw| {
+                                local_to_global.get(raw as usize).copied().flatten().is_none()
+                            });
+                    if incoming_is_comdat && sym.comdat_selection != 0 && !local_comdat_leader {
                         if state.comdat_winners.get(&gid) == Some(&(obj_idx, sec_idx as u32)) {
                             sym.file = Some(FileId::Obj(obj_idx));
                             sym.index = sec_idx as u32;
@@ -541,6 +553,13 @@ fn add_bitcode<E: Target>(
         let sym = &mut ctx.symbols.syms[gid as usize];
         if entry.is_defined {
             let incoming_coalescible = entry.is_weak || entry.is_common || entry.is_comdat;
+            let incoming_tag = if entry.is_comdat {
+                2u64
+            } else if entry.is_weak || entry.is_common {
+                1u64
+            } else {
+                0u64
+            };
             let replace = match sym.kind {
                 SymbolKind::Undefined | SymbolKind::WeakExternal | SymbolKind::Alias(_) => true,
                 SymbolKind::DefinedCommon => !entry.is_common,
@@ -551,30 +570,35 @@ fn add_bitcode<E: Target>(
                 sym.kind = SymbolKind::DefinedLto;
                 sym.file = Some(FileId::Lto(mod_idx));
                 sym.index = 0;
-                sym.value = u64::from(incoming_coalescible);
+                sym.value = incoming_tag;
             } else {
-                let incoming_weak = incoming_coalescible;
-                let (is_dup_target, existing_is_archive, existing_weak) = match sym.kind {
-                    SymbolKind::DefinedSection => (
-                        true,
-                        matches!(sym.file, Some(FileId::Obj(oi)) if ctx.objs[oi as usize].is_archive_member),
-                        sym.comdat_selection != 0,
-                    ),
-                    SymbolKind::DefinedLto => (
-                        true,
-                        matches!(sym.file, Some(FileId::Lto(mi)) if ctx.lto_modules[mi as usize].is_archive_member),
-                        sym.value == 1,
-                    ),
-                    _ => (false, false, false),
+                let is_dup = match sym.kind {
+                    SymbolKind::DefinedSection => {
+                        let existing_is_archive = matches!(sym.file, Some(FileId::Obj(oi)) if ctx.objs[oi as usize].is_archive_member);
+                        let existing_comdat = sym.comdat_selection != 0;
+                        should_report_lto_duplicate(
+                            existing_is_archive,
+                            is_archive_member,
+                            existing_comdat,
+                            incoming_coalescible,
+                        )
+                    }
+                    SymbolKind::DefinedLto => {
+                        let existing_is_archive = matches!(sym.file, Some(FileId::Lto(mi)) if ctx.lto_modules[mi as usize].is_archive_member);
+                        let both_comdat = sym.value == 2 && incoming_tag == 2;
+                        let any_weak = sym.value == 1 || incoming_tag == 1;
+                        !both_comdat
+                            && !any_weak
+                            && should_report_lto_duplicate(
+                                existing_is_archive,
+                                is_archive_member,
+                                false,
+                                false,
+                            )
+                    }
+                    _ => false,
                 };
-                if is_dup_target
-                    && should_report_lto_duplicate(
-                        existing_is_archive,
-                        is_archive_member,
-                        existing_weak,
-                        incoming_weak,
-                    )
-                {
+                if is_dup {
                     if ctx.args.force_multiple {
                         warn!(
                             "duplicate symbol: {} in {}",
