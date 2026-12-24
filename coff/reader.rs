@@ -19,7 +19,7 @@ use crate::input_files::{
 };
 use crate::pe::*;
 use crate::rsrc::{ResKey, ResourceEntry, build_manifest_xml, parse_res_bytes};
-use crate::symbol::{FileId, Symbol, SymbolId, SymbolKind};
+use crate::symbol::{FileId, Symbol, SymbolId, SymbolKind, format_symbol_name};
 
 enum ParsedInput {
     Obj(ObjectFile),
@@ -1149,7 +1149,7 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
         if !ctx.symbols.syms[resolved as usize].is_defined() {
             error!(
                 "undefined entry symbol: {}",
-                String::from_utf8_lossy(ctx.symbols.syms[resolved as usize].name)
+                format_symbol_name(ctx.symbols.syms[resolved as usize].name)
             );
         }
     }
@@ -1171,7 +1171,18 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
         }
     });
 
-    let mut undef_errors = Vec::new();
+    let mut undef_map: HashMap<&'static [u8], usize> = HashMap::new();
+    struct UndefSite {
+        file: PathBuf,
+        sec: &'static [u8],
+        off: u32,
+    }
+    struct UndefEntry {
+        name: &'static [u8],
+        sites: Vec<UndefSite>,
+        omitted: usize,
+    }
+    let mut undef_entries: Vec<UndefEntry> = Vec::new();
     for (obj_idx, obj) in ctx.objs.iter().enumerate() {
         for (sec_idx, sec) in obj.sections.iter().enumerate() {
             if !sec.live {
@@ -1183,7 +1194,25 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                     let resolved = ctx.symbols.resolve_alias(*gid);
                     let sym = &ctx.symbols.syms[resolved as usize];
                     if !sym.is_defined() {
-                        undef_errors.push((obj.name.clone(), sym.name));
+                        let slot = *undef_map.entry(sym.name).or_insert_with(|| {
+                            let i = undef_entries.len();
+                            undef_entries.push(UndefEntry {
+                                name: sym.name,
+                                sites: Vec::new(),
+                                omitted: 0,
+                            });
+                            i
+                        });
+                        let entry = &mut undef_entries[slot];
+                        if entry.sites.len() < 3 {
+                            entry.sites.push(UndefSite {
+                                file: obj.name.clone(),
+                                sec: sec.name,
+                                off: rel.virtual_address.get(),
+                            });
+                        } else {
+                            entry.omitted += 1;
+                        }
                     } else if sym.kind == SymbolKind::ImportThunk {
                         let imp_idx = sym.index as usize;
                         ctx.imports[imp_idx].needs_thunk = true;
@@ -1209,22 +1238,23 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
         }
     }
 
-    let mut seen_undef = HashSet::new();
-    for (file, name) in undef_errors {
-        if seen_undef.insert(name) {
-            if ctx.args.force_unresolved {
-                warn!(
-                    "undefined symbol: {} (referenced by {})",
-                    String::from_utf8_lossy(name),
-                    file.display()
-                );
-            } else {
-                error!(
-                    "undefined symbol: {} (referenced by {})",
-                    String::from_utf8_lossy(name),
-                    file.display()
-                );
-            }
+    for entry in undef_entries {
+        let mut msg = format!("undefined symbol: {}", format_symbol_name(entry.name));
+        for site in entry.sites {
+            msg.push_str(&format!(
+                "\n>>> referenced by {}({}+{:#x})",
+                site.file.display(),
+                String::from_utf8_lossy(site.sec),
+                site.off
+            ));
+        }
+        if entry.omitted != 0 {
+            msg.push_str(&format!("\n>>> referenced {} more times", entry.omitted));
+        }
+        if ctx.args.force_unresolved {
+            warn!("{msg}");
+        } else {
+            error!("{msg}");
         }
     }
 

@@ -17,7 +17,7 @@ use crate::cv::{
 };
 use crate::fxhash::{FxHashMap, FxHashSet, fx_hash64};
 use crate::input_files::{ObjectFile, RelocTarget};
-use crate::msf::write_msf;
+use crate::msf::write_msf_with_page_size;
 use crate::pe::*;
 use crate::symbol::{FileId, SymbolKind};
 
@@ -321,7 +321,7 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
     streams.push(linker_bytes);
 
     let stream_slices: Vec<Option<&[u8]>> = streams.iter().map(|v| Some(v.as_slice())).collect();
-    write_msf(&pdb_path, &stream_slices);
+    write_msf_with_page_size(&pdb_path, &stream_slices, ctx.args.pdb_page_size);
 
     // 8. Optional `/PDBSTRIPPED:<path>` public-only PDB
     if let Some(stripped_path) = &ctx.args.pdb_stripped_path {
@@ -366,7 +366,7 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
             serialize_tpi_hash_stream(&empty_ipi),
         ];
         let slices: Vec<Option<&[u8]>> = s_streams.iter().map(|v| Some(v.as_slice())).collect();
-        write_msf(stripped_path, &slices);
+        write_msf_with_page_size(stripped_path, &slices, ctx.args.pdb_page_size);
     }
 }
 

@@ -2,6 +2,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use msvc_demangler::DemangleFlags;
+
 use crate::fxhash::{FxBuildHasher, FxHashMap};
 
 pub type SymbolId = u32;
@@ -146,5 +148,51 @@ impl SymbolTable {
             }
         }
         id
+    }
+}
+
+/// Demangles an MSVC (`?`), Rust (`_R`/`_ZN`), or Itanium C++ (`_Z`) symbol name.
+pub fn demangle_name(name: &[u8]) -> Option<String> {
+    if name.starts_with(b"?") {
+        let s = std::str::from_utf8(name).ok()?;
+        return msvc_demangler::demangle(s, DemangleFlags::llvm()).ok();
+    }
+    let candidate = if name.starts_with(b"__Z") || name.starts_with(b"__R") {
+        &name[1..]
+    } else {
+        name
+    };
+    if (candidate.starts_with(b"_R") || candidate.starts_with(b"_ZN"))
+        && let Some(s) = mold_common::demangle::demangle_rust(candidate)
+    {
+        return Some(s);
+    }
+    if candidate.starts_with(b"_Z") {
+        return mold_common::demangle::demangle_cpp(candidate);
+    }
+    None
+}
+
+/// Formats a symbol name for diagnostics, demangling when enabled.
+pub fn format_symbol_name(name: &[u8]) -> String {
+    if mold_common::error::demangle_enabled()
+        && let Some(s) = demangle_name(name)
+    {
+        return s;
+    }
+    String::from_utf8_lossy(name).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demangles_msvc_itanium_and_rust_symbols() {
+        assert_eq!(demangle_name(b"?foo@@YAHH@Z").as_deref(), Some("int __cdecl foo(int)"));
+        assert_eq!(demangle_name(b"_Z3fooi").as_deref(), Some("foo(int)"));
+        assert_eq!(demangle_name(b"__Z3fooi").as_deref(), Some("foo(int)"));
+        assert_eq!(demangle_name(b"_ZN3foo3barE").as_deref(), Some("foo::bar"));
+        assert_eq!(demangle_name(b"plain_c_sym"), None);
     }
 }

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use mold_common::bits::align_to;
-use mold_common::fatal;
+use mold_common::{fatal, warn};
 use mold_common::output_file::{OutputFile, split_ranges};
 use mold_common::parallel::rayon::prelude::*;
 
@@ -1949,6 +1949,8 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
         fatal!("{err}");
     }
 
+    check_load_config(ctx, buf);
+
     if !ctx.coff_strtab.is_empty() {
         let off = sections_end as usize;
         buf[off..off + ctx.coff_strtab.len()].copy_from_slice(&ctx.coff_strtab);
@@ -1959,6 +1961,163 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
     }
 
     out.close();
+}
+
+#[derive(Clone, Copy)]
+struct ExpectedLoadConfig {
+    is_64: bool,
+    image_base: u64,
+    fids: (u32, u64),
+    iat: (u32, u64),
+    longjmp: (u32, u64),
+    ehcont: (u32, u64),
+    flags: u32,
+    check_longjmp: bool,
+    check_ehcont: bool,
+}
+
+fn validate_load_config_bytes(
+    exp: ExpectedLoadConfig,
+    align: u32,
+    off: u32,
+    data: &[u8],
+) -> Vec<String> {
+    let mut warns = Vec::new();
+    let req_align = if exp.is_64 { 8u32 } else { 4u32 };
+    if align < req_align {
+        warns.push(format!(
+            "'_load_config_used' requires {req_align}-byte alignment (section alignment is {align})"
+        ));
+    } else if !off.is_multiple_of(req_align) {
+        warns.push(format!(
+            "'_load_config_used' section offset {off:#x} is not aligned to {req_align} bytes"
+        ));
+    }
+
+    let read_ptr = |o: usize| -> u64 {
+        if exp.is_64 {
+            u64::from_le_bytes(data[o..o + 8].try_into().unwrap())
+        } else {
+            u64::from(u32::from_le_bytes(data[o..o + 4].try_into().unwrap()))
+        }
+    };
+    let read_u32 = |o: usize| -> u32 { u32::from_le_bytes(data[o..o + 4].try_into().unwrap()) };
+    let ptr_sz = if exp.is_64 { 8usize } else { 4usize };
+
+    let (min_flags, off_fids, off_flags, min_iat, off_iat, min_lj, off_lj, min_eh, off_eh) =
+        if exp.is_64 {
+            (148, 128, 144, 176, 160, 192, 176, 280, 264)
+        } else {
+            (92, 80, 88, 112, 104, 120, 112, 172, 164)
+        };
+
+    let size = data.len();
+    if size < min_flags {
+        warns.push("'_load_config_used' structure too small to include GuardFlags".into());
+        return warns;
+    }
+
+    let check_pair = |warns: &mut Vec<String>, table: (u32, u64), o: usize, field: &str| {
+        let exp_ptr = if table.0 == 0 { 0 } else { exp.image_base + u64::from(table.0) };
+        if read_ptr(o) != exp_ptr {
+            warns.push(format!("{field}Table not set correctly in '_load_config_used'"));
+        }
+        if read_ptr(o + ptr_sz) != table.1 {
+            warns.push(format!("{field}Count not set correctly in '_load_config_used'"));
+        }
+    };
+
+    check_pair(&mut warns, exp.fids, off_fids, "GuardCFFunction");
+    if read_u32(off_flags) != exp.flags {
+        warns.push("GuardFlags not set correctly in '_load_config_used'".into());
+    }
+    if size >= min_iat {
+        check_pair(&mut warns, exp.iat, off_iat, "GuardAddressTakenIatEntry");
+    }
+    if exp.check_longjmp {
+        if size < min_lj {
+            warns.push(
+                "'_load_config_used' structure too small to include GuardLongJumpTargetCount"
+                    .into(),
+            );
+            return warns;
+        }
+        check_pair(&mut warns, exp.longjmp, off_lj, "GuardLongJumpTarget");
+    }
+    if exp.check_ehcont {
+        if size < min_eh {
+            warns.push(
+                "'_load_config_used' structure too small to include GuardEHContinuationCount"
+                    .into(),
+            );
+            return warns;
+        }
+        check_pair(&mut warns, exp.ehcont, off_eh, "GuardEHContinuation");
+    }
+    warns
+}
+
+/// Validates relocated CFG fields in `_load_config_used` across x86_64, ARM64, and i386.
+fn check_load_config<E: Target>(ctx: &Context<E>, buf: &[u8]) {
+    if !ctx.args.guard_cf || ctx.load_config_rva == 0 {
+        return;
+    }
+    let lc_names: &[&[u8]] = if E::IS_64 {
+        &[b"_load_config_used"]
+    } else {
+        &[b"_load_config_used", b"__load_config_used"]
+    };
+    let Some(lc_id) = find_defined_section_sym(ctx, lc_names) else {
+        return;
+    };
+    let sym = &ctx.symbols.syms[lc_id as usize];
+    let Some(FileId::Obj(oi)) = sym.file else {
+        return;
+    };
+    let sec = &ctx.objs[oi as usize].sections[sym.index as usize];
+    let Some(osec) = ctx.output_sections.iter().find(|o| {
+        ctx.load_config_rva >= o.rva && ctx.load_config_rva < o.rva.saturating_add(o.raw_size)
+    }) else {
+        return;
+    };
+    let file_off = osec.file_off as usize + (ctx.load_config_rva - osec.rva) as usize;
+    let end = file_off.saturating_add(ctx.load_config_size as usize);
+    let Some(data) = buf.get(file_off..end) else {
+        return;
+    };
+    let sym_val = |name: &[u8]| -> u64 {
+        ctx.symbols
+            .lookup(name)
+            .map_or(0, |id| ctx.symbols.syms[id as usize].value)
+    };
+    let sym_pair = |rva: u32, count_name: &[u8]| (rva, sym_val(count_name));
+    let flags_name: &[u8] = if E::IS_64 { b"__guard_flags" } else { b"___guard_flags" };
+    let exp = ExpectedLoadConfig {
+        is_64: E::IS_64,
+        image_base: ctx.image_base,
+        fids: sym_pair(
+            ctx.guard.fids_rva,
+            if E::IS_64 { b"__guard_fids_count" } else { b"___guard_fids_count" },
+        ),
+        iat: sym_pair(
+            ctx.guard.iat_rva,
+            if E::IS_64 { b"__guard_iat_count" } else { b"___guard_iat_count" },
+        ),
+        longjmp: sym_pair(
+            ctx.guard.longjmp_rva,
+            if E::IS_64 { b"__guard_longjmp_count" } else { b"___guard_longjmp_count" },
+        ),
+        ehcont: sym_pair(
+            ctx.guard.ehcont_rva,
+            if E::IS_64 { b"__guard_eh_cont_count" } else { b"___guard_eh_cont_count" },
+        ),
+        flags: sym_val(flags_name) as u32,
+        check_longjmp: ctx.args.guard_longjmp,
+        check_ehcont: ctx.args.guard_ehcont,
+    };
+    for msg in validate_load_config_bytes(exp, sec.align, sym.value as u32, data) {
+        warn!("{msg}");
+    }
 }
 
 #[inline]
@@ -2022,5 +2181,51 @@ mod tests {
         assert!(is_discardable_debug_sec(&mk(b".debug_info", IMAGE_SCN_MEM_DISCARDABLE)));
         assert!(!is_discardable_debug_sec(&mk(b".debug_info", 0)));
         assert!(!is_discardable_debug_sec(&mk(b".text", IMAGE_SCN_MEM_DISCARDABLE)));
+    }
+
+    #[test]
+    fn validates_load_config_64_and_32_bit() {
+        // Valid 64-bit layout (x86_64 / arm64)
+        let mut lc64 = vec![0u8; 280];
+        lc64[128..136].copy_from_slice(&(0x14000_2000u64).to_le_bytes());
+        lc64[136..144].copy_from_slice(&3u64.to_le_bytes());
+        lc64[144..148].copy_from_slice(&0x500u32.to_le_bytes());
+        let exp64 = ExpectedLoadConfig {
+            is_64: true,
+            image_base: 0x14000_0000,
+            fids: (0x2000, 3),
+            iat: (0, 0),
+            longjmp: (0, 0),
+            ehcont: (0, 0),
+            flags: 0x500,
+            check_longjmp: true,
+            check_ehcont: true,
+        };
+        assert!(validate_load_config_bytes(exp64, 8, 0, &lc64).is_empty());
+        // Bad alignment + wrong flags + missing ehcont size
+        let w = validate_load_config_bytes(exp64, 4, 4, &lc64[..192]);
+        assert!(w.iter().any(|s| s.contains("8-byte alignment")));
+        assert!(w.iter().any(|s| s.contains("GuardEHContinuationCount")));
+
+        // Valid 32-bit layout (i386)
+        let mut lc32 = vec![0u8; 172];
+        lc32[80..84].copy_from_slice(&0x40_2000u32.to_le_bytes());
+        lc32[84..88].copy_from_slice(&2u32.to_le_bytes());
+        lc32[88..92].copy_from_slice(&0x500u32.to_le_bytes());
+        let exp32 = ExpectedLoadConfig {
+            is_64: false,
+            image_base: 0x40_0000,
+            fids: (0x2000, 2),
+            iat: (0, 0),
+            longjmp: (0, 0),
+            ehcont: (0, 0),
+            flags: 0x500,
+            check_longjmp: true,
+            check_ehcont: true,
+        };
+        assert!(validate_load_config_bytes(exp32, 4, 0, &lc32).is_empty());
+        lc32[88..92].copy_from_slice(&0u32.to_le_bytes());
+        let w32 = validate_load_config_bytes(exp32, 4, 0, &lc32);
+        assert!(w32.iter().any(|s| s.contains("GuardFlags")));
     }
 }

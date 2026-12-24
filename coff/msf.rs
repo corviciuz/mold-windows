@@ -3,11 +3,11 @@
 use std::path::Path;
 
 use mold_common::endian::write_ul32;
+use mold_common::fatal;
 use mold_common::output_file::OutputFile;
 use mold_common::parallel::rayon::prelude::*;
 
 pub const BLOCK_SIZE: usize = 4096;
-const BITS_PER_FPM_BLOCK: usize = BLOCK_SIZE * 8; // 32768
 const MSF_MAGIC: &[u8; 32] = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0";
 pub const NIL_STREAM_SIZE: u32 = u32::MAX;
 
@@ -16,25 +16,72 @@ pub fn blocks_for(bytes: usize) -> usize {
     bytes.div_ceil(BLOCK_SIZE)
 }
 
+/// Chooses an MSF page size (4096..=32768 by default) so the directory fits in one page
+/// and the total page count stays below the MSVC 2^20 page limit.
+pub fn choose_page_size(lengths: &[usize], requested: Option<u32>) -> Result<usize, String> {
+    if lengths.len() > u16::MAX as usize {
+        return Err("too many PDB streams".into());
+    }
+    if let Some(i) = lengths.iter().position(|&len| len >= u32::MAX as usize) {
+        return Err(format!("PDB stream {i} is too large ({} bytes)", lengths[i]));
+    }
+
+    const DEFAULT_SIZES: [u32; 4] = [4096, 8192, 16384, 32768];
+    let options = match requested.as_ref() {
+        Some(size) => {
+            if !size.is_power_of_two() || !(512..=32768).contains(size) {
+                return Err(format!("invalid PDB page size: {size}"));
+            }
+            std::slice::from_ref(size)
+        }
+        None => &DEFAULT_SIZES[..],
+    };
+
+    for &page_size in options {
+        let page_size = page_size as usize;
+        let data_pages: usize = lengths.iter().map(|len| len.div_ceil(page_size)).sum();
+        let dir_pages = (1 + lengths.len() + data_pages).div_ceil(page_size / 4);
+        if dir_pages * 4 > page_size {
+            continue;
+        }
+        let used = 1 + data_pages + dir_pages;
+        let pages = 1 + used + 2 * used.div_ceil(page_size - 2);
+        if pages < (1 << 20) && (pages as u64) * (page_size as u64) <= isize::MAX as u64 {
+            return Ok(page_size);
+        }
+    }
+
+    if let Some(size) = requested
+        && size < 32768
+    {
+        return Err(format!(
+            "PDB too large for {size}-byte pages, try /pdbpagesize:{}",
+            size * 2
+        ));
+    }
+    Err("PDB too large for the MSF directory".into())
+}
+
 #[inline]
-fn is_fpm_block(block: usize) -> bool {
-    let rem = block % BLOCK_SIZE;
+fn is_fpm_block(block: usize, page_size: usize) -> bool {
+    let rem = block % page_size;
     rem == 1 || rem == 2
 }
 
 struct BlockAlloc {
     cursor: usize,
+    page_size: usize,
 }
 
 impl BlockAlloc {
-    fn new() -> Self {
-        Self { cursor: 3 } // 0 = SuperBlock, 1 = FPM1, 2 = FPM2
+    fn new(page_size: usize) -> Self {
+        Self { cursor: 3, page_size } // 0 = SuperBlock, 1 = FPM1, 2 = FPM2
     }
 
     fn alloc(&mut self, count: usize) -> Vec<u32> {
         let mut out = Vec::with_capacity(count);
         while out.len() < count {
-            if is_fpm_block(self.cursor) {
+            if is_fpm_block(self.cursor, self.page_size) {
                 self.cursor += 1;
                 continue;
             }
@@ -45,28 +92,42 @@ impl BlockAlloc {
     }
 }
 
-/// Writes `streams` into `out_path` using MSF v7 format with parallel page copies.
+/// Writes `streams` into `out_path` using MSF v7 format with auto-sized 4 KiB..32 KiB pages.
 /// Use `None` to represent a nil stream (`0xFFFFFFFF` size), `Some(&[])` for a 0-byte stream.
 pub fn write_msf(out_path: &Path, streams: &[Option<&[u8]>]) {
-    let mut alloc = BlockAlloc::new();
+    write_msf_with_page_size(out_path, streams, None);
+}
+
+/// Writes `streams` into `out_path` using MSF v7 format with an optional explicit page size.
+pub fn write_msf_with_page_size(
+    out_path: &Path,
+    streams: &[Option<&[u8]>],
+    requested_page_size: Option<u32>,
+) {
+    let lengths: Vec<usize> =
+        streams.iter().map(|s| s.map_or(0, |b| b.len())).collect();
+    let page_size = choose_page_size(&lengths, requested_page_size)
+        .unwrap_or_else(|e| fatal!("{e}"));
+    let bits_per_fpm = page_size * 8;
+    let mut alloc = BlockAlloc::new(page_size);
 
     let mut dir_bytes_len = 4 + streams.len() * 4;
     let mut stream_blocks: Vec<Vec<u32>> = Vec::with_capacity(streams.len());
     for s in streams {
         let bcount = match s {
-            Some(bytes) => blocks_for(bytes.len()),
+            Some(bytes) => bytes.len().div_ceil(page_size),
             None => 0,
         };
         dir_bytes_len += bcount * 4;
         stream_blocks.push(alloc.alloc(bcount));
     }
 
-    let num_dir_blocks = blocks_for(dir_bytes_len);
+    let num_dir_blocks = dir_bytes_len.div_ceil(page_size);
     let dir_blocks = alloc.alloc(num_dir_blocks);
     let block_map_addr = alloc.alloc(1)[0];
     let num_blocks = alloc.cursor;
 
-    let mut dir_buf = Vec::with_capacity(num_dir_blocks * BLOCK_SIZE);
+    let mut dir_buf = Vec::with_capacity(num_dir_blocks * page_size);
     dir_buf.extend_from_slice(&(streams.len() as u32).to_le_bytes());
     for s in streams {
         let sz = match s {
@@ -80,68 +141,66 @@ pub fn write_msf(out_path: &Path, streams: &[Option<&[u8]>]) {
             dir_buf.extend_from_slice(&b.to_le_bytes());
         }
     }
-    dir_buf.resize(num_dir_blocks * BLOCK_SIZE, 0);
+    dir_buf.resize(num_dir_blocks * page_size, 0);
 
-    let total_size = (num_blocks * BLOCK_SIZE) as u64;
+    let total_size = (num_blocks * page_size) as u64;
     let mut out = OutputFile::open(out_path, total_size, 0o644, false, true);
     let buf = out.buf();
-    let hdr_len = BLOCK_SIZE.min(buf.len());
+    let hdr_len = page_size.min(buf.len());
     buf[..hdr_len].fill(0);
 
     // SuperBlock at block 0.
     buf[..32].copy_from_slice(MSF_MAGIC);
-    write_ul32(&mut buf[32..36], BLOCK_SIZE as u32);
+    write_ul32(&mut buf[32..36], page_size as u32);
     write_ul32(&mut buf[36..40], 1); // Active FPM block = 1
     write_ul32(&mut buf[40..44], num_blocks as u32);
     write_ul32(&mut buf[44..48], dir_bytes_len as u32);
     write_ul32(&mut buf[48..52], 0);
     write_ul32(&mut buf[52..56], block_map_addr);
 
-    // Initialize unused reserved FPM blocks (every BLOCK_SIZE interval) to 0xFF (free).
-    for phys_start in (BLOCK_SIZE..num_blocks).step_by(BLOCK_SIZE) {
+    // Initialize unused reserved FPM blocks (every page_size interval) to 0xFF (free).
+    for phys_start in (page_size..num_blocks).step_by(page_size) {
         for slot in [1usize, 2usize] {
-            let off = (phys_start + slot) * BLOCK_SIZE;
-            if off + BLOCK_SIZE <= buf.len() {
-                buf[off..off + BLOCK_SIZE].fill(0xFF);
+            let off = (phys_start + slot) * page_size;
+            if off + page_size <= buf.len() {
+                buf[off..off + page_size].fill(0xFF);
             }
         }
     }
 
     // Populate FPM1/FPM2: bits 0..num_blocks are allocated (0), trailing bits free (1).
-    // In MSF v7, FPM interval `k` covers `BITS_PER_FPM_BLOCK` blocks and resides at
-    // physical block `k * BLOCK_SIZE + 1` (FPM1) and `+ 2` (FPM2).
-    let num_intervals = num_blocks.div_ceil(BITS_PER_FPM_BLOCK);
+    let num_intervals = num_blocks.div_ceil(bits_per_fpm);
     for k in 0..num_intervals {
-        let bit_start = k * BITS_PER_FPM_BLOCK;
-        let phys_start = k * BLOCK_SIZE;
-        let fpm1_off = (phys_start + 1) * BLOCK_SIZE;
-        let fpm2_off = (phys_start + 2) * BLOCK_SIZE;
-        if fpm1_off + BLOCK_SIZE <= buf.len() {
-            buf[fpm1_off..fpm1_off + BLOCK_SIZE].fill(0xFF);
-            let limit = (num_blocks - bit_start).min(BITS_PER_FPM_BLOCK);
+        let bit_start = k * bits_per_fpm;
+        let phys_start = k * page_size;
+        let fpm1_off = (phys_start + 1) * page_size;
+        let fpm2_off = (phys_start + 2) * page_size;
+        if fpm1_off + page_size <= buf.len() {
+            buf[fpm1_off..fpm1_off + page_size].fill(0xFF);
+            let limit = (num_blocks - bit_start).min(bits_per_fpm);
             let full_bytes = limit / 8;
             buf[fpm1_off..fpm1_off + full_bytes].fill(0);
             if limit % 8 != 0 {
                 buf[fpm1_off + full_bytes] = 0xFFu8 << (limit % 8);
             }
         }
-        if fpm2_off + BLOCK_SIZE <= buf.len() {
-            buf[fpm2_off..fpm2_off + BLOCK_SIZE].fill(0xFF);
+        if fpm2_off + page_size <= buf.len() {
+            buf[fpm2_off..fpm2_off + page_size].fill(0xFF);
         }
     }
 
     // Write Directory block map.
-    let map_off = (block_map_addr as usize) * BLOCK_SIZE;
-    buf[map_off..map_off + BLOCK_SIZE].fill(0);
+    let map_off = (block_map_addr as usize) * page_size;
+    buf[map_off..map_off + page_size].fill(0);
     for (i, &db) in dir_blocks.iter().enumerate() {
         write_ul32(&mut buf[map_off + i * 4..map_off + i * 4 + 4], db);
     }
 
     // Write Directory blocks.
     for (i, &db) in dir_blocks.iter().enumerate() {
-        let dst = (db as usize) * BLOCK_SIZE;
-        let src = i * BLOCK_SIZE;
-        buf[dst..dst + BLOCK_SIZE].copy_from_slice(&dir_buf[src..src + BLOCK_SIZE]);
+        let dst = (db as usize) * page_size;
+        let src = i * page_size;
+        buf[dst..dst + page_size].copy_from_slice(&dir_buf[src..src + page_size]);
     }
 
     // Copy all stream payloads in parallel by pre-allocated disjoint blocks.
@@ -157,9 +216,9 @@ pub fn write_msf(out_path: &Path, streams: &[Option<&[u8]>]) {
             let copy_chunk = |chunk_idx_start: usize, chunk: &[u32]| {
                 let ptr = base_addr as *mut u8;
                 for (i, &blk) in chunk.iter().enumerate() {
-                    let src_off = (chunk_idx_start + i) * BLOCK_SIZE;
-                    let copy_len = (data.len() - src_off).min(BLOCK_SIZE);
-                    let dst_off = (blk as usize) * BLOCK_SIZE;
+                    let src_off = (chunk_idx_start + i) * page_size;
+                    let copy_len = (data.len() - src_off).min(page_size);
+                    let dst_off = (blk as usize) * page_size;
                     debug_assert!(dst_off + copy_len <= buf_len);
                     // SAFETY: `BlockAlloc` hands out strictly unique block indices per stream chunk.
                     unsafe {
@@ -342,7 +401,7 @@ mod tests {
 
     #[test]
     fn reserves_fpm_blocks_every_4096_blocks() {
-        let mut alloc = BlockAlloc::new();
+        let mut alloc = BlockAlloc::new(BLOCK_SIZE);
         let blocks = alloc.alloc(5000);
         assert!(!blocks.contains(&1));
         assert!(!blocks.contains(&2));
@@ -390,5 +449,43 @@ mod tests {
         write_ul32(&mut buf[4 * BLOCK_SIZE + 8..4 * BLOCK_SIZE + 12], 999);
         let parsed = MsfFile::parse(&buf).unwrap();
         assert!(parsed.read_stream(0).is_none());
+    }
+
+    #[test]
+    fn chooses_page_size_and_validates_requests() {
+        assert!(choose_page_size(&vec![0; 128 * 128], Some(512)).is_err());
+        assert!(choose_page_size(&[], Some(1536)).is_err());
+        assert_eq!(choose_page_size(&[], None).unwrap(), 4096);
+        assert_eq!(choose_page_size(&[], Some(16384)).unwrap(), 16384);
+        #[cfg(target_pointer_width = "64")]
+        {
+            let gib = 1usize << 30;
+            assert_eq!(choose_page_size(&vec![gib; 3], None).unwrap(), 4096);
+            assert_eq!(choose_page_size(&vec![gib; 4], None).unwrap(), 8192);
+            assert_eq!(choose_page_size(&vec![gib; 8], None).unwrap(), 16384);
+            assert_eq!(choose_page_size(&vec![gib; 16], None).unwrap(), 32768);
+            assert!(choose_page_size(&[gib; 8], Some(8192)).is_err());
+            assert!(choose_page_size(&[gib; 32], None).is_err());
+            assert!(choose_page_size(&[4 * gib - 1], None).is_err());
+        }
+    }
+
+    #[test]
+    fn roundtrips_msf_with_custom_page_sizes() {
+        let dir = std::env::temp_dir().join(format!("mold-msf-ps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data: Vec<u8> = (0..25_000).map(|i| (i * 17) as u8).collect();
+        for ps in [512u32, 8192, 16384, 32768] {
+            let path = dir.join(format!("ps_{ps}.pdb"));
+            write_msf_with_page_size(&path, &[Some(&data), None, Some(b"ok")], Some(ps));
+            let raw = std::fs::read(&path).unwrap();
+            let parsed = MsfFile::parse(&raw).unwrap();
+            assert_eq!(parsed.block_size, ps as usize);
+            assert_eq!(parsed.read_stream(0).unwrap(), data);
+            assert!(parsed.read_stream(1).is_none());
+            assert_eq!(parsed.read_stream(2).unwrap(), b"ok");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

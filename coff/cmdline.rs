@@ -47,6 +47,7 @@ pub fn print_help() {
     println!("  /nodefaultlib[:<value>] Ignore default libraries");
     println!("  /nologo                 Suppress copyright message");
     println!("  /out:<value>            Path to file to write output");
+    println!("  /pdbpagesize:<value>    Set PDB page size in bytes (4096, 8192, 16384, 32768)");
     println!("  /release                Set the PE header checksum");
     println!("  /stack:<reserve[,commit]> Stack reserve and commit sizes");
     println!("  /subsystem:<value>      Specify subsystem (console, windows, ...)");
@@ -177,6 +178,7 @@ pub struct ParsedArgs {
     pub pdb_alt_path: Option<PathBuf>,
     pub pdb_stripped_path: Option<PathBuf>,
     pub pdb_source_paths: Vec<PathBuf>,
+    pub pdb_page_size: Option<u32>,
     pub strip_debug: bool,
     pub output_def: Option<PathBuf>,
     pub kill_at: bool,
@@ -264,6 +266,7 @@ impl Default for ParsedArgs {
             pdb_alt_path: None,
             pdb_stripped_path: None,
             pdb_source_paths: Vec::new(),
+            pdb_page_size: None,
             strip_debug: false,
             output_def: None,
             kill_at: false,
@@ -709,6 +712,13 @@ fn apply_flag(
         } else if key.eq_ignore_ascii_case("pdbsourcepath") {
             let v = val.unwrap_or_else(|| fatal!("missing value for /pdbsourcepath:"));
             parsed.pdb_source_paths.push(PathBuf::from(v));
+        } else if key.eq_ignore_ascii_case("pdbpagesize") {
+            let v = val.unwrap_or_else(|| fatal!("missing value for /pdbpagesize:"));
+            let sz = parse_u64("/pdbpagesize", v);
+            if !matches!(sz, 4096 | 8192 | 16384 | 32768) {
+                fatal!("unsupported /pdbpagesize: value: {sz}");
+            }
+            parsed.pdb_page_size = Some(sz as u32);
         } else if key.eq_ignore_ascii_case("kill-at") {
             parsed.kill_at = true;
         } else if key.eq_ignore_ascii_case("incremental")
