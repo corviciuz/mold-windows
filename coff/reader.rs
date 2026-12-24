@@ -69,6 +69,16 @@ struct ResolutionState {
     fail_if_mismatch: HashMap<String, String>,
     alternates: Vec<(SymbolId, SymbolId)>,
     weak_externals: Vec<(SymbolId, SymbolId, u32)>,
+    /// `(private_id, public_id, fallback_id, characteristics)` for non-ALIAS weak externals.
+    private_weaks: Vec<(SymbolId, SymbolId, SymbolId, u32)>,
+    /// `(sym_id, is_private)` for weak externals whose tag index pointed to an aux record.
+    invalid_weak_aux: Vec<(SymbolId, bool)>,
+    /// Strong non-weak non-comdat definitions emitted from previous LTO rounds.
+    retired_lto_strong: FxHashSet<&'static [u8]>,
+    /// Symbol names that must be preserved on LTO retry.
+    lto_extra_preserve: FxHashSet<&'static [u8]>,
+    /// Symbols from `retired_lto_strong` that were requested after LTO codegen.
+    lto_retry_needed: bool,
 }
 
 impl ResolutionState {
@@ -82,6 +92,11 @@ impl ResolutionState {
             fail_if_mismatch: HashMap::new(),
             alternates: Vec::new(),
             weak_externals: Vec::new(),
+            private_weaks: Vec::new(),
+            invalid_weak_aux: Vec::new(),
+            retired_lto_strong: FxHashSet::default(),
+            lto_extra_preserve: FxHashSet::default(),
+            lto_retry_needed: false,
         }
     }
 }
@@ -232,10 +247,27 @@ fn add_object<E: Target>(
     }
 
     let mut local_to_global: Vec<Option<SymbolId>> = vec![None; obj.num_raw_syms];
+    let mut private_weak_pub: FxHashMap<SymbolId, SymbolId> = FxHashMap::default();
     for ext in &obj.ext_symbols {
-        let gid = ctx.symbols.get_or_intern(ext.name);
-        local_to_global[ext.sym_idx as usize] = Some(gid);
-        obj.reloc_targets[ext.sym_idx as usize] = RelocTarget::Global(gid);
+        let pub_gid = ctx.symbols.get_or_intern(ext.name);
+        if ext.sec_num == IMAGE_SYM_UNDEFINED
+            && ext.storage_class == IMAGE_SYM_CLASS_WEAK_EXTERNAL
+            && ext.weak_characteristics != IMAGE_WEAK_EXTERN_SEARCH_ALIAS
+        {
+            // Non-ALIAS weak externals are private references: they must not define the public symbol.
+            let mut s = Symbol::new(ext.name);
+            s.kind = SymbolKind::WeakExternal;
+            s.file = Some(FileId::Obj(obj_idx));
+            s.value = u64::from(ext.weak_characteristics);
+            let priv_id = ctx.symbols.syms.len() as SymbolId;
+            ctx.symbols.syms.push(s);
+            local_to_global[ext.sym_idx as usize] = Some(priv_id);
+            obj.reloc_targets[ext.sym_idx as usize] = RelocTarget::Global(priv_id);
+            private_weak_pub.insert(priv_id, pub_gid);
+        } else {
+            local_to_global[ext.sym_idx as usize] = Some(pub_gid);
+            obj.reloc_targets[ext.sym_idx as usize] = RelocTarget::Global(pub_gid);
+        }
     }
 
     for sec_idx in 0..obj.sections.len() {
@@ -494,14 +526,32 @@ fn add_object<E: Target>(
                     }
                 });
                 if let Some(tgid) = target_gid {
-                    let sym = &mut ctx.symbols.syms[gid as usize];
-                    if matches!(sym.kind, SymbolKind::Undefined) {
-                        sym.kind = SymbolKind::WeakExternal;
-                        sym.file = Some(FileId::Obj(obj_idx));
-                        sym.index = tgid;
-                        sym.value = u64::from(ext.weak_characteristics);
-                        state.weak_externals.push((gid, tgid, ext.weak_characteristics));
+                    if let Some(&pub_gid) = private_weak_pub.get(&gid) {
+                        ctx.symbols.syms[gid as usize].index = tgid;
+                        state.private_weaks.push((
+                            gid,
+                            pub_gid,
+                            tgid,
+                            ext.weak_characteristics,
+                        ));
+                        if ext.weak_characteristics == IMAGE_WEAK_EXTERN_SEARCH_LIBRARY
+                            && !ctx.symbols.syms[pub_gid as usize].is_defined()
+                        {
+                            state.undef_queue.push_back(pub_gid);
+                        }
+                    } else {
+                        let sym = &mut ctx.symbols.syms[gid as usize];
+                        if matches!(sym.kind, SymbolKind::Undefined) {
+                            sym.kind = SymbolKind::WeakExternal;
+                            sym.file = Some(FileId::Obj(obj_idx));
+                            sym.index = tgid;
+                            sym.value = u64::from(ext.weak_characteristics);
+                            state.weak_externals.push((gid, tgid, ext.weak_characteristics));
+                        }
                     }
+                } else {
+                    let is_private = private_weak_pub.contains_key(&gid);
+                    state.invalid_weak_aux.push((gid, is_private));
                 }
             } else if ext.value > 0 {
                 let size = u64::from(ext.value);
@@ -829,6 +879,12 @@ fn open_default_libs<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionStat
     added_archive
 }
 
+fn sym_satisfied_for_archive(sym: &Symbol) -> bool {
+    sym.is_defined()
+        || (sym.kind == SymbolKind::WeakExternal
+            && sym.value != u64::from(IMAGE_WEAK_EXTERN_SEARCH_LIBRARY))
+}
+
 fn pull_archives<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) -> bool {
     let mut loaded_any = false;
     let mut imp_buf = Vec::new();
@@ -836,7 +892,7 @@ fn pull_archives<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) -
     let mut next_pending: Vec<SymbolId> = Vec::new();
     while !state.undef_queue.is_empty() || !pending.is_empty() {
         while let Some(sym_id) = state.undef_queue.pop_front() {
-            if !ctx.symbols.syms[sym_id as usize].is_defined() {
+            if !sym_satisfied_for_archive(&ctx.symbols.syms[sym_id as usize]) {
                 pending.push(sym_id);
             }
         }
@@ -854,10 +910,16 @@ fn pull_archives<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) -
             let mut loaded_from_ar = false;
             next_pending.clear();
             for &sym_id in &pending {
-                if ctx.symbols.syms[sym_id as usize].is_defined() {
+                if sym_satisfied_for_archive(&ctx.symbols.syms[sym_id as usize]) {
                     continue;
                 }
                 let sym_name = ctx.symbols.syms[sym_id as usize].name;
+                if state.retired_lto_strong.contains(sym_name) {
+                    // Retired strong bitcode definition takes precedence over lazy archive members.
+                    state.lto_extra_preserve.insert(sym_name);
+                    state.lto_retry_needed = true;
+                    continue;
+                }
                 let strip_imp = sym_name.strip_prefix(b"__imp_");
                 let has_imp =
                     if (ctx.args.mingw || !ctx.lto_modules.is_empty()) && strip_imp.is_none() {
@@ -1333,13 +1395,24 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                 if ctx.symbols.syms[sym_id as usize].kind == SymbolKind::WeakExternal {
                     ctx.symbols.syms[sym_id as usize].kind = SymbolKind::Alias(target_id);
                     if ctx.symbols.resolve_alias(target_id) != sym_id {
-                        // Respect SEARCH_NOLIBRARY (origin/main 44d73c293): only search archives for target
-                        // when the weak external allows library search.
-                        if chars != IMAGE_WEAK_EXTERN_SEARCH_NOLIBRARY
+                        if chars == IMAGE_WEAK_EXTERN_SEARCH_ALIAS
                             && !ctx.symbols.syms[target_id as usize].is_defined()
                         {
                             state.undef_queue.push_back(target_id);
                         }
+                        weak_activated = true;
+                    }
+                }
+            }
+            for &(priv_id, pub_gid, fallback_id, _chars) in &state.private_weaks {
+                if ctx.symbols.syms[priv_id as usize].kind == SymbolKind::WeakExternal {
+                    let target = if ctx.symbols.syms[pub_gid as usize].is_defined() {
+                        pub_gid
+                    } else {
+                        fallback_id
+                    };
+                    ctx.symbols.syms[priv_id as usize].kind = SymbolKind::Alias(target);
+                    if ctx.symbols.resolve_alias(target) != priv_id {
                         weak_activated = true;
                     }
                 }
@@ -1441,9 +1514,18 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
     );
 
     let mut lto_rounds = 0usize;
+    let mut prev_lto_batches: Vec<(Vec<(PathBuf, &'static [u8], bool)>, std::ops::Range<usize>)> =
+        Vec::new();
     while !ctx.lto_modules.is_empty() && lto_rounds < 16 {
         lto_rounds += 1;
-        run_lto_pass(ctx, &mut state);
+        state.lto_retry_needed = false;
+        let saved_inputs: Vec<(PathBuf, &'static [u8], bool)> = ctx
+            .lto_modules
+            .iter()
+            .map(|m| (m.name.clone(), m.data, m.is_archive_member))
+            .collect();
+        let gen_range = run_lto_pass(ctx, &mut state);
+        prev_lto_batches.push((saved_inputs, gen_range));
         resolve_loop(
             ctx,
             &mut state,
@@ -1452,6 +1534,78 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
             &mut delay_helper_seeded,
             &mut load_config_seeded,
         );
+
+        // If a post-codegen archive/runtime member referenced or weakly defined a retired
+        // strong bitcode symbol, replay the affected LTO batch with that symbol preserved.
+        let mut need_retry = state.lto_retry_needed;
+        for &name in &state.retired_lto_strong {
+            if let Some(id) = ctx.symbols.lookup(name) {
+                let kind = ctx.symbols.syms[id as usize].kind;
+                let is_weak_def = matches!(kind, SymbolKind::WeakExternal | SymbolKind::Alias(_))
+                    || (kind == SymbolKind::DefinedLto && ctx.symbols.syms[id as usize].value == 1);
+                if is_weak_def {
+                    state.lto_extra_preserve.insert(name);
+                    need_retry = true;
+                }
+            }
+        }
+        if !need_retry {
+            for id in &state.unresolved_refs {
+                let name = ctx.symbols.syms[*id as usize].name;
+                if state.retired_lto_strong.contains(name) {
+                    state.lto_extra_preserve.insert(name);
+                    need_retry = true;
+                }
+            }
+        }
+        if need_retry && lto_rounds < 16 {
+            let mut readd = Vec::new();
+            let retired_ranges: Vec<std::ops::Range<usize>> = prev_lto_batches
+                .drain(..)
+                .map(|(inputs, range)| {
+                    readd.extend(inputs);
+                    range
+                })
+                .collect();
+            for range in &retired_ranges {
+                for oi in range.clone() {
+                    if let Some(obj) = ctx.objs.get_mut(oi) {
+                        for sec in &mut obj.sections {
+                            sec.live = false;
+                        }
+                    }
+                }
+            }
+            state.comdat_winners.retain(|_, &mut (wo, _)| {
+                !retired_ranges.iter().any(|r| r.contains(&(wo as usize)))
+            });
+            for sym in &mut ctx.symbols.syms {
+                if let Some(FileId::Obj(oi)) = sym.file
+                    && retired_ranges.iter().any(|r| r.contains(&(oi as usize)))
+                {
+                    sym.kind = SymbolKind::Undefined;
+                    sym.file = None;
+                    sym.index = 0;
+                    sym.value = 0;
+                }
+            }
+            state.retired_lto_strong.clear();
+            for (name, data, is_archive) in readd {
+                add_bitcode(ctx, &mut state, name, data, is_archive);
+            }
+            // Keep weak/alias overrides resolved before the next LTO pass.
+            let mut retry_entry_seeded = true;
+            let mut retry_delay_seeded = delay_helper_seeded;
+            let mut retry_lc_seeded = load_config_seeded;
+            resolve_loop(
+                ctx,
+                &mut state,
+                &mut queued_export_count,
+                &mut retry_entry_seeded,
+                &mut retry_delay_seeded,
+                &mut retry_lc_seeded,
+            );
+        }
     }
 
     if ctx.args.mingw {
@@ -1465,6 +1619,12 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
             &mut load_config_seeded,
         );
         resolve_mingw_auto_imports(ctx);
+    }
+
+    for &(gid, is_private) in &state.invalid_weak_aux {
+        if is_private || !ctx.symbols.syms[gid as usize].is_defined() {
+            error!("weak external refers to an auxiliary record");
+        }
     }
 
     resolve_local_imports(ctx);
@@ -1559,8 +1719,7 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                     if !sym.is_defined() || ctx.symbols.has_alias_cycle(*gid) {
                         if ctx.symbols.has_alias_cycle(*gid) {
                             let start_name = ctx.symbols.syms[*gid as usize].name;
-                            error!("cyclic alias for {}", format_symbol_name(start_name));
-                            continue;
+                            fatal!("cyclic alias for {}", format_symbol_name(start_name));
                         }
                         let slot = *undef_map.entry(sym.name).or_insert_with(|| {
                             let i = undef_entries.len();
@@ -1602,6 +1761,22 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                         });
                     }
                 }
+            }
+        }
+    }
+
+    for &gid in &ctx.forced_roots {
+        let resolved = ctx.symbols.resolve_alias(gid);
+        let sym = &ctx.symbols.syms[resolved as usize];
+        if ctx.symbols.has_alias_cycle(gid) {
+            let start_name = ctx.symbols.syms[gid as usize].name;
+            fatal!("cyclic alias for {}", format_symbol_name(start_name));
+        } else if !sym.is_defined() && !undef_map.contains_key(sym.name) {
+            let msg = format!("undefined symbol: {}", format_symbol_name(sym.name));
+            if ctx.args.force_unresolved {
+                warn!("{msg}");
+            } else {
+                error!("{msg}");
             }
         }
     }
@@ -2328,8 +2503,7 @@ fn pull_mingw_auto_import_stubs<E: Target>(
                     if !sym.is_defined() || ctx.symbols.has_alias_cycle(*gid) {
                         if ctx.symbols.has_alias_cycle(*gid) {
                             let start_name = ctx.symbols.syms[*gid as usize].name;
-                            error!("cyclic alias for {}", format_symbol_name(start_name));
-                            continue;
+                            fatal!("cyclic alias for {}", format_symbol_name(start_name));
                         }
                         undef_names.push(sym.name);
                     }
@@ -2464,12 +2638,18 @@ fn resolve_mingw_auto_imports<E: Target>(ctx: &mut Context<E>) {
     }
 }
 
-fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
+fn run_lto_pass<E: Target>(
+    ctx: &mut Context<E>,
+    state: &mut ResolutionState,
+) -> std::ops::Range<usize> {
     let _t = ctx.timer("lto");
     let all_thin = ctx.lto_modules.iter().all(|m| m.is_thin);
 
     let mut preserve_set: HashSet<&'static [u8]> = HashSet::new();
     let mut cross_set: HashSet<&'static [u8]> = HashSet::new();
+    for &name in &state.lto_extra_preserve {
+        preserve_set.insert(name);
+    }
 
     let maybe_preserve = |id: SymbolId, preserve_set: &mut HashSet<&'static [u8]>| {
         let resolved = ctx.symbols.resolve_alias(id);
@@ -2642,6 +2822,10 @@ fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
                 // LLVM lowers dllimport calls to __imp_* after internalization; always preserve.
                 preserve_set.insert(entry.name);
                 cross_set.insert(entry.name);
+            } else if entry.is_common {
+                // Preserve tentative COMMON definitions so LLVM does not fold loads to 0
+                // before a competing or late runtime initializer is linked.
+                preserve_set.insert(entry.name);
             } else if sym.file != Some(FileId::Lto(mod_idx as u32)) {
                 // Preserve overridden COMMON/weak/regular LTO defs so LLVM won't fold or inline them
                 // instead of emitting a preemptible reference to the prevailing definition.
@@ -2664,6 +2848,9 @@ fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
             e.1 = e.1.max(sym.common_align);
         }
         if matches!(sym.file, Some(FileId::Lto(_))) {
+            if sym.kind == SymbolKind::DefinedLto && sym.value == 0 {
+                state.retired_lto_strong.insert(sym.name);
+            }
             sym.kind = SymbolKind::Undefined;
             sym.file = None;
             sym.index = 0;
@@ -2671,7 +2858,7 @@ fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
         }
     }
 
-    let mut lto_obj_start = ctx.objs.len();
+    let lto_obj_start = ctx.objs.len();
     for (name, bytes) in compiled {
         let obj = match identify_file(bytes) {
             FileKind::BigObj => parse_object(name, bytes, E::MACHINE, true),
@@ -2679,6 +2866,7 @@ fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
         };
         add_object(ctx, state, obj);
     }
+    let lto_obj_end = ctx.objs.len();
 
     // Preserve the largest tentative COMMON size/alignment across ThinLTO (origin/main 1522fe047).
     for (name, (prev_sz, prev_align)) in prev_commons {
@@ -2701,7 +2889,7 @@ fn run_lto_pass<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) {
             }
         }
     }
-    let _ = &mut lto_obj_start;
+    lto_obj_start..lto_obj_end
 }
 
 #[cfg(test)]
