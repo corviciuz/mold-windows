@@ -195,43 +195,77 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
     let mut grouped: HashMap<Vec<u8>, usize> = HashMap::new();
     let mut osecs: Vec<OutputSection> = Vec::new();
 
-    let mut ensure_osec = |name: &[u8], chars: u32, osecs: &mut Vec<OutputSection>| -> usize {
-        if let Some(&idx) = grouped.get(name) {
-            osecs[idx].characteristics |= chars;
-            idx
-        } else {
-            let idx = osecs.len();
-            grouped.insert(name.to_vec(), idx);
-            osecs.push(OutputSection {
-                name: name.to_vec(),
-                name_off: 0,
-                characteristics: chars,
-                rva: 0,
-                vsize: 0,
-                file_off: 0,
-                raw_size: 0,
-                members: Vec::new(),
-                thunk_offset: 0,
-                thunk_size: 0,
-                bss_size: 0,
-                bss_offset: 0,
-            });
-            idx
-        }
-    };
+    macro_rules! ensure_osec_impl {
+        ($name:expr, $chars:expr, $merge_flags:expr, $osecs:expr) => {{
+            let _name: &[u8] = $name;
+            let _chars: u32 = $chars;
+            if let Some(&idx) = grouped.get(_name) {
+                if $merge_flags {
+                    $osecs[idx].characteristics |= _chars;
+                }
+                idx
+            } else {
+                let idx = $osecs.len();
+                grouped.insert(_name.to_vec(), idx);
+                $osecs.push(OutputSection {
+                    name: _name.to_vec(),
+                    name_off: 0,
+                    characteristics: _chars,
+                    rva: 0,
+                    vsize: 0,
+                    file_off: 0,
+                    raw_size: 0,
+                    members: Vec::new(),
+                    thunk_offset: 0,
+                    thunk_size: 0,
+                    bss_size: 0,
+                    bss_offset: 0,
+                });
+                idx
+            }
+        }};
+    }
 
+    // First pass creates output sections with native (unmerged) characteristics so
+    // /merge:FROM=TO keeps TO's permissions (matching origin/main 7123f2161).
     for (obj_idx, obj) in ctx.objs.iter().enumerate() {
         for (sec_idx, sec) in obj.sections.iter().enumerate() {
             if !sec.live {
                 continue;
             }
             let target_name = resolve_merge_target(sec.base_name, &merges, ctx.args.mingw);
-            let clean_chars = sec.characteristics
-                & !(IMAGE_SCN_ALIGN_MASK | IMAGE_SCN_LNK_COMDAT | IMAGE_SCN_LNK_INFO);
-            let osec_idx = ensure_osec(target_name, clean_chars, &mut osecs);
-            osecs[osec_idx].members.push((obj_idx as u32, sec_idx as u32));
+            if target_name == sec.base_name {
+                let clean_chars = sec.characteristics
+                    & !(IMAGE_SCN_ALIGN_MASK | IMAGE_SCN_LNK_COMDAT | IMAGE_SCN_LNK_INFO);
+                let osec_idx = ensure_osec_impl!(target_name, clean_chars, true, osecs);
+                osecs[osec_idx].members.push((obj_idx as u32, sec_idx as u32));
+            }
         }
     }
+    for (obj_idx, obj) in ctx.objs.iter().enumerate() {
+        for (sec_idx, sec) in obj.sections.iter().enumerate() {
+            if !sec.live {
+                continue;
+            }
+            let target_name = resolve_merge_target(sec.base_name, &merges, ctx.args.mingw);
+            if target_name != sec.base_name {
+                let clean_chars = sec.characteristics
+                    & !(IMAGE_SCN_ALIGN_MASK | IMAGE_SCN_LNK_COMDAT | IMAGE_SCN_LNK_INFO);
+                let is_implicit_bss = sec.base_name == b".bss" && target_name == b".data";
+                let osec_idx = ensure_osec_impl!(
+                    target_name,
+                    clean_chars,
+                    is_implicit_bss,
+                    osecs
+                );
+                osecs[osec_idx].members.push((obj_idx as u32, sec_idx as u32));
+            }
+        }
+    }
+
+    let mut ensure_osec = |name: &[u8], chars: u32, osecs: &mut Vec<OutputSection>| -> usize {
+        ensure_osec_impl!(name, chars, true, osecs)
+    };
 
     // Reserve import thunks in `.text` if any direct-call import thunks are needed.
     let thunk_count = ctx.imports.iter().filter(|i| i.needs_thunk).count() as u32;
@@ -353,6 +387,20 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         );
     }
 
+    // Apply /section:<name>,<flags> (last wins, matching origin/main 7123f2161).
+    const SECTION_PERM_MASK: u32 = IMAGE_SCN_MEM_READ
+        | IMAGE_SCN_MEM_WRITE
+        | IMAGE_SCN_MEM_EXECUTE
+        | IMAGE_SCN_MEM_SHARED
+        | IMAGE_SCN_MEM_DISCARDABLE
+        | IMAGE_SCN_MEM_NOT_PAGED
+        | IMAGE_SCN_MEM_NOT_CACHED;
+    for (sec_name, flags) in &ctx.args.sections {
+        if let Some(&idx) = grouped.get(sec_name.as_bytes()) {
+            osecs[idx].characteristics = (osecs[idx].characteristics & !SECTION_PERM_MASK) | flags;
+        }
+    }
+
     let idata_groups = compute_idata_groups(ctx);
 
     // Sort members within each output section: initialized before BSS, then by
@@ -391,8 +439,8 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
             let b_other = sb.base_name != osec.name.as_slice();
             let (ag, ar) = if is_idata { idata_groups[ao as usize] } else { (0, 0) };
             let (bg, br) = if is_idata { idata_groups[bo as usize] } else { (0, 0) };
-            sa.is_bss()
-                .cmp(&sb.is_bss())
+            (sa.is_bss() && sa.base_name != b".tls")
+                .cmp(&(sb.is_bss() && sb.base_name != b".tls"))
                 .then(group_rank(sa.base_name).cmp(&group_rank(sb.base_name)))
                 .then(a_other.cmp(&b_other))
                 .then(sa.base_name.cmp(sb.base_name))
@@ -543,7 +591,7 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         let slot_sz = if E::IS_64 { 8u64 } else { 4u64 };
         for (m_pos, &(obj_idx, sec_idx)) in osec.members.iter().enumerate() {
             let sec = &mut ctx.objs[obj_idx as usize].sections[sec_idx as usize];
-            if sec.is_bss() {
+            if sec.is_bss() && sec.base_name != b".tls" {
                 continue;
             }
             if is_classic_idata {
@@ -592,7 +640,7 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
             sec.out_sec_idx = osec_idx as u32;
             init_off = align_to(init_off, align);
             sec.out_offset = init_off;
-            init_off += sec.data.len() as u64;
+            init_off += if sec.is_bss() { u64::from(sec.raw_size) } else { sec.data.len() as u64 };
             if is_classic_idata && sec.suffix == b"5" {
                 classic_iat_end = init_off as u32;
             }
@@ -1437,7 +1485,7 @@ fn insert_range_islands<E: Target>(ctx: &mut Context<E>) {
 
         for (m_pos, &(obj_idx, sec_idx)) in text_members.iter().enumerate() {
             let sec = &ctx.objs[obj_idx as usize].sections[sec_idx as usize];
-            if sec.is_bss() {
+            if sec.is_bss() && sec.base_name != b".tls" {
                 continue;
             }
             let sec_data_len = sec.data.len();
@@ -1557,13 +1605,13 @@ fn insert_range_islands<E: Target>(ctx: &mut Context<E>) {
                 island_idx += 1;
             }
             let sec = &mut ctx.objs[obj_idx as usize].sections[sec_idx as usize];
-            if sec.is_bss() {
+            if sec.is_bss() && sec.base_name != b".tls" {
                 continue;
             }
             let align = u64::from(sec.align.max(1));
             init_off = align_to(init_off, align);
             sec.out_offset = init_off;
-            init_off += sec.data.len() as u64;
+            init_off += if sec.is_bss() { u64::from(sec.raw_size) } else { sec.data.len() as u64 };
         }
         while island_idx < ctx.range_islands.len() {
             init_off = align_to(init_off, 4);

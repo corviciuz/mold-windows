@@ -1069,7 +1069,7 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                                 ctx,
                                 &mut state,
                                 parsed_member,
-                                false,
+                                true,
                             );
                         }
                     }

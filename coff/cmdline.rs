@@ -114,6 +114,7 @@ pub struct ParsedArgs {
     pub forced_undefined: Vec<String>,
     pub alternate_names: Vec<(String, String)>,
     pub merges: Vec<(String, String)>,
+    pub sections: Vec<(String, u32)>,
     pub subsystem: Subsystem,
     pub subsystem_major: u16,
     pub subsystem_minor: u16,
@@ -211,6 +212,7 @@ impl Default for ParsedArgs {
             forced_undefined: Vec::new(),
             alternate_names: Vec::new(),
             merges: Vec::new(),
+            sections: Vec::new(),
             subsystem: Subsystem::Unknown,
             subsystem_major: 6,
             subsystem_minor: 0,
@@ -427,6 +429,31 @@ fn apply_flag(
             .split_once('=')
             .unwrap_or_else(|| fatal!("invalid /alternatename: value (expected from=to): {v}"));
         parsed.alternate_names.push((from.to_owned(), to.to_owned()));
+    } else if key.eq_ignore_ascii_case("section") {
+        let v = val.unwrap_or_else(|| fatal!("missing value for /section:"));
+        let (name, attrs) = v
+            .split_once(',')
+            .unwrap_or_else(|| fatal!("invalid /section: value: {v}"));
+        let mut flags = 0u32;
+        for b in attrs.bytes() {
+            match b.to_ascii_uppercase() {
+                b'R' => flags |= IMAGE_SCN_MEM_READ,
+                b'W' => flags |= IMAGE_SCN_MEM_WRITE,
+                b'E' => flags |= IMAGE_SCN_MEM_EXECUTE,
+                b'S' => flags |= IMAGE_SCN_MEM_SHARED,
+                b'D' => flags |= IMAGE_SCN_MEM_DISCARDABLE,
+                b'P' => flags |= IMAGE_SCN_MEM_NOT_PAGED,
+                b'K' => flags |= IMAGE_SCN_MEM_NOT_CACHED,
+                b'!' => {}
+                _ => fatal!("unknown /section: attribute '{}' in {v}", b as char),
+            }
+        }
+        // Match link.exe / origin/main: last /section: for a given section wins.
+        if let Some(existing) = parsed.sections.iter_mut().find(|(n, _)| n == name) {
+            existing.1 = flags;
+        } else {
+            parsed.sections.push((name.to_owned(), flags));
+        }
     } else if key.eq_ignore_ascii_case("merge") {
         let v = val.unwrap_or_else(|| fatal!("missing value for /merge:"));
         let (from, to) = v
@@ -723,7 +750,9 @@ fn apply_flag(
                             || p.eq_ignore_ascii_case("fastlink")
                         {
                             parsed.debug_info = true;
-                        } else if p.eq_ignore_ascii_case("nodwarf") || p.eq_ignore_ascii_case("nopdb") {
+                        } else if p.eq_ignore_ascii_case("nodwarf") {
+                            parsed.strip_debug = true;
+                        } else if p.eq_ignore_ascii_case("nopdb") {
                             // Accepted /DEBUG modifiers.
                         } else {
                             fatal!("unknown /debug: option: {p}");

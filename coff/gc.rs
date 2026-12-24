@@ -162,9 +162,12 @@ pub fn gc_sections<E: Target>(ctx: &mut Context<E>) {
 
     for (oi, obj) in ctx.objs.iter().enumerate() {
         for (si, sec) in obj.sections.iter().enumerate() {
+            let is_discardable_debug = (sec.characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0
+                && sec.name.starts_with(b".debug_");
             let is_non_comdat = (sec.characteristics & IMAGE_SCN_LNK_COMDAT) == 0
                 && sec.comdat_selection != IMAGE_COMDAT_SELECT_ASSOCIATIVE
-                && sec.base_name != b".pdata";
+                && sec.base_name != b".pdata"
+                && !is_discardable_debug;
             if sec.live && (is_always_kept_section(sec.base_name) || is_non_comdat) {
                 mark_sec(
                     &ctx.objs,

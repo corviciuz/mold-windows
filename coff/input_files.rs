@@ -514,11 +514,9 @@ pub fn parse_object(name: PathBuf, data: &'static [u8], expected_machine: u16, i
                     }
                 }
             }
-        }
-
-        if let Some(csec_idx) = pending_comdat_sec
+        } else if let Some(csec_idx) = pending_comdat_sec
             && sec_num == (csec_idx as i32 + 1)
-            && storage_class == IMAGE_SYM_CLASS_EXTERNAL
+            && matches!(storage_class, IMAGE_SYM_CLASS_EXTERNAL | IMAGE_SYM_CLASS_STATIC)
         {
             sections[csec_idx].comdat_leader_sym = Some(i as u32);
             pending_comdat_sec = None;
