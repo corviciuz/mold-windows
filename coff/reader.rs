@@ -706,7 +706,8 @@ fn pull_archives<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) -
             continue;
         }
         let sym_name = ctx.symbols.syms[sym_id as usize].name;
-        let has_imp = if ctx.args.mingw && !sym_name.starts_with(b"__imp_") {
+        let strip_imp = sym_name.strip_prefix(b"__imp_");
+        let has_imp = if ctx.args.mingw && strip_imp.is_none() {
             imp_buf.clear();
             imp_buf.extend_from_slice(b"__imp_");
             imp_buf.extend_from_slice(sym_name);
@@ -718,6 +719,7 @@ fn pull_archives<E: Target>(ctx: &mut Context<E>, state: &mut ResolutionState) -
         for (ar_idx, ar) in ctx.archives.iter().enumerate() {
             let lookup_off = ar
                 .lookup(sym_name)
+                .or_else(|| strip_imp.and_then(|base| ar.lookup(base)))
                 .or_else(|| if has_imp { ar.lookup(&imp_buf) } else { None });
             if let Some(off) = lookup_off
                 && !ar.loaded_offsets.contains(&off)
@@ -1140,6 +1142,7 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
         resolve_mingw_auto_imports(ctx);
     }
 
+    resolve_local_imports(ctx);
     finalize_exports(ctx);
 
     let do_gc = ctx.args.opt_ref.unwrap_or(!ctx.args.mingw && !ctx.args.debug_info);
@@ -1832,6 +1835,46 @@ fn finalize_exports<E: Target>(ctx: &mut Context<E>) {
 
     resolved.sort_by_key(|e| e.ordinal);
     ctx.exports = resolved;
+}
+
+/// Synthesizes local pointer slots in `.rdata` for undefined `__imp_<X>` references
+/// when `<X>` is defined locally (or via alias / import thunk).
+fn resolve_local_imports<E: Target>(ctx: &mut Context<E>) {
+    let mut pairs: Vec<(SymbolId, SymbolId)> = Vec::new();
+    for id in 0..ctx.symbols.syms.len() {
+        let sym = &ctx.symbols.syms[id];
+        if sym.kind != SymbolKind::Undefined {
+            continue;
+        }
+        let Some(base_name) = sym.name.strip_prefix(b"__imp_") else {
+            continue;
+        };
+        let Some(target_id) = ctx.symbols.lookup(base_name) else {
+            continue;
+        };
+        let resolved_target = ctx.symbols.resolve_alias(target_id);
+        if ctx.symbols.syms[resolved_target as usize].is_defined() {
+            pairs.push((id as SymbolId, resolved_target));
+        }
+    }
+    if pairs.is_empty() {
+        return;
+    }
+    pairs.sort_unstable_by_key(|&(imp_id, _)| ctx.symbols.syms[imp_id as usize].name);
+    for (slot_idx, &(imp_id, target_id)) in pairs.iter().enumerate() {
+        let sym = &mut ctx.symbols.syms[imp_id as usize];
+        sym.kind = SymbolKind::DefinedSynthetic;
+        sym.file = Some(FileId::Internal);
+        sym.index = slot_idx as u32;
+        if ctx.symbols.syms[target_id as usize].kind == SymbolKind::ImportThunk {
+            let imp_idx = ctx.symbols.syms[target_id as usize].index as usize;
+            ctx.imports[imp_idx].needs_thunk = true;
+            let imp_slot_id = ctx.imports[imp_idx].imp_sym_id;
+            ctx.symbols.syms[imp_slot_id as usize].mark_referenced();
+        }
+        ctx.symbols.syms[target_id as usize].mark_referenced();
+    }
+    ctx.local_imports = pairs;
 }
 
 fn finalize_delay_loads<E: Target>(ctx: &mut Context<E>) {

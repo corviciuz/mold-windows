@@ -147,6 +147,7 @@ pub struct ParsedArgs {
     pub def_files: Vec<PathBuf>,
     pub exports: Vec<ExportSpec>,
     pub delay_loads: HashSet<String>,
+    pub delay_unload: bool,
     pub export_all_symbols: bool,
     pub manifest_mode: ManifestMode,
     pub manifest_file: Option<PathBuf>,
@@ -237,6 +238,7 @@ impl Default for ParsedArgs {
             def_files: Vec::new(),
             exports: Vec::new(),
             delay_loads: HashSet::new(),
+            delay_unload: false,
             export_all_symbols: false,
             manifest_mode: ManifestMode::None,
             manifest_file: None,
@@ -479,7 +481,12 @@ fn apply_flag(
                 parsed.delay_loads.insert(lower);
             }
         } else if key.eq_ignore_ascii_case("delay") {
-            // /DELAY:UNLOAD | /DELAY:NOBIND accepted; RVA-based delay descriptors are emitted.
+            match val.map(|v| v.to_ascii_lowercase()).as_deref() {
+                Some("unload") => parsed.delay_unload = true,
+                Some("nobind") => {}
+                Some(v) => fatal!("unknown /delay: option: {v}"),
+                None => fatal!("missing value for /delay:"),
+            }
         } else if key.eq_ignore_ascii_case("out") {
             let v = val.unwrap_or_else(|| fatal!("missing value for /out:"));
             parsed.output = Some(PathBuf::from(v));

@@ -343,16 +343,29 @@ pub fn build_delay_rdata<E: Target>(ctx: &mut Context<E>, rdata_rva: u32, data_r
     let desc_table_size = (n_dlls + 1) * size_of::<DelayLoadDescriptor>();
     let total_int_entries: usize = ctx.delay.dlls.iter().map(|d| d.import_indices.len() + 1).sum();
     let int_rel_start = desc_table_size;
-    let str_rel_start = int_rel_start + total_int_entries * slot_sz;
+    let unload_rel_start = int_rel_start + total_int_entries * slot_sz;
+    let str_rel_start = if ctx.args.delay_unload {
+        unload_rel_start + total_int_entries * slot_sz
+    } else {
+        unload_rel_start
+    };
 
     let mut buf = vec![0u8; str_rel_start];
     let mut int_cursor = int_rel_start;
+    let mut unload_cursor = unload_rel_start;
+    let text_rva = ctx.output_sections.iter().find(|o| o.name == b".text").map_or(0, |o| o.rva);
+    let mut thunk_cursor_rva = text_rva + ctx.delay.text_off;
 
     for (dll_idx, dll) in ctx.delay.dlls.iter_mut().enumerate() {
         let desc_rva = rdata_rva + base_off + (dll_idx * size_of::<DelayLoadDescriptor>()) as u32;
         dll.desc_rva = desc_rva;
         let dll_int_rva = rdata_rva + base_off + int_cursor as u32;
         dll.int_off = base_off + int_cursor as u32;
+        let dll_unload_rva = if ctx.args.delay_unload {
+            rdata_rva + base_off + unload_cursor as u32
+        } else {
+            0
+        };
 
         let dll_name_rva = rdata_rva + base_off + buf.len() as u32;
         buf.extend_from_slice(&dll.dll_name);
@@ -382,8 +395,23 @@ pub fn build_delay_rdata<E: Target>(ctx: &mut Context<E>, rdata_rva: u32, data_r
                 write_ul32(&mut buf[int_cursor..int_cursor + 4], entry_val as u32);
             }
             int_cursor += slot_sz;
+
+            if ctx.args.delay_unload {
+                let thunk_va = ctx.image_base + u64::from(thunk_cursor_rva);
+                if E::IS_64 {
+                    write_ul64(&mut buf[unload_cursor..unload_cursor + 8], thunk_va);
+                } else {
+                    write_ul32(&mut buf[unload_cursor..unload_cursor + 4], thunk_va as u32);
+                }
+                unload_cursor += slot_sz;
+            }
+            thunk_cursor_rva += E::DELAY_THUNK_SIZE;
         }
         int_cursor += slot_sz; // Null terminator for Delay INT
+        if ctx.args.delay_unload {
+            unload_cursor += slot_sz; // Null terminator for Unload IAT
+        }
+        thunk_cursor_rva += E::DELAY_TAIL_MERGE_SIZE;
 
         let desc = DelayLoadDescriptor {
             attributes: U32::new(1), // RVA-based (dlattrRva)
@@ -392,7 +420,7 @@ pub fn build_delay_rdata<E: Target>(ctx: &mut Context<E>, rdata_rva: u32, data_r
             import_address_table_rva: U32::new(data_rva + dll.iat_off),
             import_name_table_rva: U32::new(dll_int_rva),
             bound_delay_import_table_rva: U32::new(0),
-            unload_delay_import_table_rva: U32::new(0),
+            unload_delay_import_table_rva: U32::new(dll_unload_rva),
             time_date_stamp: U32::new(0),
         };
         let d_off = dll_idx * size_of::<DelayLoadDescriptor>();

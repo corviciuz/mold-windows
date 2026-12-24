@@ -283,6 +283,15 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         );
     }
 
+    let has_local_imports = !ctx.local_imports.is_empty();
+    if has_local_imports {
+        ensure_osec(
+            b".rdata",
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            &mut osecs,
+        );
+    }
+
     // Check if any COMMON symbols exist and reserve them in `.data` (bss tail).
     let mut common_syms: Vec<u32> = Vec::new();
     for (id, sym) in ctx.symbols.syms.iter().enumerate() {
@@ -408,7 +417,7 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
         o.thunk_size > 0
             || (o.name == b".text" && has_delay)
             || (o.name == b".data" && (!common_syms.is_empty() || has_delay))
-            || (o.name == b".rdata" && (need_mingw_rdata || has_delay || has_guard_tables || has_debug_dir))
+            || (o.name == b".rdata" && (need_mingw_rdata || has_delay || has_guard_tables || has_debug_dir || has_local_imports))
             || o.members
                 .iter()
                 .any(|&(oi, si)| {
@@ -640,6 +649,14 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
             init_off += u64::from(ctx.delay.rdata_size);
         }
 
+        if osec.name == b".rdata" && has_local_imports {
+            has_init = true;
+            let slot_sz = if E::IS_64 { 8u64 } else { 4u64 };
+            init_off = align_to(init_off, slot_sz);
+            ctx.local_imports_rdata_off = init_off as u32;
+            init_off += (ctx.local_imports.len() as u64) * slot_sz;
+        }
+
         if osec.name == b".rdata" && has_guard_tables {
             has_init = true;
             init_off = align_to(init_off, 4);
@@ -824,23 +841,54 @@ pub fn layout_sections<E: Target>(ctx: &mut Context<E>) {
             }
         }
 
+        if !ctx.local_imports.is_empty() {
+            let rdata_rva =
+                ctx.output_sections.iter().find(|o| o.name == b".rdata").map_or(0, |o| o.rva);
+            let rel_ty = if E::IS_64 { IMAGE_REL_BASED_DIR64 } else { IMAGE_REL_BASED_HIGHLOW };
+            let slot_sz = if E::IS_64 { 8u32 } else { 4u32 };
+            for (i, &(_, target_id)) in ctx.local_imports.iter().enumerate() {
+                let resolved = ctx.symbols.resolve_alias(target_id);
+                if !ctx.symbols.syms[resolved as usize].is_abs() {
+                    reloc_entries.push((
+                        rdata_rva + ctx.local_imports_rdata_off + (i as u32) * slot_sz,
+                        rel_ty,
+                    ));
+                }
+            }
+        }
+
         if !ctx.delay.dlls.is_empty() {
             let data_rva =
                 ctx.output_sections.iter().find(|o| o.name == b".data").map_or(0, |o| o.rva);
+            let rdata_rva =
+                ctx.output_sections.iter().find(|o| o.name == b".rdata").map_or(0, |o| o.rva);
             let text_rva =
                 ctx.output_sections.iter().find(|o| o.name == b".text").map_or(0, |o| o.rva);
             let slot_sz = if E::IS_64 { 8u32 } else { 4u32 };
             let iat_rel_ty =
                 if E::IS_64 { IMAGE_REL_BASED_DIR64 } else { IMAGE_REL_BASED_HIGHLOW };
+            let desc_tbl_sz = (ctx.delay.dlls.len() + 1) * size_of::<DelayLoadDescriptor>();
+            let total_int_entries: usize =
+                ctx.delay.dlls.iter().map(|d| d.import_indices.len() + 1).sum();
+            let mut unload_cursor_rva = rdata_rva
+                + ctx.delay.rdata_off
+                + (desc_tbl_sz + total_int_entries * slot_sz as usize) as u32;
             let mut thunk_cursor_rva = text_rva + ctx.delay.text_off;
             for dll in &ctx.delay.dlls {
                 for k in 0..dll.import_indices.len() {
                     reloc_entries
                         .push((data_rva + dll.iat_off + (k as u32) * slot_sz, iat_rel_ty));
+                    if ctx.args.delay_unload {
+                        reloc_entries.push((unload_cursor_rva, iat_rel_ty));
+                        unload_cursor_rva += slot_sz;
+                    }
                     for &off in E::delay_thunk_relocs(thunk_cursor_rva) {
                         reloc_entries.push((thunk_cursor_rva + off, IMAGE_REL_BASED_HIGHLOW));
                     }
                     thunk_cursor_rva += E::DELAY_THUNK_SIZE;
+                }
+                if ctx.args.delay_unload {
+                    unload_cursor_rva += slot_sz;
                 }
                 for &off in E::delay_tail_merge_relocs(thunk_cursor_rva) {
                     reloc_entries.push((thunk_cursor_rva + off, IMAGE_REL_BASED_HIGHLOW));
@@ -1193,6 +1241,13 @@ fn assign_symbol_rvas<E: Target>(ctx: &mut Context<E>) {
             | SymbolKind::WeakExternal
             | SymbolKind::Alias(_) => {}
         }
+    }
+
+    for (i, &(imp_id, _)) in ctx.local_imports.iter().enumerate() {
+        let sym = &mut ctx.symbols.syms[imp_id as usize];
+        sym.rva = u64::from(rdata_rva + ctx.local_imports_rdata_off + (i as u32) * slot_sz);
+        sym.out_sec_idx = rdata_sec_1based;
+        sym.out_sec_rva = u64::from(rdata_rva);
     }
 }
 
@@ -1849,6 +1904,25 @@ pub fn write_output<E: Target>(ctx: &Context<E>) {
                 let off = ctx.debug.dir_off as usize;
                 sec_buf[off..off + ctx.debug.bytes.len()]
                     .copy_from_slice(&ctx.debug.bytes);
+            }
+            if !ctx.local_imports.is_empty() {
+                let slot_sz = if E::IS_64 { 8usize } else { 4usize };
+                let base_off = ctx.local_imports_rdata_off as usize;
+                for (i, &(_, target_id)) in ctx.local_imports.iter().enumerate() {
+                    let resolved = ctx.symbols.resolve_alias(target_id);
+                    let tsym = &ctx.symbols.syms[resolved as usize];
+                    let target_va = if tsym.is_abs() {
+                        tsym.rva
+                    } else {
+                        ctx.image_base + tsym.rva
+                    };
+                    let off = base_off + i * slot_sz;
+                    if E::IS_64 {
+                        sec_buf[off..off + 8].copy_from_slice(&target_va.to_le_bytes());
+                    } else {
+                        sec_buf[off..off + 4].copy_from_slice(&(target_va as u32).to_le_bytes());
+                    }
+                }
             }
         }
 

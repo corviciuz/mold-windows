@@ -57,7 +57,13 @@ fn target_section<E: Target>(
     match target {
         RelocTarget::Section { sec_idx, .. } => Some((src_obj, sec_idx)),
         RelocTarget::Global(gid) => {
-            let resolved = ctx.symbols.resolve_alias(gid);
+            let mut resolved = ctx.symbols.resolve_alias(gid);
+            if ctx.symbols.syms[resolved as usize].kind == SymbolKind::DefinedSynthetic
+                && let Some(&(_, target_id)) =
+                    ctx.local_imports.iter().find(|&&(imp_id, _)| imp_id == resolved)
+            {
+                resolved = ctx.symbols.resolve_alias(target_id);
+            }
             let sym = &ctx.symbols.syms[resolved as usize];
             if sym.kind == SymbolKind::DefinedSection
                 && let Some(FileId::Obj(oi)) = sym.file
