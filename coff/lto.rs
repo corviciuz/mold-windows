@@ -590,7 +590,8 @@ pub fn compile_lto_modules<E: Target>(
         .lto_plugin
         .unwrap_or_else(|| load_plugin(ctx.args.lto_library.as_deref()));
 
-    let all_thin = ctx.lto_modules.iter().all(|m| m.is_thin);
+    let n_thin = ctx.lto_modules.iter().filter(|m| m.is_thin).count();
+    let n_full = ctx.lto_modules.len() - n_thin;
     let mllvm: Vec<CString> = ctx
         .args
         .mllvm
@@ -599,7 +600,7 @@ pub fn compile_lto_modules<E: Target>(
         .collect();
     let mllvm_ptrs: Vec<*const c_char> = mllvm.iter().map(|s| s.as_ptr()).collect();
 
-    if all_thin {
+    if n_full == 0 {
         let policy = ctx.args.lto_cache_policy.as_deref().map(|p| {
             parse_cache_policy(p)
                 .unwrap_or_else(|e| fatal!("invalid ThinLTO cache policy '{p}': {e}"))
@@ -620,71 +621,7 @@ pub fn compile_lto_modules<E: Target>(
             return cached;
         }
 
-        if !mllvm_ptrs.is_empty()
-            && let Some(set_dbg) = plugin.thinlto_debug_options
-        {
-            unsafe { set_dbg(mllvm_ptrs.as_ptr(), mllvm_ptrs.len() as c_int) };
-        }
-        let cg = unsafe { (plugin.thinlto_create_codegen)() };
-        if cg.is_null() {
-            fatal!("thinlto_create_codegen failed: {}", plugin.error_message());
-        }
-        if let (Some(cpu), Some(set_cpu)) = (&ctx.args.lto_cpu, plugin.thinlto_codegen_set_cpu)
-            && let Ok(c_cpu) = CString::new(cpu.as_str())
-        {
-            unsafe { set_cpu(cg, c_cpu.as_ptr()) };
-        }
-
-        for &name in preserve {
-            unsafe {
-                (plugin.thinlto_codegen_add_must_preserve_symbol)(
-                    cg,
-                    name.as_ptr().cast(),
-                    name.len() as c_int,
-                );
-            }
-        }
-        for &name in cross_refs {
-            unsafe {
-                (plugin.thinlto_codegen_add_cross_referenced_symbol)(
-                    cg,
-                    name.as_ptr().cast(),
-                    name.len() as c_int,
-                );
-            }
-        }
-        for (idx, m) in ctx.lto_modules.iter().enumerate() {
-            let unique_id = format!("{}#{idx}", m.name.display());
-            let c_id = CString::new(unique_id).unwrap_or_default();
-            unsafe {
-                (plugin.thinlto_codegen_add_module)(
-                    cg,
-                    c_id.as_ptr(),
-                    m.data.as_ptr().cast(),
-                    m.data.len() as c_int,
-                );
-            }
-        }
-
-        unsafe { (plugin.thinlto_codegen_process)(cg) };
-        let count = unsafe { (plugin.thinlto_module_get_num_objects)(cg) };
-        let mut out = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let buf = unsafe { (plugin.thinlto_module_get_object)(cg, i) };
-            if buf.size == 0 || buf.buffer.is_null() {
-                continue;
-            }
-            let slice = unsafe { std::slice::from_raw_parts(buf.buffer.cast::<u8>(), buf.size) };
-            let leaked = leak_bytes(slice.to_vec());
-            let obj_path = ctx
-                .lto_modules
-                .get(i as usize)
-                .map(|m| m.name.with_extension("thinlto.obj"))
-                .unwrap_or_else(|| PathBuf::from(format!("lto-{i}.obj")));
-            out.push((obj_path, leaked));
-        }
-
-        unsafe { (plugin.thinlto_codegen_dispose)(cg) };
+        let out = compile_thin_group(plugin, ctx, &ctx.lto_modules, preserve, cross_refs, &mllvm_ptrs);
         for m in &ctx.lto_modules {
             unsafe { (plugin.module_dispose)(m.handle as *mut c_void) };
         }
@@ -696,7 +633,162 @@ pub fn compile_lto_modules<E: Target>(
         return out;
     }
 
-    // Regular (full) LTO fallback when any module is full bitcode.
+    if n_thin > 0 {
+        // Mixed Full + ThinLTO (matching origin/main:coff/lto.rs:695-755): compile each
+        // group separately so module flags such as EnableSplitLTOUnit never collide.
+        let mut full_weak: crate::fxhash::FxHashSet<&'static [u8]> =
+            crate::fxhash::FxHashSet::default();
+        for m in &ctx.lto_modules {
+            if !m.is_thin {
+                for e in &m.syms {
+                    if e.is_defined && (e.is_weak || e.is_comdat || e.is_common) {
+                        full_weak.insert(e.name);
+                    }
+                }
+            }
+        }
+        let mut full_mods = Vec::with_capacity(n_full);
+        let mut thin_mods = Vec::with_capacity(n_thin);
+        let mut full_roots: Vec<&'static [u8]> = Vec::new();
+        let mut thin_roots: Vec<&'static [u8]> = preserve.to_vec();
+        let mut cross: Vec<&'static [u8]> = cross_refs.to_vec();
+        for m in &ctx.lto_modules {
+            for e in &m.syms {
+                if !e.is_defined || e.is_common {
+                    if m.is_thin {
+                        cross.push(e.name);
+                    } else {
+                        thin_roots.push(e.name);
+                    }
+                } else if m.is_thin
+                    && (e.is_weak || e.is_comdat)
+                    && full_weak.remove(e.name)
+                {
+                    full_roots.push(e.name);
+                    thin_roots.push(e.name);
+                }
+            }
+            if m.is_thin {
+                thin_mods.push(m);
+            } else {
+                full_mods.push(m);
+            }
+        }
+        full_roots.extend_from_slice(preserve);
+        full_roots.extend_from_slice(&cross);
+        let mut out = compile_full_group(plugin, ctx, &full_mods, &full_roots, &mllvm_ptrs);
+        let thin_refs: Vec<&LtoModule> = thin_mods;
+        out.extend(compile_thin_group_refs(plugin, ctx, &thin_refs, &thin_roots, &cross, &mllvm_ptrs));
+        for m in &ctx.lto_modules {
+            unsafe { (plugin.module_dispose)(m.handle as *mut c_void) };
+        }
+        ctx.lto_modules.clear();
+        return out;
+    }
+
+    let full_refs: Vec<&LtoModule> = ctx.lto_modules.iter().collect();
+    let out = compile_full_group(plugin, ctx, &full_refs, preserve, &mllvm_ptrs);
+    for m in &ctx.lto_modules {
+        unsafe { (plugin.module_dispose)(m.handle as *mut c_void) };
+    }
+    ctx.lto_modules.clear();
+    out
+}
+
+fn compile_thin_group<E: Target>(
+    plugin: LtoPlugin,
+    ctx: &Context<E>,
+    modules: &[LtoModule],
+    preserve: &[&'static [u8]],
+    cross_refs: &[&'static [u8]],
+    mllvm_ptrs: &[*const c_char],
+) -> Vec<(PathBuf, &'static [u8])> {
+    let refs: Vec<&LtoModule> = modules.iter().collect();
+    compile_thin_group_refs(plugin, ctx, &refs, preserve, cross_refs, mllvm_ptrs)
+}
+
+fn compile_thin_group_refs<E: Target>(
+    plugin: LtoPlugin,
+    ctx: &Context<E>,
+    modules: &[&LtoModule],
+    preserve: &[&'static [u8]],
+    cross_refs: &[&'static [u8]],
+    mllvm_ptrs: &[*const c_char],
+) -> Vec<(PathBuf, &'static [u8])> {
+    if !mllvm_ptrs.is_empty()
+        && let Some(set_dbg) = plugin.thinlto_debug_options
+    {
+        unsafe { set_dbg(mllvm_ptrs.as_ptr(), mllvm_ptrs.len() as c_int) };
+    }
+    let cg = unsafe { (plugin.thinlto_create_codegen)() };
+    if cg.is_null() {
+        fatal!("thinlto_create_codegen failed: {}", plugin.error_message());
+    }
+    if let (Some(cpu), Some(set_cpu)) = (&ctx.args.lto_cpu, plugin.thinlto_codegen_set_cpu)
+        && let Ok(c_cpu) = CString::new(cpu.as_str())
+    {
+        unsafe { set_cpu(cg, c_cpu.as_ptr()) };
+    }
+
+    for &name in preserve {
+        unsafe {
+            (plugin.thinlto_codegen_add_must_preserve_symbol)(
+                cg,
+                name.as_ptr().cast(),
+                name.len() as c_int,
+            );
+        }
+    }
+    for &name in cross_refs {
+        unsafe {
+            (plugin.thinlto_codegen_add_cross_referenced_symbol)(
+                cg,
+                name.as_ptr().cast(),
+                name.len() as c_int,
+            );
+        }
+    }
+    for (idx, m) in modules.iter().enumerate() {
+        let unique_id = format!("{}#{idx}", m.name.display());
+        let c_id = CString::new(unique_id).unwrap_or_default();
+        unsafe {
+            (plugin.thinlto_codegen_add_module)(
+                cg,
+                c_id.as_ptr(),
+                m.data.as_ptr().cast(),
+                m.data.len() as c_int,
+            );
+        }
+    }
+
+    unsafe { (plugin.thinlto_codegen_process)(cg) };
+    let count = unsafe { (plugin.thinlto_module_get_num_objects)(cg) };
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let buf = unsafe { (plugin.thinlto_module_get_object)(cg, i) };
+        if buf.size == 0 || buf.buffer.is_null() {
+            continue;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(buf.buffer.cast::<u8>(), buf.size) };
+        let leaked = leak_bytes(slice.to_vec());
+        let obj_path = modules
+            .get(i as usize)
+            .map(|m| m.name.with_extension("thinlto.obj"))
+            .unwrap_or_else(|| PathBuf::from(format!("lto-{i}.obj")));
+        out.push((obj_path, leaked));
+    }
+
+    unsafe { (plugin.thinlto_codegen_dispose)(cg) };
+    out
+}
+
+fn compile_full_group<E: Target>(
+    plugin: LtoPlugin,
+    ctx: &Context<E>,
+    modules: &[&LtoModule],
+    preserve: &[&'static [u8]],
+    mllvm_ptrs: &[*const c_char],
+) -> Vec<(PathBuf, &'static [u8])> {
     let cg = unsafe { (plugin.codegen_create)() };
     if cg.is_null() {
         fatal!("lto_codegen_create failed: {}", plugin.error_message());
@@ -711,7 +803,7 @@ pub fn compile_lto_modules<E: Target>(
     {
         unsafe { set_cpu(cg, c_cpu.as_ptr()) };
     }
-    for m in &ctx.lto_modules {
+    for m in modules {
         if unsafe { (plugin.codegen_add_module)(cg, m.handle as *mut c_void) } {
             fatal!("lto_codegen_add_module failed: {}", plugin.error_message());
         }
@@ -733,11 +825,6 @@ pub fn compile_lto_modules<E: Target>(
     let leaked = leak_bytes(slice.to_vec());
 
     unsafe { (plugin.codegen_dispose)(cg) };
-    for m in &ctx.lto_modules {
-        unsafe { (plugin.module_dispose)(m.handle as *mut c_void) };
-    }
-    ctx.lto_modules.clear();
-
     vec![(PathBuf::from("lto-merged.obj"), leaked)]
 }
 

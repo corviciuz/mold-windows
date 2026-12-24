@@ -1020,8 +1020,20 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
                             let is_import_member = match &parsed_member {
                                 ParsedInput::Import(_) => true,
                                 ParsedInput::Obj(obj) => {
-                                    !obj.sections.is_empty()
-                                        && obj.sections.iter().all(|s| s.base_name == b".idata")
+                                    let is_table_sym = obj.ext_symbols.iter().any(|s| {
+                                        s.sec_num > 0
+                                            && (s.name.starts_with(b"__IMPORT_DESCRIPTOR_")
+                                                || s.name == b"__NULL_IMPORT_DESCRIPTOR"
+                                                || (s.name.starts_with(b"\x7f")
+                                                    && s.name.ends_with(b"_NULL_THUNK_DATA")))
+                                    });
+                                    is_table_sym
+                                        || (!obj.sections.is_empty()
+                                            && obj.sections.iter().all(|s| {
+                                                s.base_name == b".idata"
+                                                    || s.name == b".drectve"
+                                                    || s.name == b".debug$S"
+                                            }))
                                 }
                                 _ => false,
                             };

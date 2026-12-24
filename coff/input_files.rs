@@ -58,6 +58,15 @@ pub fn identify_file(data: &[u8]) -> FileKind {
     if data.len() >= size_of::<CoffFileHeader>() {
         return FileKind::CoffObj;
     }
+    if data.len() >= 2 {
+        let machine = u16::from_le_bytes([data[0], data[1]]);
+        if matches!(
+            machine,
+            IMAGE_FILE_MACHINE_AMD64 | IMAGE_FILE_MACHINE_I386 | IMAGE_FILE_MACHINE_ARM64
+        ) {
+            return FileKind::CoffObj;
+        }
+    }
     FileKind::Unknown
 }
 

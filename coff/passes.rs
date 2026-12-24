@@ -2299,6 +2299,19 @@ pub fn show_stats<E: Target>(ctx: &Context<E>) {
             }
         }
     }
+    for ar in &ctx.archives {
+        for (off, _) in ar.member_offsets() {
+            if ar.loaded_offsets.contains(&off) {
+                continue;
+            }
+            if let Some((_, mdata)) = ar.read_member(off)
+                && crate::input_files::identify_file(mdata) == crate::input_files::FileKind::CoffObj
+                && mdata.len() >= 4
+            {
+                input_sections += u16::from_le_bytes([mdata[2], mdata[3]]) as i64;
+            }
+        }
+    }
     let selected_files = ctx.objs.len() as i64 + ctx.imports.len() as i64;
     mold_common::perf::Counter::print([
         ("total_input_bytes", total_input_bytes),
