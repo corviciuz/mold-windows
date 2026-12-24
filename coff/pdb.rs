@@ -240,7 +240,7 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
     }
 
     // 3. Rewrite all active module `.debug$S` streams in parallel
-    let rewritten_mods: Vec<RewrittenModule> = active_objs
+    let mut rewritten_mods: Vec<RewrittenModule> = active_objs
         .par_iter()
         .enumerate()
         .map(|(mod_idx, &obj_idx)| {
@@ -255,6 +255,7 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
             )
         })
         .collect();
+    deduplicate_globals(&mut rewritten_mods);
 
     // 4. Collect `* Linker *` module stream + section headers + section contributions + section map
     let linker_mod_stream = build_linker_module_stream(ctx, &pdb_display);
@@ -646,7 +647,7 @@ struct GlobalProcRef {
     is_global: bool,
     ib_sym: u32,
     imod: u16,
-    name: Vec<u8>,
+    name: &'static [u8],
 }
 
 struct RewrittenModule {
@@ -656,6 +657,37 @@ struct RewrittenModule {
     proc_refs: Vec<GlobalProcRef>,
     /// Live `S_GDATA32` / `S_GTHREAD32` / `S_CONSTANT` / `S_UDT` raw symbol records to publish in GSI
     global_syms: Vec<(Vec<u8>, Vec<u8>)>, // (name, record_bytes)
+}
+
+#[inline]
+fn is_dedupable_global(rec: &[u8]) -> bool {
+    rec.len() >= 4 && matches!(read_ul16(&rec[2..4]), S_UDT | S_CONSTANT)
+}
+
+// Compare full remapped records: the same name can denote different types or values.
+fn deduplicate_globals_batch(mods: &mut [RewrittenModule]) {
+    let mut seen: FxHashSet<Box<[u8]>> = FxHashSet::default();
+    for m in mods {
+        m.global_syms.retain(|(_, rec)| {
+            if !is_dedupable_global(rec) {
+                return true;
+            }
+            if seen.contains(rec.as_slice()) {
+                return false;
+            }
+            seen.insert(rec.as_slice().into());
+            true
+        });
+    }
+}
+
+fn deduplicate_globals(mods: &mut [RewrittenModule]) {
+    const MODULES_PER_BATCH: usize = 1024;
+    if mods.len() > MODULES_PER_BATCH {
+        mods.par_chunks_mut(MODULES_PER_BATCH)
+            .for_each(deduplicate_globals_batch);
+    }
+    deduplicate_globals_batch(mods);
 }
 
 #[derive(Clone, Copy)]
@@ -871,7 +903,7 @@ fn rewrite_sym_subsection<E: Target>(
     obj: &ObjectFile,
     merged: &MergedTypes,
     imod: u16,
-    body: &[u8],
+    body: &'static [u8],
     sec_base: u32,
     relocs: &[CoffReloc],
     file_off_map: &FxHashMap<(usize, u32), u32>,
@@ -991,7 +1023,7 @@ fn rewrite_sym_subsection<E: Target>(
                     write_ul32(&mut rec_buf[28..32], proc_tpi);
                 }
                 if rec_buf.len() >= 40 {
-                    let pname = cstr_at(&rec_buf, 39).to_vec();
+                    let pname = cstr_at(rec, 39);
                     proc_refs.push(GlobalProcRef {
                         is_global: raw_kind == S_GPROC32_ID,
                         ib_sym: out_rec_off,
@@ -1007,7 +1039,7 @@ fn rewrite_sym_subsection<E: Target>(
                     write_ul32(&mut rec_buf[28..32], new_ti);
                 }
                 if rec_buf.len() >= 40 {
-                    let pname = cstr_at(&rec_buf, 39).to_vec();
+                    let pname = cstr_at(rec, 39);
                     proc_refs.push(GlobalProcRef {
                         is_global: raw_kind == S_GPROC32,
                         ib_sym: out_rec_off,
@@ -1336,7 +1368,11 @@ fn build_globals_and_publics<E: Target>(
     mods: &[RewrittenModule],
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
     let mut sym_recs = Vec::with_capacity(mods.len() * 1024 + ctx.symbols.syms.len() * 48);
-    let mut global_entries: Vec<(&[u8], u32)> = Vec::new();
+    let mut global_entries: Vec<(&[u8], u32)> = Vec::with_capacity(
+        mods.iter()
+            .map(|m| m.proc_refs.len() + m.global_syms.len())
+            .sum(),
+    );
     let mut public_entries: Vec<(&[u8], u32, u16, u32)> = Vec::with_capacity(ctx.symbols.syms.len());
 
     // 1. Publics (`S_PUB32`) for all defined live symbols
@@ -1403,10 +1439,10 @@ fn build_globals_and_publics<E: Target>(
                 b.extend_from_slice(&0u32.to_le_bytes()); // sumName
                 b.extend_from_slice(&pref.ib_sym.to_le_bytes());
                 b.extend_from_slice(&pref.imod.to_le_bytes());
-                b.extend_from_slice(&pref.name);
+                b.extend_from_slice(pref.name);
                 b.push(0);
             });
-            global_entries.push((pref.name.as_slice(), rec_off));
+            global_entries.push((pref.name, rec_off));
         }
         for (name, rec_bytes) in &m.global_syms {
             let rec_off = sym_recs.len() as u32;
@@ -2171,5 +2207,39 @@ mod tests {
         let mut ctx2 = Context::<X86_64>::new(ParsedArgs::default());
         ctx2.objs = vec![mk_obj("tmp2/symbols.o", Vec::new())];
         assert_eq!(compute_pdb_guid(&ctx1), compute_pdb_guid(&ctx2));
+    }
+
+    #[test]
+    fn deduplicates_udts_across_batches() {
+        let mk_udt = |ti: u32, name: &[u8]| {
+            let mut rec = Vec::new();
+            push_sym_rec(&mut rec, S_UDT, |b| {
+                b.extend_from_slice(&ti.to_le_bytes());
+                b.extend_from_slice(name);
+                b.push(0);
+            });
+            (name.to_vec(), rec)
+        };
+        let mk_mod = |syms: Vec<(Vec<u8>, Vec<u8>)>| RewrittenModule {
+            bytes: Vec::new(),
+            sym_bytes_len: 0,
+            c13_bytes_len: 0,
+            proc_refs: Vec::new(),
+            global_syms: syms,
+        };
+        let mut mods = Vec::with_capacity(1025);
+        mods.push(mk_mod(vec![
+            mk_udt(0x74, b"foo"),
+            mk_udt(0x75, b"foo"),
+            mk_udt(0x74, b"foo"),
+        ]));
+        mods.resize_with(1024, || mk_mod(Vec::new()));
+        mods.push(mk_mod(vec![mk_udt(0x74, b"foo"), mk_udt(0x75, b"foo")]));
+
+        deduplicate_globals(&mut mods);
+        assert_eq!(mods[0].global_syms.len(), 2);
+        assert_eq!(read_ul32(&mods[0].global_syms[0].1[4..8]), 0x74);
+        assert_eq!(read_ul32(&mods[0].global_syms[1].1[4..8]), 0x75);
+        assert!(mods[1024].global_syms.is_empty());
     }
 }

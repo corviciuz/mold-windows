@@ -731,9 +731,15 @@ fn prescan_debug_t(debug_t: &'static [u8], debug_h: &'static [u8]) -> PreObjKind
         }
     }
 
-    let approx = (records.len() / 32).max(16);
-    let mut out = Vec::with_capacity(approx);
-    let mut prev_hashes: Vec<(u64, u64, bool)> = Vec::with_capacity(approx);
+    let mut count = 0usize;
+    let mut scan = records;
+    while let Some((_, rest)) = next_cv_record(scan) {
+        count += 1;
+        scan = rest;
+    }
+
+    let mut out = Vec::with_capacity(count);
+    let mut prev_hashes: Vec<(u64, u64, bool)> = Vec::with_capacity(count);
     let mut stream = records;
     let mut rec_idx = 0usize;
     while let Some((rec, rest)) = next_cv_record(stream) {

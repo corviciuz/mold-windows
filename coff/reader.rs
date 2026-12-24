@@ -1860,6 +1860,7 @@ pub fn read_and_resolve<E: Target>(ctx: &mut Context<E>) {
     finalize_delay_loads(ctx);
     finalize_resources(ctx);
     finalize_guard_cf(ctx);
+    ctx.symbols.syms.shrink_to_fit();
 }
 
 fn finalize_resources<E: Target>(ctx: &mut Context<E>) {
