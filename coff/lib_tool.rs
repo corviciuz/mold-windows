@@ -832,4 +832,129 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn indexes_only_alias_weak_externals_and_supports_long_names_and_empty_archive() {
+        let dir = std::env::temp_dir().join(format!("mold-lib-extra-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build COFF object with:
+        //  sym 0: `target_fn` (strong external in .text)
+        //  sym 1+2: `w_alias` (SEARCH_ALIAS -> sym 0)
+        //  sym 3+4: `w_nolib` (SEARCH_NOLIBRARY -> sym 0)
+        //  sym 5+6: `w_lib`   (SEARCH_LIBRARY -> sym 0)
+        let mut obj = Vec::new();
+        obj.extend_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        obj.extend_from_slice(&1u16.to_le_bytes()); // num_sections
+        obj.extend_from_slice(&0u32.to_le_bytes());
+        let symtab_off = 20u32 + 40u32 + 1u32;
+        obj.extend_from_slice(&symtab_off.to_le_bytes());
+        obj.extend_from_slice(&7u32.to_le_bytes()); // num_symbols
+        obj.extend_from_slice(&0u16.to_le_bytes());
+        obj.extend_from_slice(&0u16.to_le_bytes());
+        let mut shdr = [0u8; 40];
+        shdr[..5].copy_from_slice(b".text");
+        shdr[16..20].copy_from_slice(&1u32.to_le_bytes());
+        shdr[20..24].copy_from_slice(&60u32.to_le_bytes());
+        obj.extend_from_slice(&shdr);
+        obj.push(0xC3);
+
+        let mut strtab = vec![0u8; 4];
+        let mut add_str = |s: &[u8]| -> u32 {
+            let off = strtab.len() as u32;
+            strtab.extend_from_slice(s);
+            strtab.push(0);
+            off
+        };
+        let push_sym = |out: &mut Vec<u8>, name_off: u32, sec: u16, class: u8, naux: u8| {
+            let mut r = [0u8; 18];
+            r[4..8].copy_from_slice(&name_off.to_le_bytes());
+            r[12..14].copy_from_slice(&sec.to_le_bytes());
+            r[16] = class;
+            r[17] = naux;
+            out.extend_from_slice(&r);
+        };
+        let push_weak_aux = |out: &mut Vec<u8>, tag_idx: u32, chars: u32| {
+            let mut r = [0u8; 18];
+            r[0..4].copy_from_slice(&tag_idx.to_le_bytes());
+            r[4..8].copy_from_slice(&chars.to_le_bytes());
+            out.extend_from_slice(&r);
+        };
+        let n_target = add_str(b"target_fn");
+        let n_alias = add_str(b"w_alias");
+        let n_nolib = add_str(b"w_nolib");
+        let n_lib = add_str(b"w_lib");
+        push_sym(&mut obj, n_target, 1, IMAGE_SYM_CLASS_EXTERNAL, 0);
+        push_sym(&mut obj, n_alias, 0, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1);
+        push_weak_aux(&mut obj, 0, IMAGE_WEAK_EXTERN_SEARCH_ALIAS);
+        push_sym(&mut obj, n_nolib, 0, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1);
+        push_weak_aux(&mut obj, 0, IMAGE_WEAK_EXTERN_SEARCH_NOLIBRARY);
+        push_sym(&mut obj, n_lib, 0, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1);
+        push_weak_aux(&mut obj, 0, IMAGE_WEAK_EXTERN_SEARCH_LIBRARY);
+        let st_len = strtab.len() as u32;
+        strtab[..4].copy_from_slice(&st_len.to_le_bytes());
+        obj.extend_from_slice(&strtab);
+
+        let long_obj = dir.join("very_long_archive_member_name_test.obj");
+        std::fs::write(&long_obj, &obj).unwrap();
+
+        let lib_path = dir.join("weak_idx.lib");
+        let argv: Vec<Cow<'static, OsStr>> = vec![
+            Cow::Owned("mold-lib".into()),
+            Cow::Owned(format!("/out:{}", lib_path.display()).into()),
+            Cow::Owned(long_obj.clone().into_os_string()),
+        ];
+        run(&argv);
+        let mf = MappedFile::must_open(&lib_path);
+        let ar = ArchiveFile::parse(mf);
+        assert!(ar.lookup(b"target_fn").is_some());
+        assert!(ar.lookup(b"w_alias").is_some());
+        assert!(ar.lookup(b"w_nolib").is_none());
+        assert!(ar.lookup(b"w_lib").is_none());
+        let members = ar.member_offsets();
+        assert_eq!(members.len(), 1);
+        assert!(members[0].1.ends_with(b"very_long_archive_member_name_test.obj"));
+
+        // Empty archive via /llvmlibempty
+        let empty_lib = dir.join("empty.lib");
+        let argv_empty: Vec<Cow<'static, OsStr>> = vec![
+            Cow::Owned("mold-lib".into()),
+            Cow::Owned("/llvmlibempty".into()),
+            Cow::Owned(format!("/out:{}", empty_lib.display()).into()),
+        ];
+        run(&argv_empty);
+        let empty_mf = MappedFile::must_open(&empty_lib);
+        assert!(empty_mf.data().starts_with(AR_MAGIC));
+        let empty_ar = ArchiveFile::parse(empty_mf);
+        assert!(empty_ar.member_offsets().is_empty());
+
+        // /lib /def: keeps /out: .lib path separate from LIBRARY .dll name + descriptor members
+        let def_path = dir.join("prov.def");
+        std::fs::write(&def_path, "LIBRARY actual_runtime.dll\nEXPORTS\n  api_call\n").unwrap();
+        let renamed_lib = dir.join("client_name.lib");
+        for (mach, expected_sym) in [
+            ("x64", b"__IMPORT_DESCRIPTOR_actual_runtime".as_slice()),
+            ("x86", b"__IMPORT_DESCRIPTOR_actual_runtime".as_slice()),
+            ("arm64", b"__IMPORT_DESCRIPTOR_actual_runtime".as_slice()),
+        ] {
+            let argv_def: Vec<Cow<'static, OsStr>> = vec![
+                Cow::Owned("mold-lib".into()),
+                Cow::Owned(format!("/machine:{mach}").into()),
+                Cow::Owned(format!("/def:{}", def_path.display()).into()),
+                Cow::Owned(format!("/out:{}", renamed_lib.display()).into()),
+            ];
+            run(&argv_def);
+            let imp_mf = MappedFile::must_open(&renamed_lib);
+            let imp_ar = ArchiveFile::parse(imp_mf);
+            assert!(imp_ar.lookup(expected_sym).is_some(), "missing descriptor for {mach}");
+            assert!(imp_ar.lookup(b"__NULL_IMPORT_DESCRIPTOR").is_some());
+            assert!(imp_ar.lookup(b"\x7factual_runtime_NULL_THUNK_DATA").is_some());
+            let off = imp_ar.lookup(expected_sym).unwrap();
+            let (_, body) = imp_ar.read_member(off).unwrap();
+            assert!(body.windows(18).any(|w| w == b"actual_runtime.dll"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
