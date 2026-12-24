@@ -2208,6 +2208,75 @@ fn is_discardable_debug_sec(sec: &crate::input_files::InputSection) -> bool {
     (sec.characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0 && sec.name.starts_with(b".debug_")
 }
 
+/// Writes a linker map file enabled by `/MAP[:<path>]`.
+pub fn write_map<E: Target>(ctx: &Context<E>) {
+    use std::io::{BufWriter, Write};
+    let Some(raw) = &ctx.args.map else { return };
+    let out_path = ctx.resolved_output_path();
+    let map_path = if raw.as_os_str().is_empty() {
+        out_path.with_extension("map")
+    } else {
+        raw.clone()
+    };
+    let file = match std::fs::File::create(&map_path) {
+        Ok(f) => f,
+        Err(e) => fatal!("cannot create map file {}: {e}", map_path.display()),
+    };
+    let mut out = BufWriter::new(file);
+    let _ = writeln!(
+        out,
+        " {}\n\n Preferred load address is {:016x}\n",
+        out_path.display(),
+        ctx.image_base
+    );
+    let _ = writeln!(out, " Start         Length     Name                   Class");
+    for (i, sec) in ctx.output_sections.iter().enumerate() {
+        let class = if sec.characteristics & IMAGE_SCN_CNT_CODE != 0 { "CODE" } else { "DATA" };
+        let _ = writeln!(
+            out,
+            " {:04x}:00000000 {:08x}H {:22} {class}",
+            i + 1,
+            sec.vsize,
+            String::from_utf8_lossy(&sec.name)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "\n  Address         Publics by Value              Rva+Base             Lib:Object\n"
+    );
+    let mut syms: Vec<(u64, &[u8], u16, u64, String)> = ctx
+        .symbols
+        .syms
+        .iter()
+        .filter_map(|s| {
+            if !s.is_defined() || s.out_sec_idx == 0 {
+                return None;
+            }
+            let file_label = match s.file? {
+                FileId::Obj(i) => ctx.objs[i as usize].name.display().to_string(),
+                FileId::Import(i) => String::from_utf8_lossy(ctx.imports[i as usize].dll_name).into_owned(),
+                FileId::Lto(_) => "<lto>".to_owned(),
+                FileId::Internal => "<internal>".to_owned(),
+            };
+            let sec_off = s.rva.saturating_sub(s.out_sec_rva);
+            Some((s.rva, s.name, s.out_sec_idx, sec_off, file_label))
+        })
+        .collect();
+    syms.sort_unstable_by_key(|v| (v.0, v.1));
+    for (rva, name, sec_idx, sec_off, file_label) in syms {
+        let _ = writeln!(
+            out,
+            " {:04x}:{:08x}       {:26} {:016x}     {}",
+            sec_idx,
+            sec_off,
+            String::from_utf8_lossy(name),
+            ctx.image_base + rva,
+            file_label
+        );
+    }
+    let _ = out.flush();
+}
+
 /// Prints linker statistics enabled by `/stats`, matching `origin/main` keys.
 pub fn show_stats<E: Target>(ctx: &Context<E>) {
     let mut total_input_bytes = 0i64;

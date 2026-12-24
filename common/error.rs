@@ -120,6 +120,10 @@ pub fn strerror(err: &io::Error) -> String {
     err.to_string()
 }
 
+pub fn has_error() -> bool {
+    HAS_ERROR.load(Ordering::Relaxed)
+}
+
 /// Exits with a failure status if any error has been reported.
 pub fn checkpoint() {
     if HAS_ERROR.load(Ordering::Relaxed) {

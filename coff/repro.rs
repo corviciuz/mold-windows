@@ -11,7 +11,7 @@ use mold_common::path::clean_path;
 use mold_common::response_file::append_argument;
 use mold_common::tar::TarWriter;
 
-use crate::cmdline::{ParsedArgs, VERSION_BANNER, find_library};
+use crate::cmdline::{ParsedArgs, find_library};
 
 static CAPTURE: OnceLock<Mutex<BTreeMap<PathBuf, Vec<u8>>>> = OnceLock::new();
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
@@ -82,6 +82,93 @@ pub fn record_file(path: &Path) {
 fn relative_archive_path(path: &Path) -> Option<PathBuf> {
     let abs = std::path::absolute(path).ok()?;
     archive_path(Path::new("files"), &abs)
+}
+
+pub fn write_lib_repro_tar(
+    argv: &[Cow<'static, OsStr>],
+    output: &Path,
+    def_file: Option<&Path>,
+    inputs: &[PathBuf],
+    lib_paths: &[PathBuf],
+) {
+    let mut tar_p = output.as_os_str().to_owned();
+    tar_p.push(".repro.tar");
+    let tar_path = PathBuf::from(tar_p);
+    let base = tar_path.file_stem().unwrap_or_else(|| OsStr::new("repro"));
+    let mut tar = TarWriter::open(&tar_path, base)
+        .unwrap_or_else(|e| fatal!("cannot open {}: {e}", tar_path.display()));
+
+    let mut rsp = b"/lldignoreenv\n--repro-root=files\n".to_vec();
+    for dir in std::iter::once(Path::new(".")).chain(lib_paths.iter().map(PathBuf::as_path)) {
+        if let Some(rel) = relative_archive_path(dir) {
+            push_path_arg(&mut rsp, b"/libpath:", &rel);
+        }
+    }
+    let out_name = output.file_name().unwrap_or_else(|| OsStr::new("a.lib"));
+    push_path_arg(&mut rsp, b"/out:", Path::new(out_name));
+
+    let mut recorded: HashSet<PathBuf> = HashSet::new();
+    let mut append_file = |path: &Path| {
+        if let Some(rel) = relative_archive_path(path)
+            && recorded.insert(rel.clone())
+            && let Ok(bytes) = std::fs::read(path)
+        {
+            let _ = tar.append(&rel, &bytes);
+        }
+    };
+    if let Some(def) = def_file {
+        append_file(def);
+    }
+    for inp in inputs {
+        let resolved = find_library(&inp.to_string_lossy(), lib_paths)
+            .unwrap_or_else(|| inp.clone());
+        append_file(&resolved);
+    }
+
+    for arg in argv.iter().skip(1) {
+        let s = arg.to_string_lossy();
+        let trimmed = s
+            .strip_prefix('/')
+            .or_else(|| s.strip_prefix("--"))
+            .or_else(|| s.strip_prefix('-'));
+        if let Some(rest) = trimmed {
+            let (key, val) = match rest.find([':', '=']) {
+                Some(i) => (&rest[..i], Some(&rest[i + 1..])),
+                None => (rest, None),
+            };
+            let k = key.to_ascii_lowercase();
+            match k.as_str() {
+                "repro" | "repro-root" | "libpath" | "lldignoreenv" | "out" => continue,
+                "def" => {
+                    if let Some(v) = val
+                        && let Some(rel) = relative_archive_path(Path::new(v))
+                    {
+                        let pfx = format!("/{key}:");
+                        push_path_arg(&mut rsp, pfx.as_bytes(), &rel);
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            append_argument(&mut rsp, arg.as_encoded_bytes());
+        } else {
+            let resolved = find_library(&s, lib_paths).unwrap_or_else(|| PathBuf::from(arg));
+            if let Some(rel) = relative_archive_path(&resolved) {
+                push_path_arg(&mut rsp, b"", &rel);
+            } else {
+                append_argument(&mut rsp, arg.as_encoded_bytes());
+            }
+        }
+    }
+
+    let ver = match mold_common::GIT_HASH {
+        Some(hash) => format!("mold {} ({hash})\n", env!("CARGO_PKG_VERSION")),
+        None => format!("mold {}\n", env!("CARGO_PKG_VERSION")),
+    };
+    tar.append(Path::new("response.txt"), &rsp)
+        .unwrap_or_else(|e| fatal!("{}: {e}", tar_path.display()));
+    tar.append(Path::new("version.txt"), ver.as_bytes())
+        .unwrap_or_else(|e| fatal!("{}: {e}", tar_path.display()));
 }
 
 fn archive_path(root: &Path, path: &Path) -> Option<PathBuf> {
@@ -168,7 +255,7 @@ fn build_response(args: &ParsedArgs, raw_argv: &[Cow<'static, OsStr>], output: &
                         continue;
                     }
                 }
-                "pdb" | "implib" | "manifestfile" | "pdbstripped" => {
+                "pdb" | "implib" | "manifestfile" | "pdbstripped" | "map" => {
                     if let Some(v) = val {
                         let pfx = format!("/{key}:");
                         let fname = Path::new(v).file_name().unwrap_or_default();
@@ -214,18 +301,30 @@ pub fn write_repro_tar(
         .unwrap_or_else(|e| fatal!("cannot open {}: {e}", tar_path.display()));
 
     let rsp = build_response(args, raw_argv, output);
-    let ver = format!("{}\n", *VERSION_BANNER);
+    let ver = match mold_common::GIT_HASH {
+        Some(hash) => format!("mold {} ({hash})\n", env!("CARGO_PKG_VERSION")),
+        None => format!("mold {}\n", env!("CARGO_PKG_VERSION")),
+    };
     tar.append(Path::new("response.txt"), &rsp)
         .unwrap_or_else(|e| fatal!("{}: {e}", tar_path.display()));
     tar.append(Path::new("version.txt"), ver.as_bytes())
         .unwrap_or_else(|e| fatal!("{}: {e}", tar_path.display()));
 
     let files = state.lock().unwrap();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<&Path> = HashSet::new();
     for (name, data) in files.iter() {
         if seen.insert(name.as_path()) {
             tar.append(name, data)
                 .unwrap_or_else(|e| fatal!("{}: cannot archive {}: {e}", tar_path.display(), name.display()));
+        }
+    }
+    for path in &args.natvis {
+        if let Some(rel) = relative_archive_path(path)
+            && !seen.contains(rel.as_path())
+            && let Ok(data) = std::fs::read(path)
+        {
+            tar.append(&rel, &data)
+                .unwrap_or_else(|e| fatal!("{}: cannot archive {}: {e}", tar_path.display(), rel.display()));
         }
     }
 }

@@ -85,7 +85,7 @@ fn infer_machine(parsed: &ParsedArgs) -> &'static str {
 
 /// Runs the PE/COFF linker with the given command line.
 pub fn main(argv: Vec<OsString>, link_for_target: impl Fn(&str, ParsedArgs)) {
-    let cmdline = mold_common::response_file::expand_windows_response_files(argv);
+    let mut cmdline = mold_common::response_file::expand_windows_response_files(argv);
     if cmdline.iter().skip(1).any(|a| {
         let s = a.to_string_lossy();
         s.eq_ignore_ascii_case("/lib")
@@ -94,6 +94,47 @@ pub fn main(argv: Vec<OsString>, link_for_target: impl Fn(&str, ParsedArgs)) {
     }) {
         crate::lib_tool::run(&cmdline);
         return;
+    }
+    let ignore_env = cmdline.iter().skip(1).any(|a| {
+        let s = a.to_string_lossy();
+        let t = s
+            .strip_prefix('/')
+            .or_else(|| s.strip_prefix("--"))
+            .or_else(|| s.strip_prefix('-'))
+            .unwrap_or(&s);
+        t.eq_ignore_ascii_case("lldignoreenv")
+    });
+    if !ignore_env {
+        let expand_env = |var: &str| -> Vec<std::borrow::Cow<'static, std::ffi::OsStr>> {
+            let Some(val) = std::env::var_os(var) else {
+                return Vec::new();
+            };
+            let tokens = mold_common::response_file::tokenize_windows_args(val.as_encoded_bytes())
+                .unwrap_or_else(|e| fatal!("invalid {var} env var: {e}"));
+            let mut raw = Vec::with_capacity(tokens.len());
+            for tok in tokens {
+                // SAFETY: Windows env var bytes come from valid WTF-8 OsStr.
+                let os = unsafe { OsString::from_encoded_bytes_unchecked(tok) };
+                raw.push(os);
+            }
+            if raw.is_empty() {
+                return Vec::new();
+            }
+            let mut with_dummy = Vec::with_capacity(raw.len() + 1);
+            with_dummy.push(OsString::new());
+            with_dummy.extend(raw);
+            let mut expanded = mold_common::response_file::expand_windows_response_files(with_dummy);
+            expanded.remove(0);
+            expanded
+        };
+        let before = expand_env("LINK");
+        let after = expand_env("_LINK_");
+        if !before.is_empty() {
+            cmdline.splice(1..1, before);
+        }
+        if !after.is_empty() {
+            cmdline.extend(after);
+        }
     }
     let mut parsed = cmdline::parse_args(&cmdline);
 
@@ -108,9 +149,11 @@ pub fn main(argv: Vec<OsString>, link_for_target: impl Fn(&str, ParsedArgs)) {
 
     parsed.machine = infer_machine(&parsed);
     mold_common::error::checkpoint();
-    if parsed.repro {
+    if parsed.repro && !crate::repro::replaying() {
         crate::repro::init(true);
         crate::repro::set_argv(&cmdline);
+    } else {
+        parsed.repro = false;
     }
     link_for_target(parsed.machine, parsed);
 }
@@ -133,9 +176,11 @@ pub fn main_mingw(argv: Vec<OsString>, link_for_target: impl Fn(&str, ParsedArgs
 
     parsed.machine = infer_machine(&parsed);
     mold_common::error::checkpoint();
-    if parsed.repro {
+    if parsed.repro && !crate::repro::replaying() {
         crate::repro::init(true);
         crate::repro::set_argv(&cmdline);
+    } else {
+        parsed.repro = false;
     }
     link_for_target(parsed.machine, parsed);
 }
@@ -153,16 +198,30 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
 
     let mut ctx = Context::<E>::new(parsed);
     reader::read_and_resolve(&mut ctx);
+    if ctx.args.repro && mold_common::error::has_error() {
+        crate::repro::write_repro_tar_from_saved_argv(&ctx.args, &ctx.resolved_output_path());
+    }
     mold_common::error::checkpoint();
 
     passes::layout_sections(&mut ctx);
-    mold_common::error::checkpoint();
-
-    passes::write_output(&ctx);
+    if ctx.args.repro && mold_common::error::has_error() {
+        crate::repro::write_repro_tar_from_saved_argv(&ctx.args, &ctx.resolved_output_path());
+    }
     mold_common::error::checkpoint();
 
     if ctx.wants_pdb() {
         crate::pdb::write_pdb(&ctx);
+        if ctx.args.repro && mold_common::error::has_error() {
+            crate::repro::write_repro_tar_from_saved_argv(&ctx.args, &ctx.resolved_output_path());
+        }
+        mold_common::error::checkpoint();
+    }
+
+    passes::write_output(&ctx);
+    mold_common::error::checkpoint();
+
+    if ctx.args.map.is_some() {
+        passes::write_map(&ctx);
         mold_common::error::checkpoint();
     }
 

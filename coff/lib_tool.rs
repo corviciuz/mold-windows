@@ -41,6 +41,7 @@ struct LibArgs {
     list: bool,
     ignore_env: bool,
     time: bool,
+    repro: bool,
 }
 
 fn parse_machine(s: &str) -> u16 {
@@ -66,6 +67,7 @@ fn parse_lib_args(argv: &[Cow<'static, OsStr>]) -> LibArgs {
         list: false,
         ignore_env: false,
         time: false,
+        repro: std::env::var_os("MOLD_REPRO").is_some_and(|v| !v.is_empty()),
     };
 
     for raw in argv.iter().skip(1) {
@@ -90,6 +92,11 @@ fn parse_lib_args(argv: &[Cow<'static, OsStr>]) -> LibArgs {
                     }
                 }
                 "lldignoreenv" => args.ignore_env = true,
+                "repro" => args.repro = true,
+                "repro-root" => {
+                    let v = val.unwrap_or_else(|| fatal!("missing value for --repro-root="));
+                    crate::repro::set_root(PathBuf::from(v));
+                }
                 "llvmlibthin" => args.thin = true,
                 "llvmlibempty" => args.allow_empty = true,
                 "list" => args.list = true,
@@ -166,7 +173,7 @@ fn parse_lib_args(argv: &[Cow<'static, OsStr>]) -> LibArgs {
 }
 
 pub fn run(argv: &[Cow<'static, OsStr>]) {
-    let args = parse_lib_args(argv);
+    let mut args = parse_lib_args(argv);
     mold_common::error::checkpoint();
 
     let timers = if args.time {
@@ -180,9 +187,16 @@ pub fn run(argv: &[Cow<'static, OsStr>]) {
         return;
     }
 
+    if args.repro && crate::repro::replaying() {
+        args.repro = false;
+    }
+
     if let Some(def_path) = &args.def_file {
         let _t = timers.start("write_import_library");
-        write_import_lib_from_def(&args, def_path);
+        let out_path = write_import_lib_from_def(&args, def_path);
+        if args.repro {
+            crate::repro::write_lib_repro_tar(argv, &out_path, Some(def_path), &args.inputs, &args.lib_paths);
+        }
         drop(_t);
         if args.time {
             timers.print(&mut std::io::stdout());
@@ -191,7 +205,12 @@ pub fn run(argv: &[Cow<'static, OsStr>]) {
     }
 
     let _t = timers.start("write_archive");
-    write_archive(&args).unwrap_or_else(|e| fatal!("{e}"));
+    let (out_path, repro_members) = write_archive(&args).unwrap_or_else(|e| fatal!("{e}"));
+    if args.repro {
+        let mut all_inputs = args.inputs.clone();
+        all_inputs.extend(repro_members);
+        crate::repro::write_lib_repro_tar(argv, &out_path, None, &all_inputs, &args.lib_paths);
+    }
     drop(_t);
     if args.time {
         timers.print(&mut std::io::stdout());
@@ -199,7 +218,13 @@ pub fn run(argv: &[Cow<'static, OsStr>]) {
 }
 
 fn resolve_input(path: &Path, lib_paths: &[PathBuf]) -> PathBuf {
-    if path.exists() {
+    if path.is_absolute()
+        && let Some(rooted) = crate::repro::rooted(path)
+        && rooted.exists()
+    {
+        return rooted;
+    }
+    if (!crate::repro::replaying() || crate::repro::is_under_root(path)) && path.exists() {
         return path.to_path_buf();
     }
     find_library(&path.to_string_lossy(), lib_paths)
@@ -219,7 +244,7 @@ fn list_archives(args: &LibArgs) {
     }
 }
 
-fn write_import_lib_from_def(args: &LibArgs, def_path: &Path) {
+fn write_import_lib_from_def(args: &LibArgs, def_path: &Path) -> PathBuf {
     let def = parse_def_file(def_path);
     let machine = args.machine.unwrap_or(IMAGE_FILE_MACHINE_AMD64);
     let mut parsed = crate::cmdline::ParsedArgs::default();
@@ -282,6 +307,7 @@ fn write_import_lib_from_def(args: &LibArgs, def_path: &Path) {
         IMAGE_FILE_MACHINE_ARM64 => emit::<crate::arm64::Arm64>(parsed, &out_path),
         _ => fatal!("unsupported machine for /def: import library: {machine:#x}"),
     }
+    out_path
 }
 
 trait ImplibArgsClone {
@@ -326,12 +352,13 @@ pub fn build_archive_bytes(
     Ok((head, headers, index.offsets, index.size))
 }
 
-fn write_archive(args: &LibArgs) -> Result<(), String> {
+fn write_archive(args: &LibArgs) -> Result<(PathBuf, Vec<PathBuf>), String> {
     let resolved: Vec<PathBuf> =
         args.inputs.iter().map(|p| resolve_input(p, &args.lib_paths)).collect();
     let mut seen = HashSet::new();
     let mut members: Vec<Member> = Vec::new();
 
+    let mut repro_members = Vec::new();
     for path in &resolved {
         let key = clean_path(path);
         if !seen.insert(key) {
@@ -352,6 +379,9 @@ fn write_archive(args: &LibArgs) -> Result<(), String> {
                     let Some((mpath, mdata)) = ar.read_member(off) else {
                         continue;
                     };
+                    if ar.is_thin {
+                        repro_members.push(mpath.clone());
+                    }
                     members.push(Member {
                         path: mpath,
                         display_name: mname.to_vec(),
@@ -430,7 +460,7 @@ fn write_archive(args: &LibArgs) -> Result<(), String> {
             }
         });
     out.close();
-    Ok(())
+    Ok((output, repro_members))
 }
 
 fn relative_path(cwd: &Path, dir: &Path, path: &Path) -> Vec<u8> {

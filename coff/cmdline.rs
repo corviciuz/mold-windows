@@ -184,6 +184,8 @@ pub struct ParsedArgs {
     pub pdb_stripped_path: Option<PathBuf>,
     pub pdb_source_paths: Vec<PathBuf>,
     pub pdb_page_size: Option<u32>,
+    pub natvis: Vec<PathBuf>,
+    pub map: Option<PathBuf>,
     pub repro: bool,
     pub linkrepro_dir: Option<PathBuf>,
     pub ignore_env: bool,
@@ -279,6 +281,8 @@ impl Default for ParsedArgs {
             pdb_stripped_path: None,
             pdb_source_paths: Vec::new(),
             pdb_page_size: None,
+            natvis: Vec::new(),
+            map: None,
             repro: std::env::var_os("MOLD_REPRO").is_some_and(|v| !v.is_empty()),
             linkrepro_dir: None,
             ignore_env: false,
@@ -789,13 +793,17 @@ fn apply_flag(
         } else if key.eq_ignore_ascii_case("stats") {
             parsed.stats = true;
             mold_common::perf::Counter::enable();
+        } else if key.eq_ignore_ascii_case("natvis") {
+            let v = val.unwrap_or_else(|| fatal!("missing value for /natvis:"));
+            parsed.natvis.push(PathBuf::from(v));
+        } else if key.eq_ignore_ascii_case("map") {
+            parsed.map = Some(PathBuf::from(val.unwrap_or("")));
         } else if key.eq_ignore_ascii_case("swaprun")
             || key.eq_ignore_ascii_case("mapinfo")
             || key.eq_ignore_ascii_case("errorlimit")
             || key.eq_ignore_ascii_case("incremental")
             || key.eq_ignore_ascii_case("errorreport")
             || key.eq_ignore_ascii_case("tlbid")
-            || key.eq_ignore_ascii_case("natvis")
         {
             // Ignored or deferred to later phases.
         } else {

@@ -22,15 +22,20 @@ pub const DEBUG_H_HASH_SHA1_8: u16 = 2;
 pub const TPI_NUM_HASH_BUCKETS: u32 = 262_143; // 0x3FFFF
 
 // CodeView Type Leaf Kinds (`LF_*`)
+pub const LF_VTSHAPE: u16 = 0x000A;
+pub const LF_LABEL: u16 = 0x000E;
 pub const LF_ENDPRECOMP: u16 = 0x0014;
 
 pub const LF_MODIFIER: u16 = 0x1001;
 pub const LF_POINTER: u16 = 0x1002;
 pub const LF_PROCEDURE: u16 = 0x1008;
 pub const LF_MFUNCTION: u16 = 0x1009;
+pub const LF_BARRAY: u16 = 0x100B;
+pub const LF_VFTPATH: u16 = 0x100D;
 
 pub const LF_ARGLIST: u16 = 0x1201;
 pub const LF_FIELDLIST: u16 = 0x1203;
+pub const LF_DERIVED: u16 = 0x1204;
 pub const LF_BITFIELD: u16 = 0x1205;
 pub const LF_METHODLIST: u16 = 0x1206;
 
@@ -41,7 +46,6 @@ pub const LF_IVBCLASS: u16 = 0x1402;
 pub const LF_INDEX: u16 = 0x1404;
 pub const LF_VFUNCTAB: u16 = 0x1409;
 pub const LF_FRIENDCLS: u16 = 0x140A;
-pub const LF_FRIENDFCN: u16 = 0x140B;
 pub const LF_VFUNCOFF: u16 = 0x140C;
 
 pub const LF_ENUMERATE: u16 = 0x1502;
@@ -50,20 +54,25 @@ pub const LF_CLASS: u16 = 0x1504;
 pub const LF_STRUCTURE: u16 = 0x1505;
 pub const LF_UNION: u16 = 0x1506;
 pub const LF_ENUM: u16 = 0x1507;
+pub const LF_DIMARRAY: u16 = 0x1508;
 pub const LF_PRECOMP: u16 = 0x1509;
 pub const LF_ALIAS: u16 = 0x150A;
+pub const LF_DEFARG: u16 = 0x150B;
+pub const LF_FRIENDFCN: u16 = 0x150C;
 pub const LF_MEMBER: u16 = 0x150D;
 pub const LF_STMEMBER: u16 = 0x150E;
 pub const LF_METHOD: u16 = 0x150F;
 pub const LF_NESTTYPE: u16 = 0x1510;
 pub const LF_ONEMETHOD: u16 = 0x1511;
-pub const LF_NESTTYPEEX: u16 = 0x1513;
+pub const LF_NESTTYPEEX: u16 = 0x1512;
+pub const LF_MEMBERMODIFY: u16 = 0x1513;
 pub const LF_TYPESERVER2: u16 = 0x1515;
 pub const LF_STRIDED_ARRAY: u16 = 0x1516;
-pub const LF_VECTOR: u16 = 0x1517;
-pub const LF_MATRIX: u16 = 0x1518;
+pub const LF_MODIFIER_EX: u16 = 0x1518;
 pub const LF_INTERFACE: u16 = 0x1519;
 pub const LF_BINTERFACE: u16 = 0x151A;
+pub const LF_VECTOR: u16 = 0x151B;
+pub const LF_MATRIX: u16 = 0x151C;
 pub const LF_VFTABLE: u16 = 0x151D;
 
 // IPI ItemId leaves
@@ -74,6 +83,10 @@ pub const LF_SUBSTR_LIST: u16 = 0x1604;
 pub const LF_STRING_ID: u16 = 0x1605;
 pub const LF_UDT_SRC_LINE: u16 = 0x1606;
 pub const LF_UDT_MOD_SRC_LINE: u16 = 0x1607;
+pub const LF_CLASS2: u16 = 0x1608;
+pub const LF_STRUCTURE2: u16 = 0x1609;
+pub const LF_UNION2: u16 = 0x160A;
+pub const LF_INTERFACE2: u16 = 0x160B;
 
 // Class/Struct/Enum properties flags
 pub const CV_PROP_FORWARD_REF: u16 = 0x0080;
@@ -823,6 +836,7 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
     let mut obj_ipi_maps = vec![Vec::new(); ctx.objs.len()];
     let mut canon_cache = CanonCache::with_capacity(65536);
     let mut buf = Vec::with_capacity(256);
+    let mut unknown_leaves = std::collections::BTreeSet::new();
 
     // Phase 2: Sequential fast-merge with O(1) structural hash / ghash hits
     for (obj_idx, pre) in pre_objs.into_iter().enumerate() {
@@ -856,7 +870,9 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
                     }
                     let rec_len = (buf.len() - 2) as u16;
                     write_ul16(&mut buf[0..2], rec_len);
-                    remap_type_record(&mut buf, map);
+                    if let Some(leaf) = remap_type_record(&mut buf, map) {
+                        unknown_leaves.insert(leaf);
+                    }
 
                     let is_ipi = is_ipi_leaf(kind);
                     let global_ti = if is_ipi {
@@ -969,6 +985,11 @@ pub fn merge_all_types<E: Target>(ctx: &Context<E>) -> MergedTypes {
 
     // Phase 3: Compute all TPI/IPI CRC32/name hashes in parallel
     rayon::join(|| tpi.compute_hashes_par(), || ipi.compute_hashes_par());
+    for leaf in unknown_leaves {
+        mold_common::warn!(
+            "unknown CodeView type {leaf:#x}, copying it without remapping type indices"
+        );
+    }
 
     MergedTypes {
         tpi,
@@ -1059,7 +1080,11 @@ fn merge_record_stream_inner(
         let rec_len = (buf.len() - 2) as u16;
         write_ul16(&mut buf[0..2], rec_len);
 
-        remap_type_record(&mut buf, local_map);
+        if let Some(leaf) = remap_type_record(&mut buf, local_map) {
+            mold_common::warn!(
+                "unknown CodeView type {leaf:#x}, copying it without remapping type indices"
+            );
+        }
 
         let is_ipi = is_ipi_leaf(kind);
         let global_ti = match (is_ipi, defer_hash) {
@@ -1118,20 +1143,23 @@ fn remap_slot(buf: &mut [u8], off: usize, map: &[MappedTi]) {
 }
 
 /// Visits every 4-byte `TypeIndex` slot byte-offset inside one CodeView type/IPI record in ascending order.
+/// Returns `Some(leaf)` when encountering an unrecognized leaf kind (preserving bytes intact).
 #[inline]
-fn visit_type_slots(buf: &[u8], mut f: impl FnMut(usize)) {
+fn visit_type_slots(buf: &[u8], mut f: impl FnMut(usize)) -> Option<u16> {
     if buf.len() < 4 {
-        return;
+        return None;
     }
     let kind = read_ul16(&buf[2..4]);
     match kind {
-        LF_MODIFIER | LF_BITFIELD | LF_STRING_ID | LF_ALIAS | LF_VECTOR | LF_MATRIX => f(4),
+        LF_LABEL | LF_VTSHAPE => {}
+        LF_MODIFIER | LF_MODIFIER_EX | LF_BARRAY | LF_BITFIELD | LF_ALIAS | LF_DEFARG
+        | LF_VECTOR | LF_MATRIX | LF_STRING_ID | LF_UDT_MOD_SRC_LINE => f(4),
         LF_POINTER => {
             f(4);
             if buf.len() >= 12 {
                 let attrs = read_ul32(&buf[8..12]);
                 let ptr_mode = (attrs >> 5) & 0x7;
-                if (ptr_mode == 2 || ptr_mode == 3) && buf.len() >= 16 {
+                if (ptr_mode == 2 || ptr_mode == 3 || (attrs & 31) == 8) && buf.len() >= 16 {
                     f(12);
                 }
             }
@@ -1146,7 +1174,7 @@ fn visit_type_slots(buf: &[u8], mut f: impl FnMut(usize)) {
             f(12);
             f(20);
         }
-        LF_ARGLIST | LF_SUBSTR_LIST => {
+        LF_ARGLIST | LF_SUBSTR_LIST | LF_DERIVED | LF_VFTPATH => {
             if buf.len() >= 8 {
                 let cnt = read_ul32(&buf[4..8]) as usize;
                 let max_cnt = (buf.len() - 8) / 4;
@@ -1164,17 +1192,17 @@ fn visit_type_slots(buf: &[u8], mut f: impl FnMut(usize)) {
                 }
             }
         }
-        LF_ARRAY | LF_STRIDED_ARRAY | LF_VFTABLE | LF_FUNC_ID | LF_MFUNC_ID | LF_UDT_SRC_LINE
-        | LF_UDT_MOD_SRC_LINE => {
+        LF_ARRAY | LF_DIMARRAY | LF_STRIDED_ARRAY | LF_VFTABLE | LF_FUNC_ID | LF_MFUNC_ID
+        | LF_UDT_SRC_LINE => {
             f(4);
             f(8);
         }
-        LF_CLASS | LF_STRUCTURE | LF_INTERFACE => {
+        LF_CLASS | LF_STRUCTURE | LF_INTERFACE | LF_CLASS2 | LF_STRUCTURE2 | LF_INTERFACE2 => {
             f(8);
             f(12);
             f(16);
         }
-        LF_UNION => f(8),
+        LF_UNION | LF_UNION2 => f(8),
         LF_ENUM => {
             f(8);
             f(12);
@@ -1188,18 +1216,19 @@ fn visit_type_slots(buf: &[u8], mut f: impl FnMut(usize)) {
                 off += if prop == 4 || prop == 6 { 12 } else { 8 };
             }
         }
-        LF_FIELDLIST => visit_fieldlist_slots(buf, f),
-        _ => {}
+        LF_FIELDLIST => return visit_fieldlist_slots(buf, f),
+        _ => return Some(kind),
     }
+    None
 }
 
-fn visit_fieldlist_slots(buf: &[u8], mut f: impl FnMut(usize)) {
+fn visit_fieldlist_slots(buf: &[u8], mut f: impl FnMut(usize)) -> Option<u16> {
     let mut off = 4usize;
     while off + 2 <= buf.len() {
         while off < buf.len() && buf[off] >= 0xF0 {
             let pad = usize::from(buf[off] & 0x0F);
             if pad == 0 {
-                return;
+                return None;
             }
             off += pad;
         }
@@ -1250,7 +1279,8 @@ fn visit_fieldlist_slots(buf: &[u8], mut f: impl FnMut(usize)) {
                 let name = cstr_at(buf, off + 6 + nlen);
                 off += 6 + nlen + name.len() + 1;
             }
-            LF_STMEMBER | LF_METHOD | LF_NESTTYPE | LF_NESTTYPEEX | LF_FRIENDFCN => {
+            LF_STMEMBER | LF_METHOD | LF_NESTTYPE | LF_NESTTYPEEX | LF_FRIENDFCN
+            | LF_MEMBERMODIFY => {
                 f(off + 2);
                 let name = cstr_at(buf, off + 6);
                 off += 6 + name.len() + 1;
@@ -1266,17 +1296,19 @@ fn visit_fieldlist_slots(buf: &[u8], mut f: impl FnMut(usize)) {
                 let name = cstr_at(buf, name_off);
                 off = name_off + name.len() + 1;
             }
-            _ => break,
+            _ => return Some(kind),
         }
     }
+    None
 }
 
 /// Remaps all `TypeIndex` slots inside one CodeView type/IPI record in place.
-pub fn remap_type_record(buf: &mut [u8], map: &[MappedTi]) {
+/// Returns `Some(leaf)` if an unknown leaf kind was preserved without remapping.
+pub fn remap_type_record(buf: &mut [u8], map: &[MappedTi]) -> Option<u16> {
     let mut off_buf = [0u16; 32];
     let mut n = 0usize;
     let mut extra = Vec::new();
-    visit_type_slots(buf, |off| {
+    let unknown = visit_type_slots(buf, |off| {
         if n < off_buf.len() {
             off_buf[n] = off as u16;
             n += 1;
@@ -1290,6 +1322,7 @@ pub fn remap_type_record(buf: &mut [u8], map: &[MappedTi]) {
     for off in extra {
         remap_slot(buf, off, map);
     }
+    unknown
 }
 
 /// Loads `/Zi` Type Server `.pdb` TPI (Stream 2) and IPI (Stream 4) into the merged builders.
@@ -1383,7 +1416,13 @@ fn load_typeserver_pdb_inner(
                         remap_slot(&mut buf, 4, if kind == LF_MFUNC_ID { &tpi_map } else { &ipi_map });
                         remap_slot(&mut buf, 8, &tpi_map);
                     }
-                    _ => remap_type_record(&mut buf, &ipi_map),
+                    _ => {
+                        if let Some(leaf) = remap_type_record(&mut buf, &ipi_map) {
+                            mold_common::warn!(
+                                "unknown CodeView type {leaf:#x}, copying it without remapping type indices"
+                            );
+                        }
+                    }
                 }
                 let global_ti = if defer_hash {
                     ipi.intern_deferred(&buf)

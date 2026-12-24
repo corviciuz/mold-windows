@@ -160,6 +160,21 @@ fn compute_pdb_guid<E: Target>(ctx: &Context<E>) -> [u8; 16] {
             }
         }
     }
+    for sp in &ctx.args.pdb_source_paths {
+        mix(&mut h1, b"src");
+        mix(&mut h1, sp.as_os_str().as_encoded_bytes());
+    }
+    for nv in &ctx.args.natvis {
+        mix(&mut h2, b"natvis");
+        for &b in nv.as_os_str().as_encoded_bytes() {
+            let nb = if b == b'/' { b'\\' } else { b.to_ascii_lowercase() };
+            mix(&mut h2, &[nb]);
+        }
+        if let Ok(data) = std::fs::read(nv) {
+            mix(&mut h1, &raw_crc32(&data).to_le_bytes());
+            mix(&mut h2, &(data.len() as u64).to_le_bytes());
+        }
+    }
 
     let mut guid = [0u8; 16];
     guid[0..8].copy_from_slice(&h1.to_le_bytes());
@@ -276,20 +291,34 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
                             &ec_substream,
                             false,
                         );
-                        let nm = names.finish();
+                        let nm = ();
                         (dbi, nm)
                     },
                 )
             },
         );
+    let _ = names_stream;
+
+    let mut named_streams: Vec<(Vec<u8>, u32)> = vec![
+        (b"/LinkInfo".to_vec(), STREAM_LINK_INFO as u32),
+        (b"/names".to_vec(), STREAM_NAMES as u32),
+    ];
+    let mut source_streams = build_natvis_streams(
+        FIRST_MOD_STREAM + total_mods,
+        &ctx.args.natvis,
+        &mut names,
+        &mut named_streams,
+    );
+    let names_stream = names.finish();
 
     let pdb_info_stream = build_pdb_info_stream(
         ctx.debug.pdb_guid,
         ctx.debug.pdb_age,
-        &[(b"/LinkInfo", STREAM_LINK_INFO as u32), (b"/names", STREAM_NAMES as u32)],
+        &named_streams,
     );
 
-    let mut streams: Vec<Vec<u8>> = Vec::with_capacity(FIRST_MOD_STREAM + total_mods);
+    let mut streams: Vec<Vec<u8>> =
+        Vec::with_capacity(FIRST_MOD_STREAM + total_mods + source_streams.len());
     streams.extend([
         Vec::new(),      // 0: Old MSF Dir
         pdb_info_stream, // 1: PDB Info
@@ -309,7 +338,9 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
         streams.push(m.bytes);
     }
     streams.push(linker_bytes);
+    streams.append(&mut source_streams);
 
+    mold_common::error::checkpoint();
     let stream_slices: Vec<Option<&[u8]>> = streams.iter().map(|v| Some(v.as_slice())).collect();
     write_msf_with_page_size(&pdb_path, &stream_slices, ctx.args.pdb_page_size);
 
@@ -337,7 +368,7 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>) {
         let stripped_info = build_pdb_info_stream(
             ctx.debug.pdb_guid,
             ctx.debug.pdb_age,
-            &[(b"/LinkInfo", STREAM_LINK_INFO as u32)],
+            &[(b"/LinkInfo".to_vec(), STREAM_LINK_INFO as u32)],
         );
         let stripped_gsi = build_empty_gsi_stream();
         let s_streams = [
@@ -1185,7 +1216,14 @@ fn build_linker_module_stream<E: Target>(ctx: &Context<E>, pdb_display: &str) ->
         .filter(|a| {
             let l = a.to_ascii_lowercase();
             let t = l.strip_prefix('/').or_else(|| l.strip_prefix("--")).or_else(|| l.strip_prefix('-')).unwrap_or(&l);
-            !t.starts_with("threads:") && !t.starts_with("thread-count:") && t != "no-threads"
+            !t.starts_with("threads:")
+                && !t.starts_with("threads=")
+                && !t.starts_with("thread-count:")
+                && !t.starts_with("thread-count=")
+                && t != "no-threads"
+                && !t.starts_with("opt:lldltojobs=")
+                && !t.starts_with("lldltocache:")
+                && !t.starts_with("lld-lto-cache:")
         })
         .collect::<Vec<_>>()
         .join(" ");
@@ -1785,7 +1823,119 @@ fn write_dbi_mod_entry(
     }
 }
 
-fn build_pdb_info_stream(guid: [u8; 16], age: u32, named_streams: &[(&[u8], u32)]) -> Vec<u8> {
+fn write_pdb_hash_table(out: &mut Vec<u8>, entries: &[(u16, u32, u32)]) {
+    let capacity = (2 * entries.len()).max(2);
+    let mut slots: Vec<Option<(u32, u32)>> = vec![None; capacity];
+    let mut present = vec![0u32; capacity.div_ceil(32)];
+    for &(hash, key, value) in entries {
+        let mut i = (hash as usize) % capacity;
+        while slots[i].is_some() {
+            i = (i + 1) % capacity;
+        }
+        slots[i] = Some((key, value));
+        present[i / 32] |= 1u32 << (i % 32);
+    }
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(capacity as u32).to_le_bytes());
+    out.extend_from_slice(&(present.len() as u32).to_le_bytes());
+    for bits in present {
+        out.extend_from_slice(&bits.to_le_bytes());
+    }
+    out.extend_from_slice(&0u32.to_le_bytes()); // deleted_words = 0
+    for (key, value) in slots.into_iter().flatten() {
+        out.extend_from_slice(&key.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn build_natvis_streams(
+    first_source: usize,
+    natvis: &[PathBuf],
+    names: &mut StringTableBuilder,
+    named: &mut Vec<(Vec<u8>, u32)>,
+) -> Vec<Vec<u8>> {
+    if natvis.is_empty() {
+        return Vec::new();
+    }
+    const SOURCE_VERSION: u32 = 1998_0827;
+    let mut streams = Vec::new();
+    let empty = names.intern(b"");
+    let mut seen = FxHashSet::default();
+    let mut entries: Vec<(u16, u32, Vec<u8>)> = Vec::new();
+    for path in natvis {
+        let key: Vec<u8> = path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .map(|&b| if b == b'/' { b'\\' } else { b.to_ascii_lowercase() })
+            .collect();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let data = match std::fs::read(path) {
+            Ok(d) => d,
+            Err(e) => {
+                mold_common::warn!("cannot read Natvis file {}: {e}", path.display());
+                continue;
+            }
+        };
+        crate::repro::record(path, &data);
+        let Ok(size) = u32::try_from(data.len()) else {
+            mold_common::warn!("Natvis file too large: {}", path.display());
+            continue;
+        };
+        let filename = names.intern(path.as_os_str().as_encoded_bytes());
+        let virtual_name = names.intern(&key);
+        let mut entry = Vec::with_capacity(40);
+        entry.extend_from_slice(&40u32.to_le_bytes());
+        entry.extend_from_slice(&SOURCE_VERSION.to_le_bytes());
+        entry.extend_from_slice(&raw_crc32(&data).to_le_bytes());
+        entry.extend_from_slice(&size.to_le_bytes());
+        entry.extend_from_slice(&filename.to_le_bytes());
+        entry.extend_from_slice(&empty.to_le_bytes());
+        entry.extend_from_slice(&virtual_name.to_le_bytes());
+        entry.resize(40, 0);
+        entries.push((virtual_name as u16, virtual_name, entry));
+
+        let mut sname = b"/src/files/".to_vec();
+        sname.extend_from_slice(&key);
+        named.push((sname, (first_source + streams.len()) as u32));
+        streams.push(data);
+    }
+    if !entries.is_empty() {
+        let capacity = (2 * entries.len()).max(2);
+        let mut slots: Vec<Option<(u32, &[u8])>> = vec![None; capacity];
+        let mut present = vec![0u32; capacity.div_ceil(32)];
+        for (hash, key, val) in &entries {
+            let mut i = (*hash as usize) % capacity;
+            while slots[i].is_some() {
+                i = (i + 1) % capacity;
+            }
+            slots[i] = Some((*key, val.as_slice()));
+            present[i / 32] |= 1u32 << (i % 32);
+        }
+        let mut header = vec![0u8; 64];
+        header.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        header.extend_from_slice(&(capacity as u32).to_le_bytes());
+        header.extend_from_slice(&(present.len() as u32).to_le_bytes());
+        for bits in present {
+            header.extend_from_slice(&bits.to_le_bytes());
+        }
+        header.extend_from_slice(&0u32.to_le_bytes());
+        for (key, val) in slots.into_iter().flatten() {
+            header.extend_from_slice(&key.to_le_bytes());
+            header.extend_from_slice(val);
+        }
+        let hdr_len = header.len() as u32;
+        write_ul32(&mut header[0..4], SOURCE_VERSION);
+        write_ul32(&mut header[4..8], hdr_len);
+        named.push((b"/src/headerblock".to_vec(), (first_source + streams.len()) as u32));
+        streams.push(header);
+    }
+    streams
+}
+
+fn build_pdb_info_stream(guid: [u8; 16], age: u32, named_streams: &[(Vec<u8>, u32)]) -> Vec<u8> {
     let sig = u32::from_le_bytes(guid[0..4].try_into().unwrap());
     let mut out = Vec::with_capacity(128);
     out.extend_from_slice(&PDB_STREAM_VERSION_VC70.to_le_bytes());
@@ -1795,43 +1945,17 @@ fn build_pdb_info_stream(guid: [u8; 16], age: u32, named_streams: &[(&[u8], u32)
 
     // String buffer of NUL-terminated stream names
     let mut str_buf = Vec::new();
-    let mut pairs = Vec::with_capacity(named_streams.len());
-    for &(name, strm) in named_streams {
+    let mut entries = Vec::with_capacity(named_streams.len());
+    for (name, strm) in named_streams {
         let off = str_buf.len() as u32;
         str_buf.extend_from_slice(name);
         str_buf.push(0);
-        pairs.push((off, strm));
+        entries.push((cv_hash_string_v1(name) as u16, off, *strm));
     }
     out.extend_from_slice(&(str_buf.len() as u32).to_le_bytes());
     out.extend_from_slice(&str_buf);
 
-    // Serialized PDB HashTable with linear-probing bucket assignment (`hashStringV1(name) % cap`)
-    let size = pairs.len() as u32;
-    let cap = (pairs.len() * 2 + 1).next_power_of_two().max(4);
-    let mut table: Vec<Option<(u32, u32)>> = vec![None; cap];
-    for (idx, &(k_off, val)) in pairs.iter().enumerate() {
-        let name = named_streams[idx].0;
-        let mut slot = (cv_hash_string_v1(name) as usize) % cap;
-        while table[slot].is_some() {
-            slot = (slot + 1) % cap;
-        }
-        table[slot] = Some((k_off, val));
-    }
-    let mut present_bits = 0u32;
-    for (slot, entry) in table.iter().enumerate() {
-        if entry.is_some() {
-            present_bits |= 1u32 << slot;
-        }
-    }
-    out.extend_from_slice(&size.to_le_bytes());
-    out.extend_from_slice(&(cap as u32).to_le_bytes());
-    out.extend_from_slice(&1u32.to_le_bytes()); // present_words = 1 (cap <= 32)
-    out.extend_from_slice(&present_bits.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // deleted_words = 0
-    for entry in table.into_iter().flatten() {
-        out.extend_from_slice(&entry.0.to_le_bytes());
-        out.extend_from_slice(&entry.1.to_le_bytes());
-    }
+    write_pdb_hash_table(&mut out, &entries);
 
     // Trailing feature signature
     out.extend_from_slice(&PDB_FEATURE_VC140.to_le_bytes());
