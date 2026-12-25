@@ -324,14 +324,8 @@ struct Generator {
 
 impl Drop for Generator {
     fn drop(&mut self) {
-        // shortcut: MSYS2/LLVM 23 libLTO.dll crashes (0xC0000005) inside
-        // lto_codegen_dispose after lto_codegen_compile; mold exits via
-        // exit_after_cleanup(0), so skip disposal on Windows until LLVM fixes it.
-        #[cfg(not(windows))]
         // SAFETY: we own a non-null generator and all modules are disposed.
-        unsafe {
-            (self.plugin.lto_codegen_dispose)(self.handle)
-        }
+        unsafe { (self.plugin.lto_codegen_dispose)(self.handle) }
     }
 }
 
@@ -862,10 +856,8 @@ fn compile(
     let cg = Generator::new(Some(args))?;
     let p = cg.plugin;
     let reader = p.version();
-    // shortcut: serialize libLTO classification calls, since MSYS2/LLVM libLTO.dll
-    // is unstable under concurrent module creation.
     let classified: Vec<_> = inputs
-        .iter()
+        .par_iter()
         .map(|file| {
             let path = file.input.to_string();
             let ir =

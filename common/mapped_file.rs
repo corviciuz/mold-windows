@@ -22,7 +22,9 @@ use crate::fatal;
 use crate::mem::leak;
 use crate::parallel::SyncUnsafeCell;
 use crate::path::{clean_path, strip_root_prefix};
-use crate::sys::{self, FileId};
+#[cfg(not(windows))]
+use crate::sys::FileId;
+use crate::sys;
 
 /// All files opened during this link.
 static FILE_POOL: Mutex<Vec<&'static MappedFile>> = Mutex::new(Vec::new());
@@ -32,6 +34,7 @@ static MMAPPED_FILES: Mutex<Vec<&'static MappedFile>> = Mutex::new(Vec::new());
 static READ_ONLY_MAPS: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
 
 /// The file IDs of the memory-mapped files, for [`is_mmapped`].
+#[cfg(not(windows))]
 static MMAPPED_INODES: Mutex<Vec<FileId>> = Mutex::new(Vec::new());
 
 /// Returns all files opened during this link, sorted by name. Input
@@ -92,8 +95,15 @@ fn drop_read_only_maps(maps: &[&[u8]]) {
 /// Returns true if the file at `path` is memory-mapped as an input. Such a
 /// file must not be written in place, because a private mapping reflects
 /// changes to the file in the pages it has not copied yet.
+#[cfg(not(windows))]
 pub fn is_mmapped(path: &Path) -> bool {
     sys::path_file_id(path).is_ok_and(|id| MMAPPED_INODES.lock().unwrap().contains(&id))
+}
+
+/// Output files are never written in place on Windows.
+#[cfg(windows)]
+pub fn is_mmapped(_path: &Path) -> bool {
+    false
 }
 
 // Files up to this size are read into malloc'ed memory rather than
@@ -174,7 +184,7 @@ pub struct MappedFile {
 
 impl MappedFile {
     fn open_impl(path: &Path) -> io::Result<&'static Self> {
-        let (file, _size) = sys::open_for_read(path)?;
+        let file = File::open(sys::to_long_path(path))?;
 
         let display = path.display();
         let metadata =
@@ -210,6 +220,7 @@ impl MappedFile {
         FILE_POOL.lock().unwrap().push(mf);
         if is_mmapped {
             MMAPPED_FILES.lock().unwrap().push(mf);
+            #[cfg(not(windows))]
             if let Ok(id) = sys::file_id(&file, path) {
                 MMAPPED_INODES.lock().unwrap().push(id);
             }

@@ -184,44 +184,50 @@ fn trace<E: Target>(ctx: &Context<E>) -> bool {
         // trace it so its .xdata and personality routine stay live too.
         if ctx.args.mingw {
             loop {
-                let mut added = Vec::new();
-                for (id, file) in
-                    ctx.files.iter().enumerate().filter(|(_, f)| f.alive && f.object().is_some())
-                {
-                    let fid = crate::input_files::FileId(id as u32);
-                    for (j, sec) in file.sections.iter().enumerate() {
-                        if sec.is_live() || sec.associative || !sec.is_comdat() {
-                            continue;
+                let added: Vec<_> = ctx
+                    .files
+                    .par_iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.alive && f.object().is_some())
+                    .flat_map_iter(|(id, file)| {
+                        let fid = crate::input_files::FileId(id as u32);
+                        let mut local = Vec::new();
+                        for (j, sec) in file.sections.iter().enumerate() {
+                            if sec.is_live() || sec.associative || !sec.is_comdat() {
+                                continue;
+                            }
+                            if !(sec.name == b".pdata"
+                                || sec.name.starts_with(b".pdata$")
+                                || sec.name.starts_with(b".pdata."))
+                            {
+                                continue;
+                            }
+                            let Some(first) =
+                                sec.relocs(file).iter().find(|r| r.offset.get() == 0)
+                            else {
+                                continue;
+                            };
+                            let target_live = match file.symbols.get(first.symbol.get() as usize) {
+                                Some(&sym) if sym.is_global() => ctx
+                                    .try_canonical(sym)
+                                    .and_then(|c| match ctx.symbols[c].origin {
+                                        Origin::Section(s, _) => Some(ctx.section(s).is_live()),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(false),
+                                Some(_) => match file.local_origin(fid, first.symbol.get()) {
+                                    Origin::Section(s, _) => ctx.section(s).is_live(),
+                                    _ => false,
+                                },
+                                None => false,
+                            };
+                            if target_live && mark_section(sec) {
+                                local.push(SectionId::new(fid, j));
+                            }
                         }
-                        if !(sec.name == b".pdata"
-                            || sec.name.starts_with(b".pdata$")
-                            || sec.name.starts_with(b".pdata."))
-                        {
-                            continue;
-                        }
-                        let Some(first) = sec.relocs(file).iter().find(|r| r.offset.get() == 0)
-                        else {
-                            continue;
-                        };
-                        let target_live = match file.symbols.get(first.symbol.get() as usize) {
-                            Some(&sym) if sym.is_global() => ctx
-                                .try_canonical(sym)
-                                .and_then(|c| match ctx.symbols[c].origin {
-                                    Origin::Section(s, _) => Some(ctx.section(s).is_live()),
-                                    _ => None,
-                                })
-                                .unwrap_or(false),
-                            Some(_) => match file.local_origin(fid, first.symbol.get()) {
-                                Origin::Section(s, _) => ctx.section(s).is_live(),
-                                _ => false,
-                            },
-                            None => false,
-                        };
-                        if target_live && mark_section(sec) {
-                            added.push(SectionId::new(fid, j));
-                        }
-                    }
-                }
+                        local
+                    })
+                    .collect();
                 if added.is_empty() {
                     break;
                 }

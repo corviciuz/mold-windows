@@ -1009,52 +1009,54 @@ fn is_mingw_auto_export_excluded(name: &str) -> bool {
 
 fn add_mingw_auto_exports<E: Target>(ctx: &mut Context<E>) {
     let exclude_all_libs = ctx.args.exclude_libs.contains("all");
-    let mut existing: HashSet<String> =
+    let existing: HashSet<String> =
         ctx.args.directives.exports.iter().map(|e| e.name.clone()).collect();
-    let mut added = Vec::new();
-    for id in 0..ctx.symbols.len() {
-        let sym = &ctx.symbols[SymbolId::new(id)];
-        if !sym.is_public() {
-            continue;
-        }
-        let Origin::Section(sec_id, _) = sym.origin else { continue };
-        let file = &ctx.files[sec_id.file.index()];
-        if !file.alive || ctx.section(sec_id).is_metadata() {
-            continue;
-        }
-        if let Some(archive_name) = file.input.archive {
-            if exclude_all_libs {
-                continue;
+    let mut added: Vec<_> = (0..ctx.symbols.len())
+        .into_par_iter()
+        .filter_map(|id| {
+            let sym = &ctx.symbols[SymbolId::new(id)];
+            if !sym.is_public() {
+                return None;
             }
-            let base = String::from_utf8_lossy(archive_name);
-            let base = base.rsplit(['/', '\\']).next().unwrap_or(&base).to_ascii_lowercase();
-            if ctx.args.exclude_libs.contains(&base) {
-                continue;
+            let Origin::Section(sec_id, _) = sym.origin else { return None };
+            let file = &ctx.files[sec_id.file.index()];
+            if !file.alive || ctx.section(sec_id).is_metadata() {
+                return None;
             }
-        }
-        let Ok(name_str) = std::str::from_utf8(sym.name) else { continue };
-        if is_mingw_auto_export_excluded(name_str)
-            || ctx.args.exclude_symbols.contains(name_str)
-            || !existing.insert(name_str.to_owned())
-        {
-            continue;
-        }
-        let is_data = (ctx.section(sec_id).flags & IMAGE_SCN_CNT_CODE) == 0;
-        let export_name = if !E::IS_64 {
-            name_str.strip_prefix('_').unwrap_or(name_str).to_owned()
-        } else {
-            name_str.to_owned()
-        };
-        let sym_id = SymbolId::new(id);
-        added.push(cmdline::Export {
-            name: export_name,
-            target: name_str.to_owned(),
-            symbol: Some(sym_id),
-            data: is_data,
-            ..Default::default()
-        });
-    }
-    added.sort_by(|a, b| a.name.cmp(&b.name));
+            if let Some(archive_name) = file.input.archive {
+                if exclude_all_libs {
+                    return None;
+                }
+                let base = String::from_utf8_lossy(archive_name);
+                let base = base.rsplit(['/', '\\']).next().unwrap_or(&base).to_ascii_lowercase();
+                if ctx.args.exclude_libs.contains(&base) {
+                    return None;
+                }
+            }
+            let name_str = std::str::from_utf8(sym.name).ok()?;
+            if is_mingw_auto_export_excluded(name_str)
+                || ctx.args.exclude_symbols.contains(name_str)
+                || existing.contains(name_str)
+            {
+                return None;
+            }
+            let is_data = (ctx.section(sec_id).flags & IMAGE_SCN_CNT_CODE) == 0;
+            let export_name = if !E::IS_64 {
+                name_str.strip_prefix('_').unwrap_or(name_str).to_owned()
+            } else {
+                name_str.to_owned()
+            };
+            Some(cmdline::Export {
+                name: export_name,
+                target: name_str.to_owned(),
+                symbol: Some(SymbolId::new(id)),
+                data: is_data,
+                ..Default::default()
+            })
+        })
+        .collect();
+    added.par_sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.target.cmp(&b.target)));
+    added.dedup_by(|b, a| a.target == b.target);
     for e in &added {
         if let Some(id) = e.symbol {
             ctx.roots.push(id);

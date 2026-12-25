@@ -98,50 +98,16 @@ fn next_arg<'a>(args: &'a [std::borrow::Cow<'static, OsStr>], i: &mut usize, fla
 }
 
 fn parse_u64(flag: &str, s: &str) -> u64 {
-    let s = s.trim();
-    let parsed = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(h, 16)
-    } else {
-        s.parse::<u64>()
-    };
-    parsed.unwrap_or_else(|_| fatal!("invalid {flag} value: {s}"))
+    crate::cmdline::number(s.trim()).unwrap_or_else(|_| fatal!("invalid {flag} value: {s}"))
 }
 
 fn parse_pair_u64(flag: &str, s: &str) -> (u64, u64) {
-    if let Some((a, b)) = s.split_once(',') {
-        (parse_u64(flag, a), parse_u64(flag, b))
-    } else {
-        (parse_u64(flag, s), 4096)
-    }
+    crate::cmdline::sizes(s.trim()).unwrap_or_else(|_| fatal!("invalid {flag} value: {s}"))
 }
 
 fn parse_subsystem(raw: &str) -> (Option<u16>, Option<(u16, u16)>) {
     let norm = raw.replace(':', ",");
-    let (name, ver) = norm.split_once(',').map_or((norm.as_str(), None), |(n, v)| (n, Some(v)));
-    let sub = match name.to_ascii_lowercase().as_str() {
-        "windows" => Some(IMAGE_SUBSYSTEM_WINDOWS_GUI),
-        "console" => Some(IMAGE_SUBSYSTEM_WINDOWS_CUI),
-        "native" => Some(IMAGE_SUBSYSTEM_NATIVE),
-        "posix" => Some(IMAGE_SUBSYSTEM_POSIX_CUI),
-        "efi_application" => Some(IMAGE_SUBSYSTEM_EFI_APPLICATION),
-        "efi_boot_service_driver" => Some(IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER),
-        "efi_runtime_driver" => Some(IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER),
-        "efi_rom" => Some(IMAGE_SUBSYSTEM_EFI_ROM),
-        "windows_boot_application" => Some(IMAGE_SUBSYSTEM_WINDOWS_BOOT_APPLICATION),
-        "default" => None,
-        other => {
-            let n = other.parse::<u16>().unwrap_or_else(|_| fatal!("unknown subsystem: {raw}"));
-            Some(n)
-        }
-    };
-    let parsed_ver = ver.map(|v| {
-        let (maj, min) = v.split_once('.').unwrap_or((v, "0"));
-        (
-            maj.parse::<u16>().unwrap_or_else(|_| fatal!("invalid subsystem version: {v}")),
-            min.parse::<u16>().unwrap_or_else(|_| fatal!("invalid subsystem version: {v}")),
-        )
-    });
-    (sub, parsed_ver)
+    crate::cmdline::parse_subsystem_spec(&norm).unwrap_or_else(|e| fatal!("{e}"))
 }
 
 fn resolve_mingw_library(spec: &str, static_only: bool, libpaths: &[PathBuf]) -> Option<PathBuf> {

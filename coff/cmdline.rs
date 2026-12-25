@@ -400,7 +400,7 @@ fn library(s: &str) -> String {
     host_path(s.as_bytes()).into_os_string().into_string().unwrap()
 }
 
-fn number(s: &str) -> Result<u64> {
+pub(crate) fn number(s: &str) -> Result<u64> {
     let n = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16)
     } else {
@@ -413,13 +413,13 @@ fn sized_number<T: TryFrom<u64>>(s: &str) -> Result<T> {
     T::try_from(number(s)?).map_err(|_| format!("number too large: {s}"))
 }
 
-fn version(s: &str) -> Result<(u16, u16)> {
+pub(crate) fn version(s: &str) -> Result<(u16, u16)> {
     let (major, minor) = s.split_once('.').unwrap_or((s, "0"));
     let parse = |val: &str| val.parse().map_err(|_| format!("invalid version: {s}"));
     Ok((parse(major)?, parse(minor)?))
 }
 
-fn sizes(s: &str) -> Result<(u64, u64)> {
+pub(crate) fn sizes(s: &str) -> Result<(u64, u64)> {
     let (reserve, commit) = s.split_once(',').unwrap_or((s, "4096"));
     Ok((number(reserve)?, number(commit)?))
 }
@@ -719,23 +719,37 @@ fn boolean(value: Option<&str>) -> Result<bool> {
     }
 }
 
+pub(crate) fn parse_subsystem_spec(s: &str) -> Result<(Option<u16>, Option<(u16, u16)>)> {
+    let (name, ver) = s.split_once(',').map_or((s, None), |(n, v)| (n, Some(v)));
+    let sub = match name.to_ascii_lowercase().as_str() {
+        "default" => None,
+        "console" => Some(IMAGE_SUBSYSTEM_WINDOWS_CUI),
+        "windows" => Some(IMAGE_SUBSYSTEM_WINDOWS_GUI),
+        "native" => Some(IMAGE_SUBSYSTEM_NATIVE),
+        "posix" => Some(IMAGE_SUBSYSTEM_POSIX_CUI),
+        "efi_application" => Some(IMAGE_SUBSYSTEM_EFI_APPLICATION),
+        "efi_boot_service_driver" => Some(IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER),
+        "efi_runtime_driver" => Some(IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER),
+        "efi_rom" => Some(IMAGE_SUBSYSTEM_EFI_ROM),
+        "boot_application" | "windows_boot_application" => {
+            Some(IMAGE_SUBSYSTEM_WINDOWS_BOOT_APPLICATION)
+        }
+        other => {
+            if let Ok(n) = other.parse::<u16>() {
+                Some(n)
+            } else {
+                return Err(format!("unknown subsystem: {name}"));
+            }
+        }
+    };
+    Ok((sub, ver.map(version).transpose()?))
+}
+
 impl Directives {
     fn parse_subsystem(&mut self, s: &str) -> Result<()> {
-        let (name, ver) = s.split_once(',').map_or((s, None), |(n, v)| (n, Some(v)));
-        self.subsystem = Some(match name.to_ascii_lowercase().as_str() {
-            "default" => None,
-            "console" => Some(IMAGE_SUBSYSTEM_WINDOWS_CUI),
-            "windows" => Some(IMAGE_SUBSYSTEM_WINDOWS_GUI),
-            "native" => Some(IMAGE_SUBSYSTEM_NATIVE),
-            "posix" => Some(IMAGE_SUBSYSTEM_POSIX_CUI),
-            "efi_application" => Some(IMAGE_SUBSYSTEM_EFI_APPLICATION),
-            "efi_boot_service_driver" => Some(IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER),
-            "efi_runtime_driver" => Some(IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER),
-            "efi_rom" => Some(IMAGE_SUBSYSTEM_EFI_ROM),
-            "boot_application" => Some(IMAGE_SUBSYSTEM_WINDOWS_BOOT_APPLICATION),
-            _ => return Err(format!("unknown subsystem: {name}")),
-        });
-        self.subsystem_version = ver.map(version).transpose()?;
+        let (sub, ver) = parse_subsystem_spec(s)?;
+        self.subsystem = Some(sub);
+        self.subsystem_version = ver;
         Ok(())
     }
 

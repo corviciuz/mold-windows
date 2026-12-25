@@ -791,21 +791,20 @@ fn restart_process<E: Target>(ctx: &Context<E>) -> ! {
         let _ = std::env::set_current_dir(dir);
     }
     #[cfg(not(windows))]
-    {
-        let err = std::process::Command::new(path).args(&args[1..]).exec();
-        eprintln!("mold: execv failed: {}", strerror(&err));
-        std::process::exit(1);
-    }
+    let err = std::process::Command::new(path).args(&args[1..]).exec();
     #[cfg(windows)]
-    {
-        match std::process::Command::new(path).args(&args[1..]).status() {
-            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-            Err(err) => {
-                eprintln!("mold: restart failed: {}", strerror(&err));
-                std::process::exit(1);
-            }
-        }
-    }
+    let err = {
+        let path = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let args: Vec<CString> =
+            args.iter().map(|arg| CString::new(arg.as_encoded_bytes()).unwrap()).collect();
+        let mut argv: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
+        argv.push(ptr::null());
+        // SAFETY: path and every argument are NUL-terminated and argv ends in null.
+        unsafe { libc::execv(path.as_ptr(), argv.as_ptr()) };
+        std::io::Error::last_os_error()
+    };
+    eprintln!("mold: execv failed: {}", strerror(&err));
+    std::process::exit(1);
 }
 
 // Entry point

@@ -102,36 +102,39 @@ fn collect_pseudo_relocs<E: Target>(ctx: &mut Context<E>) {
     use std::sync::atomic::Ordering::Relaxed;
 
     let set: hashbrown::HashSet<_> = ctx.auto_import_syms.iter().copied().collect();
-    let mut out = Vec::new();
-    for &fid in &ctx.object_ids {
-        let file = &ctx.files[fid.index()];
-        for (si, sec) in file.sections.iter().enumerate() {
-            if !sec.is_live() || !sec.is_output() {
-                continue;
-            }
-            for rel in sec.relocs(file) {
-                let Some(&sym_id) = file.symbols.get(rel.symbol.get() as usize) else {
-                    continue;
-                };
-                if !set.contains(&sym_id) {
+    let out: Vec<_> = ctx
+        .object_ids
+        .par_iter()
+        .flat_map_iter(|&fid| {
+            let file = &ctx.files[fid.index()];
+            let mut local = Vec::new();
+            for (si, sec) in file.sections.iter().enumerate() {
+                if !sec.is_live() || !sec.is_output() {
                     continue;
                 }
-                let imp_id = ctx.symbols[sym_id].origin;
-                let Origin::Alias(imp_sym) = imp_id else { continue };
-                let rty = rel.ty.get();
-                let bits = match (E::MACHINE, rty) {
-                    (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR64) => 64,
-                    (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR64) => 64,
-                    (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32 | IMAGE_REL_AMD64_ADDR32NB | IMAGE_REL_AMD64_REL32..=IMAGE_REL_AMD64_REL32_5) => 32,
-                    (IMAGE_FILE_MACHINE_I386, IMAGE_REL_I386_DIR32 | IMAGE_REL_I386_DIR32NB | IMAGE_REL_I386_REL32) => 32,
-                    (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR32 | IMAGE_REL_ARM64_ADDR32NB | IMAGE_REL_ARM64_REL32) => 32,
-                    _ => continue,
-                };
-                ctx.symbols[imp_sym].referenced.store(true, Relaxed);
-                out.push((imp_sym, SectionId::new(fid, si), rel.offset.get(), bits));
+                for rel in sec.relocs(file) {
+                    let Some(&sym_id) = file.symbols.get(rel.symbol.get() as usize) else {
+                        continue;
+                    };
+                    if !set.contains(&sym_id) {
+                        continue;
+                    }
+                    let Origin::Alias(imp_sym) = ctx.symbols[sym_id].origin else { continue };
+                    let bits = match (E::MACHINE, rel.ty.get()) {
+                        (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR64) => 64,
+                        (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR64) => 64,
+                        (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32 | IMAGE_REL_AMD64_ADDR32NB | IMAGE_REL_AMD64_REL32..=IMAGE_REL_AMD64_REL32_5) => 32,
+                        (IMAGE_FILE_MACHINE_I386, IMAGE_REL_I386_DIR32 | IMAGE_REL_I386_DIR32NB | IMAGE_REL_I386_REL32) => 32,
+                        (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR32 | IMAGE_REL_ARM64_ADDR32NB | IMAGE_REL_ARM64_REL32) => 32,
+                        _ => continue,
+                    };
+                    ctx.symbols[imp_sym].referenced.store(true, Relaxed);
+                    local.push((imp_sym, SectionId::new(fid, si), rel.offset.get(), bits));
+                }
             }
-        }
-    }
+            local
+        })
+        .collect();
     ctx.pseudo_relocs = out;
 }
 
