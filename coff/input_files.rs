@@ -186,14 +186,16 @@ impl InputFile {
                     obj.symbols.check_aux_records()?;
                     FileKind::ResourceObject(obj)
                 } else if fat_lto_objects
-                    && let Some(bc_hdr) = obj.sections.iter().find(|s| &s.name == b".llvmbc\0")
+                    && let Some(bc_hdr) = obj.sections.iter().find(|s| {
+                        matches!(obj.section_name(s), Ok(b".llvm.lto" | b".llvmbc"))
+                    })
                 {
                     let bc_data = obj.section_data(bc_hdr)?;
                     if matches!(get_file_type(bc_data), FileType::Bitcode) {
                         input.data = bc_data;
                         FileKind::Bitcode(&[])
                     } else {
-                        return Err("invalid LLVM bitcode in .llvmbc section".into());
+                        return Err("invalid LLVM bitcode in fat LTO section".into());
                     }
                 } else {
                     for hdr in obj.sections {
@@ -476,5 +478,31 @@ mod tests {
         let fat = InputFile::parse_headers_with_fat_lto(input, false, true).unwrap().unwrap();
         assert!(matches!(fat.kind, FileKind::Bitcode(_)));
         assert_eq!(fat.input.data, bc);
+
+        // Long section name `.llvm.lto` stored via COFF string table (clang -ffat-lto-objects).
+        let sec_lto = SectionHeader {
+            name: *b"/4\0\0\0\0\0\0",
+            size: U32::new(bc.len() as u32),
+            data_offset: U32::new((size_of::<FileHeader>() + size_of::<SectionHeader>()) as u32),
+            ..Default::default()
+        };
+        let strtab = b".llvm.lto\0";
+        let symtab_off = size_of::<FileHeader>() + size_of::<SectionHeader>() + bc.len();
+        let hdr_lto = FileHeader {
+            machine: U16::new(IMAGE_FILE_MACHINE_AMD64),
+            num_sections: U16::new(1),
+            symbol_offset: U32::new(symtab_off as u32),
+            ..Default::default()
+        };
+        let mut buf_lto = Vec::new();
+        buf_lto.extend_from_slice(hdr_lto.as_bytes());
+        buf_lto.extend_from_slice(sec_lto.as_bytes());
+        buf_lto.extend_from_slice(bc);
+        buf_lto.extend_from_slice(&(4u32 + strtab.len() as u32).to_le_bytes());
+        buf_lto.extend_from_slice(strtab);
+        let input_lto = Input { name: b"fat_lto.obj", archive: None, data: leak_bytes(buf_lto) };
+        let fat_lto = InputFile::parse_headers_with_fat_lto(input_lto, false, true).unwrap().unwrap();
+        assert!(matches!(fat_lto.kind, FileKind::Bitcode(_)));
+        assert_eq!(fat_lto.input.data, bc);
     }
 }
