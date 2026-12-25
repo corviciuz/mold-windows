@@ -102,6 +102,7 @@ unsafe extern "system" {
     ) -> *mut c_void;
     fn VirtualFree(address: *mut c_void, size: usize, free_type: Dword) -> Bool;
     fn GetCurrentProcess() -> Handle;
+    fn TerminateProcess(process: Handle, exit_code: Dword) -> Bool;
     fn GetProcessTimes(
         process: Handle,
         creation: *mut FileTime,
@@ -163,8 +164,11 @@ impl Drop for FileMapping {
 
 /// Converts a Windows path to an extended-length `\\?\` path when it nears `MAX_PATH`.
 pub fn to_long_path(path: &Path) -> PathBuf {
-    let raw = path.as_os_str().to_string_lossy();
-    if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") || raw.len() < 248 {
+    let raw = path.as_os_str().as_encoded_bytes();
+    if raw.starts_with(br"\\?\")
+        || raw.starts_with(br"\\.\")
+        || path.as_os_str().encode_wide().count() < 248
+    {
         return path.to_path_buf();
     }
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
@@ -271,6 +275,8 @@ pub fn map_file_rw(file: &File, len: usize) -> io::Result<FileMapping> {
     map_view(file, len, PAGE_READWRITE, FILE_MAP_ALL_ACCESS)
 }
 
+// On Windows, CreateFileMappingW with a size larger than the file grows it
+// on disk immediately; OutputFile::extend remaps when the file grows.
 pub fn map_file_rw_growable(file: &File, len: usize) -> io::Result<FileMapping> {
     map_file_rw(file, len)
 }
@@ -321,8 +327,10 @@ pub fn replace_file(tmp: &Path, dest: &Path) -> io::Result<()> {
     }
 
     // If an in-use executable/DLL prevents direct replacement, rename it aside
-    // before moving the new output into place.
-    let backup = dest.with_extension(format!("mold-old-{}", std::process::id()));
+    // before moving the new output into place. Preserve the original extension.
+    let mut backup_name = dest.file_name().unwrap_or_default().to_os_string();
+    backup_name.push(format!(".mold-old-{}", std::process::id()));
+    let backup = dest.with_file_name(backup_name);
     let backup_w = to_wide_nul(&backup);
     if unsafe { MoveFileExW(dest_w.as_ptr(), backup_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) } != 0 {
         if unsafe {
@@ -387,6 +395,11 @@ pub fn process_cpu_times() -> (f64, f64) {
 }
 
 pub fn exit_immediate(status: i32) -> ! {
+    // SAFETY: TerminateProcess ends the process without running atexit/TLS destructors,
+    // matching libc::_exit on Unix. Callers flush stdout/stderr beforehand.
+    unsafe {
+        TerminateProcess(GetCurrentProcess(), status as u32);
+    }
     std::process::exit(status)
 }
 
@@ -414,5 +427,22 @@ impl DynamicLibrary {
 
     pub fn last_error() -> String {
         io::Error::last_os_error().to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_long_path_counts_utf16_units() {
+        // 150 Cyrillic chars = 300 UTF-8 bytes (>248), but 150 UTF-16 code units (<248).
+        let short_unicode = format!(r"C:\{}\a.obj", "я".repeat(150));
+        let p = Path::new(&short_unicode);
+        assert_eq!(to_long_path(p), p);
+
+        let long_ascii = format!(r"C:\{}\a.obj", "a".repeat(250));
+        let lp = to_long_path(Path::new(&long_ascii));
+        assert!(lp.as_os_str().to_string_lossy().starts_with(r"\\?\"));
     }
 }

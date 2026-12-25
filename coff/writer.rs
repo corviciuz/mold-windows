@@ -290,6 +290,7 @@ pub fn write<E: Target>(ctx: &mut Context<E>) {
     // /WX can turn a PDB warning into an error. Check before replacing
     // either the image or its matching PDB.
     error::checkpoint();
+    debug::write_repro_hash(ctx, bytes);
     if ctx.args.checksum {
         let _t = ctx.timer("checksum");
         headers::write_checksum(bytes);

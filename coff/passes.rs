@@ -501,6 +501,7 @@ fn add_directives(args: &mut Args, d: Directives) {
     dest.section_flags.extend(d.section_flags);
     dest.manifest_dependencies.extend(d.manifest_dependencies);
     dest.align_comm.extend(d.align_comm);
+    args.exclude_symbols.extend(d.exclude_symbols);
     args.entry = args.entry.take().or(d.entry);
     args.subsystem = d.subsystem.unwrap_or(args.subsystem);
     args.subsystem_version = d.subsystem_version.or(args.subsystem_version);

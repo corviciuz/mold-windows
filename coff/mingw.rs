@@ -59,22 +59,10 @@ fn scan_pe_emulation(items: &[String], depth: usize) -> bool {
             )
             && let Ok(raw) = std::fs::read(path)
         {
-            let bytes = if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
-                if rest.len() % 2 != 0 {
-                    i += 1;
-                    continue;
-                }
-                let units: Vec<u16> =
-                    rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-                let Ok(text) = String::from_utf16(&units) else {
-                    i += 1;
-                    continue;
-                };
-                text.into_bytes()
-            } else if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-                rest.to_vec()
-            } else {
-                raw
+            let Ok(bytes) = mold_common::response_file::try_decode_windows_response_bytes(&raw)
+            else {
+                i += 1;
+                continue;
             };
             if let Ok(tokens) = mold_common::response_file::tokenize_windows_args(&bytes) {
                 let nested: Vec<String> =
@@ -196,7 +184,11 @@ fn apply_kv_flag(args: &mut Args, flag: &str, val: &str) {
         "-error-limit" => {
             mold_common::warn!("ignoring unsupported option: -{flag}");
         }
-        _ => {}
+        "-plugin" | "-plugin-opt" => {
+            mold_common::warn!("ignoring unsupported option: -{flag}");
+        }
+        "-rpath" | "-rpath-link" | "-soname" | "-z" => {}
+        _ => fatal!("unknown option: -{flag}={val}"),
     }
 }
 
@@ -553,15 +545,21 @@ pub fn parse_args(argv: &[OsString]) -> Args {
             || k.starts_with("-build-id=")
             || k.starts_with("-Map=")
             || k.starts_with("-threads=")
-            || k.starts_with("-major-")
-            || k.starts_with("-minor-")
+            || k.starts_with("-major-os-version=")
+            || k.starts_with("-minor-os-version=")
+            || k.starts_with("-major-image-version=")
+            || k.starts_with("-minor-image-version=")
+            || k.starts_with("-major-subsystem-version=")
+            || k.starts_with("-minor-subsystem-version=")
             || k.starts_with("-error-limit=")
             || k.starts_with("-color-diagnostics=")
             || k.starts_with("-sort-section")
             || k.starts_with("-plugin=")
             || k.starts_with("-plugin-opt=")
         {
-            if let Some((flag, val)) = k.split_once('=') {
+            if let Some((flag, val)) = k.split_once('=')
+                && !matches!(flag, "-build-id" | "-color-diagnostics" | "-sort-section")
+            {
                 apply_kv_flag(&mut args, flag, val);
             }
         } else {

@@ -108,6 +108,62 @@ enum ArOp {
     IndexOnly,
 }
 
+fn read_archive_mtimes(data: &[u8]) -> Vec<u64> {
+    let thin = data.starts_with(b"!<thin>\n");
+    let Some(mut rest) = data.strip_prefix(b"!<arch>\n").or_else(|| data.strip_prefix(b"!<thin>\n"))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    while rest.len() >= 60 {
+        let (hdr, body) = rest.split_at(60);
+        if &hdr[58..60] != b"`\n" {
+            break;
+        }
+        let name = hdr[..16].trim_ascii_end();
+        let size_s = std::str::from_utf8(&hdr[48..58]).unwrap_or("").trim();
+        let Ok(size) = size_s.parse::<usize>() else { break };
+        let is_special = name == b"/" || name == b"//" || name == b"/SYM64/";
+        if !is_special {
+            let ts = std::str::from_utf8(&hdr[16..28])
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            out.push(ts);
+        }
+        let advance = if thin && !is_special { 0 } else { size.next_multiple_of(2) };
+        let Some(next) = body.get(advance..) else { break };
+        rest = next;
+    }
+    out
+}
+
+fn file_mtime_secs(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+fn safe_extract_name(member: &[u8]) -> Result<PathBuf, String> {
+    let base = member.rsplit(|&c| c == b'/' || c == b'\\').next().unwrap_or(member);
+    let s = String::from_utf8_lossy(base);
+    if s.is_empty() || s == "." || s == ".." {
+        return Err(format!("refusing to extract unsafe member name: {s}"));
+    }
+    Ok(PathBuf::from(s.into_owned()))
+}
+
+fn check_missing_members(member_args: &[String], matched: &[bool]) -> Result<(), String> {
+    for (pat, &ok) in member_args.iter().zip(matched) {
+        if !ok {
+            return Err(format!("no entry {pat} in archive"));
+        }
+    }
+    Ok(())
+}
+
 fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
     #[cfg(windows)]
     let expanded = mold_common::response_file::expand_windows_response_files(argv[1..].to_vec());
@@ -129,7 +185,7 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
             break;
         }
         if s == "--help" || s == "-h" {
-            println!("Usage: mold-ar [rcs|q|t|x|d|p|s] [--thin] archive [member...]");
+            println!("Usage: mold-ar [rcsS|q|t|x|d|p] [--thin] archive [member...]");
             return Ok(());
         }
         if s == "--version" || s == "-V" {
@@ -153,6 +209,12 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
     let flags = op_flags.ok_or("missing operation")?;
     let mut op: Option<ArOp> = None;
     let mut verbose = false;
+    let mut write_index = true;
+    let mut deterministic = true;
+    let mut update_only = false;
+    let mut preserve_mtime = false;
+    let mut full_paths = false;
+    let mut expand_archives = false;
     for ch in flags.chars() {
         match ch {
             'r' => op = Some(ArOp::Replace),
@@ -162,40 +224,102 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
             'd' => op = Some(ArOp::Delete),
             'p' => op = Some(ArOp::Print),
             's' => {
+                write_index = true;
                 if op.is_none() {
                     op = Some(ArOp::IndexOnly);
                 }
             }
+            'S' => write_index = false,
             'T' => thin = true,
             'v' => verbose = true,
-            'c' | 'u' | 'D' | 'U' | 'S' | 'o' | 'P' | 'L' => {}
+            'u' => update_only = true,
+            'D' => deterministic = true,
+            'U' => deterministic = false,
+            'o' => preserve_mtime = true,
+            'P' => full_paths = true,
+            'L' => expand_archives = true,
+            'c' => {}
             other => return Err(format!("unsupported ar flag: {other}")),
         }
     }
     let op = op.ok_or_else(|| format!("no operation specified in '{flags}'"))?;
+    if op == ArOp::IndexOnly {
+        write_index = true;
+    }
     let archive_path = positional.first().ok_or("missing archive file")?;
     let archive_path = PathBuf::from(archive_path);
     let member_args = &positional[1..];
 
     let args = Args::new();
-    let existing = if archive_path.is_file() {
+    let (existing, mut mtimes) = if archive_path.is_file() {
         let f = reader::open(&args, &archive_path, false);
         match get_file_type(f.data) {
             FileType::Archive | FileType::ThinArchive => {
                 if matches!(get_file_type(f.data), FileType::ThinArchive) {
                     thin = true;
                 }
+                let ts = read_archive_mtimes(f.data);
                 let ms: Vec<_> = f.members().collect();
-                ms
+                (ms, ts)
             }
             _ => return Err(format!("{}: not an archive", archive_path.display())),
         }
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
+    };
+    mtimes.resize(existing.len(), 0);
+
+    let matches_arg = |name: &[u8], pat: &str| {
+        if full_paths {
+            let a = if cfg!(windows) { name.to_ascii_lowercase() } else { name.to_vec() };
+            let b = if cfg!(windows) {
+                pat.to_ascii_lowercase().into_bytes()
+            } else {
+                pat.as_bytes().to_vec()
+            };
+            a == b
+        } else {
+            member_matches(name, pat)
+        }
     };
 
-    let selected = |name: &[u8]| {
-        member_args.is_empty() || member_args.iter().any(|p| member_matches(name, p))
+    let mut matched = vec![false; member_args.len()];
+    let mut select = |name: &[u8]| {
+        if member_args.is_empty() {
+            return true;
+        }
+        let mut hit = false;
+        for (idx, p) in member_args.iter().enumerate() {
+            if matches_arg(name, p) {
+                matched[idx] = true;
+                hit = true;
+            }
+        }
+        hit
+    };
+
+    let expand_input = |p: &str| -> Result<Vec<(Input, u64)>, String> {
+        let path = PathBuf::from(p);
+        let f = reader::open(&args, &path, false);
+        if expand_archives && matches!(get_file_type(f.data), FileType::Archive | FileType::ThinArchive) {
+            let ts = read_archive_mtimes(f.data);
+            let ms: Vec<_> = f.members().collect();
+            return Ok(ms
+                .into_iter()
+                .enumerate()
+                .map(|(k, m)| (m, if deterministic { 0 } else { ts.get(k).copied().unwrap_or(0) }))
+                .collect());
+        }
+        let ts = if deterministic { 0 } else { file_mtime_secs(&path) };
+        Ok(vec![(f, ts)])
+    };
+
+    let write_opts = |ts: Vec<u64>| ArWriteOpts {
+        thin,
+        allow_unknown: true,
+        write_index,
+        full_paths,
+        timestamps: (!deterministic).then_some(ts),
     };
 
     match op {
@@ -203,17 +327,17 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
             if !archive_path.is_file() {
                 return Err(format!("{}: file not found", archive_path.display()));
             }
-            for m in existing {
-                if selected(m.name) {
+            for (k, m) in existing.iter().enumerate() {
+                if select(m.name) {
                     let name = String::from_utf8_lossy(m.name);
                     if verbose {
-                        println!("rw-r--r-- 0/0 {:>8} {name}", m.data.len());
+                        println!("rw-r--r-- 0/0 {:>8} {} {name}", m.data.len(), mtimes[k]);
                     } else {
                         println!("{name}");
                     }
                 }
             }
-            Ok(())
+            check_missing_members(member_args, &matched)
         }
         ArOp::Print => {
             if !archive_path.is_file() {
@@ -221,99 +345,133 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
             }
             let mut out = std::io::stdout().lock();
             for m in existing {
-                if selected(m.name) {
+                if select(m.name) {
                     if verbose {
                         println!("\n<{}>", String::from_utf8_lossy(m.name));
                     }
                     out.write_all(m.data).map_err(|e| e.to_string())?;
                 }
             }
-            Ok(())
+            check_missing_members(member_args, &matched)
         }
         ArOp::Extract => {
             if !archive_path.is_file() {
                 return Err(format!("{}: file not found", archive_path.display()));
             }
-            for m in existing {
-                if selected(m.name) {
-                    let base = m
-                        .name
-                        .rsplit(|&c| c == b'/' || c == b'\\')
-                        .next()
-                        .unwrap_or(m.name);
-                    let dest = PathBuf::from(String::from_utf8_lossy(base).into_owned());
+            for (k, m) in existing.iter().enumerate() {
+                if select(m.name) {
+                    let dest = safe_extract_name(m.name)?;
                     std::fs::write(&dest, m.data)
                         .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+                    if preserve_mtime && mtimes[k] != 0 {
+                        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtimes[k]);
+                        if let Ok(file) = std::fs::File::options().write(true).open(&dest) {
+                            let _ = file.set_modified(t);
+                        }
+                    }
                     if verbose {
                         println!("x - {}", dest.display());
                     }
                 }
             }
-            Ok(())
+            check_missing_members(member_args, &matched)
         }
         ArOp::Delete => {
             if !archive_path.is_file() {
                 return Err(format!("{}: file not found", archive_path.display()));
             }
-            let kept: Vec<Input> = existing
-                .into_iter()
-                .filter(|m| !member_args.iter().any(|p| member_matches(m.name, p)))
-                .collect();
-            write_archive_members(&archive_path, kept, thin, true)
+            let mut kept = Vec::new();
+            let mut kept_ts = Vec::new();
+            for (m, ts) in existing.into_iter().zip(mtimes) {
+                if select(m.name) {
+                    if verbose {
+                        println!("d - {}", String::from_utf8_lossy(m.name));
+                    }
+                } else {
+                    kept.push(m);
+                    kept_ts.push(ts);
+                }
+            }
+            check_missing_members(member_args, &matched)?;
+            write_archive_members(&archive_path, kept, write_opts(kept_ts))
         }
         ArOp::IndexOnly => {
             if !archive_path.is_file() {
                 return Err(format!("{}: file not found", archive_path.display()));
             }
-            write_archive_members(&archive_path, existing, thin, true)
+            write_archive_members(&archive_path, existing, write_opts(mtimes))
         }
         ArOp::Quick => {
             let mut members = existing;
+            let mut timestamps = if deterministic { vec![0; mtimes.len()] } else { mtimes };
             for p in member_args {
-                let path = PathBuf::from(p);
-                let f = reader::open(&args, &path, false);
-                if verbose {
-                    println!("a - {p}");
+                for (f, ts) in expand_input(p)? {
+                    if verbose {
+                        println!("a - {}", String::from_utf8_lossy(f.name));
+                    }
+                    members.push(f);
+                    timestamps.push(ts);
                 }
-                members.push(f);
             }
-            write_archive_members(&archive_path, members, thin, true)
+            write_archive_members(&archive_path, members, write_opts(timestamps))
         }
         ArOp::Replace => {
             let mut members = existing;
+            let mut timestamps = if deterministic { vec![0; mtimes.len()] } else { mtimes };
             for p in member_args {
-                let path = PathBuf::from(p);
-                let f = reader::open(&args, &path, false);
-                if let Some(pos) = members.iter().position(|m| member_matches(m.name, p)) {
-                    if verbose {
-                        println!("r - {p}");
+                for (f, ts) in expand_input(p)? {
+                    let needle = String::from_utf8_lossy(f.name).into_owned();
+                    let compare_ts = if deterministic { file_mtime_secs(f.path()) } else { ts };
+                    if let Some(pos) = members.iter().position(|m| matches_arg(m.name, &needle)) {
+                        if update_only && compare_ts <= timestamps[pos] && timestamps[pos] != 0 {
+                            continue;
+                        }
+                        if verbose {
+                            println!("r - {}", needle);
+                        }
+                        members[pos] = f;
+                        timestamps[pos] = ts;
+                    } else {
+                        if verbose {
+                            println!("a - {}", needle);
+                        }
+                        members.push(f);
+                        timestamps.push(ts);
                     }
-                    members[pos] = f;
-                } else {
-                    if verbose {
-                        println!("a - {p}");
-                    }
-                    members.push(f);
                 }
             }
-            write_archive_members(&archive_path, members, thin, true)
+            write_archive_members(&archive_path, members, write_opts(timestamps))
         }
     }
+}
+
+struct ArWriteOpts {
+    thin: bool,
+    allow_unknown: bool,
+    write_index: bool,
+    full_paths: bool,
+    timestamps: Option<Vec<u64>>,
 }
 
 fn write_archive_members(
     output: &Path,
     members: Vec<Input>,
-    thin: bool,
-    allow_unknown: bool,
+    opts: ArWriteOpts,
 ) -> Result<(), String> {
-    let symbols: Vec<_> = members
-        .par_iter()
-        .map(|file| {
-            let res = symbols(file);
-            if allow_unknown { Ok(res.unwrap_or_default()) } else { res.map_err(|err| format!("{file}: {err}")) }
-        })
-        .collect::<Result<_, _>>()?;
+    let ArWriteOpts { thin, allow_unknown, write_index, full_paths, timestamps } = opts;
+    let symbols: Vec<_> = if write_index {
+        members
+            .par_iter()
+            .map(|file| {
+                if allow_unknown && matches!(get_file_type(file.data), FileType::Unknown) {
+                    return Ok(Vec::new());
+                }
+                symbols(file).map_err(|err| format!("{file}: {err}"))
+            })
+            .collect::<Result<_, _>>()?
+    } else {
+        vec![Vec::new(); members.len()]
+    };
 
     let mut names = Vec::new();
     if thin {
@@ -331,7 +489,7 @@ fn write_archive_members(
     for (i, file) in members.iter().enumerate() {
         let name: &[u8] = if thin {
             &names[i]
-        } else if allow_unknown {
+        } else if allow_unknown && !full_paths {
             file.name.rsplit(|&c| c == b'/' || c == b'\\').next().unwrap_or(file.name)
         } else {
             file.name
@@ -339,15 +497,18 @@ fn write_archive_members(
         if file.data.len() as u64 > 9_999_999_999 {
             return Err(format!("{file}: archive member is too large"));
         }
-        headers.push(index.add(name, file.data.len()));
-        for &sym in &symbols[i] {
-            if !index.coff || defined.insert(sym) {
-                index.symbol(b"", sym);
+        let ts = timestamps.as_ref().and_then(|v| v.get(i).copied()).unwrap_or(0);
+        headers.push(index.add_with_mtime(name, file.data.len(), ts));
+        if write_index {
+            for &sym in &symbols[i] {
+                if !index.coff || defined.insert(sym) {
+                    index.symbol(b"", sym);
+                }
             }
         }
     }
 
-    let head = index.finish()?;
+    let head = index.finish_with(write_index)?;
     let mut out = OutputFile::open(output, head.len() as u64 + index.size, 0o666, false, true);
     let (buf, body) = out.buf().split_at_mut(head.len());
     buf.copy_from_slice(&head);
@@ -403,7 +564,17 @@ pub fn write(args: &Args, thin: bool) -> Result<(), String> {
     // MSVC stores members in reverse command-line order. When several
     // objects define the same symbol, the first one stored wins.
     members.reverse();
-    write_archive_members(&output, members, thin, false)
+    write_archive_members(
+        &output,
+        members,
+        ArWriteOpts {
+            thin,
+            allow_unknown: false,
+            write_index: true,
+            full_paths: false,
+            timestamps: None,
+        },
+    )
 }
 
 // Keep absolute paths absolute. Rebase relative paths without requiring
@@ -512,6 +683,10 @@ impl<'a> Index<'a> {
     }
 
     pub fn add(&mut self, name: &'a [u8], size: usize) -> [u8; 60] {
+        self.add_with_mtime(name, size, 0)
+    }
+
+    pub fn add_with_mtime(&mut self, name: &'a [u8], size: usize, mtime: u64) -> [u8; 60] {
         self.offsets.push(self.size);
         self.size += 60;
         if !self.thin {
@@ -525,9 +700,9 @@ impl<'a> Index<'a> {
                 self.longnames.extend_from_slice(if self.coff { b"\0" } else { b"/\n" });
                 offset
             });
-            member_header(format!("/{offset}").as_bytes(), size)
+            member_header_with_mtime(format!("/{offset}").as_bytes(), size, mtime)
         } else {
-            let mut header = member_header(name, size);
+            let mut header = member_header_with_mtime(name, size, mtime);
             header[name.len()] = b'/';
             header
         }
@@ -544,14 +719,21 @@ impl<'a> Index<'a> {
     // member order, in big endian. The second uses little-endian indices
     // into an offset array, in lexicographic order for binary search.
     pub fn finish(&self) -> Result<Vec<u8>, String> {
+        self.finish_with(true)
+    }
+
+    pub fn finish_with(&self, write_index: bool) -> Result<Vec<u8>, String> {
         let n = self.sym_members.len();
         let m = self.offsets.len();
         let strings = self.strings.len();
         let first = (4 + n * 4 + strings).next_multiple_of(2);
         let second = (8 + m * 4 + n * 2 + strings).next_multiple_of(2);
-        let mut size = 8 + 60 + first;
-        if self.coff {
-            size += 60 + second;
+        let mut size = 8;
+        if write_index {
+            size += 60 + first;
+            if self.coff {
+                size += 60 + second;
+            }
         }
         if !self.longnames.is_empty() {
             size += 60 + self.longnames.len().next_multiple_of(2);
@@ -563,35 +745,37 @@ impl<'a> Index<'a> {
         let offset = |i: usize| (size as u64 + self.offsets[i]) as u32;
         let mut buf = Vec::with_capacity(size);
         buf.extend_from_slice(if self.thin { b"!<thin>\n" } else { b"!<arch>\n" });
-        buf.extend_from_slice(&member_header(b"/", first));
-        buf.extend_from_slice(&(n as u32).to_be_bytes());
-        for &i in &self.sym_members {
-            buf.extend_from_slice(&offset(i).to_be_bytes());
-        }
-        buf.extend_from_slice(&self.strings);
-        if !buf.len().is_multiple_of(2) {
-            buf.push(0);
-        }
-
-        if self.coff {
-            let mut symbols: Vec<_> =
-                self.strings.split(|&c| c == 0).zip(self.sym_members.iter().copied()).collect();
-            symbols.par_sort_unstable();
-            buf.extend_from_slice(&member_header(b"/", second));
-            buf.extend_from_slice(&(m as u32).to_le_bytes());
-            for i in 0..m {
-                buf.extend_from_slice(&offset(i).to_le_bytes());
+        if write_index {
+            buf.extend_from_slice(&member_header(b"/", first));
+            buf.extend_from_slice(&(n as u32).to_be_bytes());
+            for &i in &self.sym_members {
+                buf.extend_from_slice(&offset(i).to_be_bytes());
             }
-            buf.extend_from_slice(&(n as u32).to_le_bytes());
-            for &(_, i) in &symbols {
-                buf.extend_from_slice(&((i + 1) as u16).to_le_bytes());
-            }
-            for (name, _) in symbols {
-                buf.extend_from_slice(name);
-                buf.push(0);
-            }
+            buf.extend_from_slice(&self.strings);
             if !buf.len().is_multiple_of(2) {
                 buf.push(0);
+            }
+
+            if self.coff {
+                let mut symbols: Vec<_> =
+                    self.strings.split(|&c| c == 0).zip(self.sym_members.iter().copied()).collect();
+                symbols.par_sort_unstable();
+                buf.extend_from_slice(&member_header(b"/", second));
+                buf.extend_from_slice(&(m as u32).to_le_bytes());
+                for i in 0..m {
+                    buf.extend_from_slice(&offset(i).to_le_bytes());
+                }
+                buf.extend_from_slice(&(n as u32).to_le_bytes());
+                for &(_, i) in &symbols {
+                    buf.extend_from_slice(&((i + 1) as u16).to_le_bytes());
+                }
+                for (name, _) in symbols {
+                    buf.extend_from_slice(name);
+                    buf.push(0);
+                }
+                if !buf.len().is_multiple_of(2) {
+                    buf.push(0);
+                }
             }
         }
         if !self.longnames.is_empty() {
@@ -608,14 +792,19 @@ impl<'a> Index<'a> {
 }
 
 fn member_header(name: &[u8], size: usize) -> [u8; 60] {
+    member_header_with_mtime(name, size, 0)
+}
+
+fn member_header_with_mtime(name: &[u8], size: usize, mtime: u64) -> [u8; 60] {
     let mut header = [b' '; 60];
     header[..name.len()].copy_from_slice(name);
     // The name table omits all metadata. The other members have a
-    // deterministic timestamp, owner and mode, as in llvm-lib.
+    // deterministic timestamp, owner and mode unless -U requested mtime.
     if name != b"//" {
-        for i in [16, 28, 34] {
-            header[i] = b'0';
-        }
+        let ts = if name == b"/" { 0 } else { mtime };
+        write!(&mut header[16..28], "{ts}").unwrap();
+        header[28] = b'0';
+        header[34] = b'0';
         header[40..43].copy_from_slice(if name == b"/" { b"0  " } else { b"644" });
     }
     write!(&mut header[48..58], "{size}").unwrap();
@@ -679,6 +868,41 @@ mod tests {
         let ms: Vec<_> = f3.members().collect();
         assert_eq!(ms.len(), 1);
         assert_eq!(ms[0].data, b"ALPHA2");
+
+        // Missing member returns error in t/d.
+        assert!(run_ar(&[s("ar"), s("t"), os(&lib3), s("missing.bin")]).is_err());
+        assert!(run_ar(&[s("ar"), s("d"), os(&lib3), s("missing.bin")]).is_err());
+
+        // `S` suppresses the `/` symbol index member.
+        let lib_no_idx = dir.join("noindex.a");
+        run_ar(&[s("ar"), s("rcS"), os(&lib_no_idx), os(&a), os(&b)]).unwrap();
+        let raw = std::fs::read(&lib_no_idx).unwrap();
+        assert!(raw.starts_with(b"!<arch>\n"));
+        assert_ne!(raw[8..24].trim_ascii_end(), b"/");
+
+        // `P` stores full path, `L` flattens nested archive members.
+        let lib_full = dir.join("full.a");
+        run_ar(&[s("ar"), s("rcP"), os(&lib_full), os(&a2)]).unwrap();
+        let f_full = reader::open(&Args::new(), &lib_full, false);
+        let full_names: Vec<_> = f_full.members().map(|m| m.name).collect();
+        assert_eq!(full_names.len(), 1);
+        assert!(full_names[0].windows(b"sub".len()).any(|w| w == b"sub"));
+
+        let lib_flat = dir.join("flat.a");
+        run_ar(&[s("ar"), s("rcL"), os(&lib_flat), os(&lib), os(&b)]).unwrap();
+        let f_flat = reader::open(&Args::new(), &lib_flat, false);
+        assert_eq!(f_flat.members().count(), 2);
+
+        let lib_flat_q = dir.join("flat_q.a");
+        run_ar(&[s("ar"), s("qcL"), os(&lib_flat_q), os(&lib), os(&b)]).unwrap();
+        let f_flat_q = reader::open(&Args::new(), &lib_flat_q, false);
+        assert_eq!(f_flat_q.members().count(), 3);
+
+        // `U` stores non-zero mtime from disk.
+        let lib_ts = dir.join("ts.a");
+        run_ar(&[s("ar"), s("rcU"), os(&lib_ts), os(&a)]).unwrap();
+        let ts_raw = std::fs::read(&lib_ts).unwrap();
+        assert!(read_archive_mtimes(&ts_raw).into_iter().all(|t| t > 0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

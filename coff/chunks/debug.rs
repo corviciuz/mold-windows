@@ -19,14 +19,22 @@ use crate::symbol::Origin;
 const ENTRY: u32 = 28;
 const CODEVIEW: u32 = 2;
 const EX_DLLCHARACTERISTICS: u32 = 20;
+const REPRO_HASH_LEN: u32 = 32;
+const REPRO_DATA_SIZE: u32 = 4 + REPRO_HASH_LEN;
+
+fn codeview_size(args: &Args) -> u32 {
+    args.pdb_alt_path.as_ref().map_or(0, |s| 25 + s.len() as u32)
+}
 
 pub fn directory_size(args: &Args) -> u32 {
     ENTRY * (u32::from(args.debug) + u32::from(args.cet_compat) + u32::from(args.brepro))
 }
 
 pub fn size(args: &Args) -> u32 {
-    let cv = args.pdb_alt_path.as_ref().map_or(0, |s| 24 + s.len() as u32 + 1);
-    directory_size(args) + 4 * u32::from(args.cet_compat) + cv
+    directory_size(args)
+        + 4 * u32::from(args.cet_compat)
+        + codeview_size(args)
+        + REPRO_DATA_SIZE * u32::from(args.brepro)
 }
 
 pub fn write(args: &Args, loc: Location, buf: &mut [u8]) {
@@ -47,17 +55,36 @@ pub fn write(args: &Args, loc: Location, buf: &mut [u8]) {
         offset += 4;
     }
     if let Some(path) = &args.pdb_alt_path {
-        add(buf, CODEVIEW, offset, 25 + path.len() as u32);
+        let cv = 25 + path.len() as u32;
+        add(buf, CODEVIEW, offset, cv);
         buf[offset..offset + 4].copy_from_slice(b"RSDS");
         // Zero the field before hashing the image and PDB together.
         buf[offset + 4..offset + 20].fill(0);
         write_ul32(&mut buf[offset + 20..], 1);
         write_cstr(&mut buf[offset + 24..], path.as_bytes());
+        offset += cv as usize;
     }
     if args.brepro {
-        let e = &mut buf[entry..];
-        write_ul32(&mut e[12..], crate::coff::IMAGE_DEBUG_TYPE_REPRO);
+        add(buf, crate::coff::IMAGE_DEBUG_TYPE_REPRO, offset, REPRO_DATA_SIZE);
+        write_ul32(&mut buf[offset..], REPRO_HASH_LEN);
+        // Zero until write_repro_hash runs after PDB GUID insertion.
+        buf[offset + 4..offset + REPRO_DATA_SIZE as usize].fill(0);
     }
+}
+
+/// Fills the `/brepro` debug record with a deterministic BLAKE3 digest of the image.
+/// Must run after `write_pdb` (so the RSDS GUID is present) and before PE checksum.
+pub fn write_repro_hash<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
+    if !ctx.args.brepro {
+        return;
+    }
+    let off = (ctx.chunk_location(ChunkId::Debug).file_offset
+        + directory_size(&ctx.args)
+        + 4 * u32::from(ctx.args.cet_compat)
+        + codeview_size(&ctx.args)
+        + 4) as usize;
+    let hash = pdb::image_hash(image);
+    image[off..off + REPRO_HASH_LEN as usize].copy_from_slice(&hash);
 }
 
 fn contribution(sec: &InputSection) -> Option<Contribution> {
@@ -132,7 +159,22 @@ fn publics<E: Target>(ctx: &Context<E>) -> Vec<Public<'static>> {
 }
 
 pub fn write_pdb<E: Target>(ctx: &Context<E>, image: &mut [u8]) -> Option<OutputFile> {
-    let path = ctx.args.pdb.as_deref()?;
+    let Some(path) = ctx.args.pdb.as_deref() else {
+        if let Some(stripped_path) = &ctx.args.pdb_stripped {
+            let guid: [u8; 16] = pdb::image_hash(image)[..16].try_into().unwrap();
+            let stripped = pdb::write_stripped(
+                stripped_path,
+                E::MACHINE,
+                guid,
+                ctx.args.pdb_page_size,
+                headers::section_headers::<E>(image, ctx.output_sections.len()),
+                publics(ctx),
+            )
+            .unwrap_or_else(|e| mold_common::fatal!("{}: {e}", stripped_path.display()));
+            stripped.close();
+        }
+        return None;
+    };
     let timer = ctx.timer("prepare_pdb");
     let inputs = timer.child("pdb_inputs");
     let (ids, modules): (Vec<_>, Vec<_>) =

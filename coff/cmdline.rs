@@ -112,6 +112,7 @@ pub struct Directives {
     pub checksum: bool,
     pub manifest_dependencies: Vec<String>,
     pub align_comm: Vec<(String, u32)>,
+    pub exclude_symbols: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -793,7 +794,9 @@ impl Directives {
                 }
             }
             "exclude-symbols" => {
-                let _ = required(value)?;
+                for item in required(value)?.split([',', ':']).filter(|x| !x.is_empty()) {
+                    self.exclude_symbols.push(item.to_owned());
+                }
             }
             // Compiler hints and features meaningful only for other targets.
             "editandcontinue" | "guardsym" | "throwingnew" | "inferasanlibs" => (),
@@ -1191,7 +1194,11 @@ impl Args {
                 }
                 "unresolved" => self.force_unresolved = true,
                 "multiple" => self.force_multiple = true,
-                "unify" | "no" => {}
+                "no" => {
+                    self.force_unresolved = false;
+                    self.force_multiple = false;
+                }
+                "unify" => opts.warnings.push("ignoring unsupported /force:unify".into()),
                 s => return Err(format!("unsupported /force option: {s}")),
             },
             "fat-lto-objects" if value.is_none() => self.fat_lto_objects = true,
@@ -1470,6 +1477,15 @@ mod tests {
         assert!(a.fat_lto_objects);
         assert_eq!(a.linkrepro_dir.as_deref(), Some(Path::new("repro_out")));
         assert!(a.repro.is_some());
+
+        let reset = options(&["/force", "/force:no", "a.obj"]).unwrap();
+        assert!(!reset.force_unresolved);
+        assert!(!reset.force_multiple);
+
+        let mut d = Directives::default();
+        let mut ex = HashSet::new();
+        directive(b"/exclude-symbols:foo,bar:baz", &mut d, &mut ex).unwrap();
+        assert_eq!(d.exclude_symbols, ["foo", "bar", "baz"]);
     }
 
     #[test]

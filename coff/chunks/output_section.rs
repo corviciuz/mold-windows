@@ -739,6 +739,7 @@ fn insert_range_islands<E: Target>(ctx: &mut Context<E>) {
     let thunk_sz = E::RANGE_THUNK_SIZE;
     crate::writer::assign_symbol_addresses(ctx);
 
+    let mut converged = false;
     for _round in 0..8 {
         let mut changed = false;
         let text_rva = ctx.output_sections[text_idx].hdr.virtual_address.get();
@@ -799,6 +800,12 @@ fn insert_range_islands<E: Target>(ctx: &mut Context<E>) {
                     && let Some(old_entries) = islands_by_pos.get_mut(&old_pos)
                 {
                     old_entries.retain(|e| (e.0, e.1) != key);
+                    for (new_slot, &(s_id, r_off, _)) in old_entries.iter().enumerate() {
+                        assigned.insert((s_id, r_off), (old_pos, new_slot));
+                    }
+                    if old_entries.is_empty() {
+                        islands_by_pos.remove(&old_pos);
+                    }
                 }
                 let entries = islands_by_pos.entry(after_pos).or_default();
                 let slot_idx = entries.len();
@@ -809,6 +816,7 @@ fn insert_range_islands<E: Target>(ctx: &mut Context<E>) {
         }
 
         if !changed {
+            converged = true;
             break;
         }
 
@@ -876,6 +884,9 @@ fn insert_range_islands<E: Target>(ctx: &mut Context<E>) {
         }
         assign_members(ctx);
         crate::writer::assign_symbol_addresses(ctx);
+    }
+    if !converged {
+        fatal!("ARM64 range extension islands failed to converge");
     }
 
     if ctx.range_islands.is_empty() {

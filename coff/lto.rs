@@ -494,6 +494,29 @@ fn producer_version(data: &'static [u8]) -> Option<u32> {
     std::str::from_utf8(version.split(|&b| b == b'.').next()?).ok()?.parse().ok()
 }
 
+/// Inspects a bitcode module's IRSymtab triple without loading libLTO or leaking memory.
+pub fn peek_machine(data: &[u8]) -> Option<u16> {
+    use crate::coff::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386};
+    let bc = bitcode(data)?;
+    let (symtab, strtab) = read_tables(bc)?;
+    let hdr = symtab.get(..76)?;
+    if !matches!(read_ul32(hdr), 3 | 4) {
+        return None;
+    }
+    let off = read_ul32(&hdr[44..]) as usize;
+    let len = read_ul32(&hdr[48..]) as usize;
+    let triple = strtab.get(off..)?.get(..len)?;
+    if supports_machine(triple, IMAGE_FILE_MACHINE_I386) {
+        Some(IMAGE_FILE_MACHINE_I386)
+    } else if supports_machine(triple, IMAGE_FILE_MACHINE_ARM64) {
+        Some(IMAGE_FILE_MACHINE_ARM64)
+    } else if supports_machine(triple, IMAGE_FILE_MACHINE_AMD64) {
+        Some(IMAGE_FILE_MACHINE_AMD64)
+    } else {
+        None
+    }
+}
+
 /// Reading the table directly avoids decoding IR for unused archive
 /// members. It also gives us the sizes of COMMON symbols, which the
 /// libLTO C API omits. ThinLTO needs the largest size across all inputs.
@@ -762,13 +785,18 @@ fn compile_thin(
     }
     let mut cache = None;
     let mut cache_policy = None;
+    if let Some(raw) = &args.lto_cache_policy {
+        let parsed = parse_cache_policy(raw)?;
+        if args.thin_lto_cache.is_none() {
+            mold_common::warn!("ignoring LTO cache policy without cache directory");
+        } else {
+            cache_policy = Some(parsed);
+        }
+    }
     if let Some(path) = &args.thin_lto_cache {
         std::fs::create_dir_all(path)
             .map_err(|e| format!("LTO: cannot create cache {}: {e}", path.display()))?;
         cache = Some(CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?);
-        if let Some(raw) = &args.lto_cache_policy {
-            cache_policy = Some(parse_cache_policy(raw)?);
-        }
     }
 
     // SAFETY: all inputs, names and cache paths live until the ThinLTO

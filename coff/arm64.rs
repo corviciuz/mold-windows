@@ -54,7 +54,14 @@ impl Target for Arm64 {
     const IMPORT_THUNK_SIZE: u32 = 12;
     const DELAY_THUNK_SIZE: u32 = 12;
     const DELAY_STUB_SIZE: u32 = 96;
-    const DELAY_UNWIND: &'static [u8] = &[];
+    // PE32+ ARM64 .xdata: FuncLen=24 (96 B), Ver=0, X=0, E=0, EpilogCount=1, CodeWords=1;
+    // epilog starts at insn 22 (`ldp x29, x30, [sp], #208`), index 0;
+    // code 0x99 = save_fplr_x(208) (`stp/ldp x29, x30, [sp, #-208]!`), 0xe4 = end.
+    const DELAY_UNWIND: &'static [u8] = &[
+        0x18, 0x00, 0x40, 0x08, // header
+        0x16, 0x00, 0x00, 0x00, // epilog scope (start offset 22, code index 0)
+        0x99, 0xe4, 0xe4, 0xe4, // unwind codes
+    ];
     const RUNTIME_FUNCTION_SIZE: usize = 8;
     const RANGE_THUNK_SIZE: u32 = 12;
     const CV_MACHINE: u16 = CV_CFL_ARM64;
@@ -218,28 +225,38 @@ impl Target for Arm64 {
             }
             IMAGE_REL_ARM64_PAGEOFFSET_12A => {
                 let insn = read_ul32(buf);
-                write_ul32(buf, (insn & 0xffc0_03ff) | (((s_va as u32) & 0xfff) << 10));
+                let addend = (insn >> 10) & 0xfff;
+                let imm = (s_va as u32).wrapping_add(addend) & 0xfff;
+                write_ul32(buf, (insn & 0xffc0_03ff) | (imm << 10));
             }
             IMAGE_REL_ARM64_PAGEOFFSET_12L => {
                 let insn = read_ul32(buf);
                 let scale = ldr_str_scale(insn);
-                write_ul32(buf, (insn & 0xffc0_03ff) | ((((s_va as u32) & 0xfff) >> scale) << 10));
+                let addend = ((insn >> 10) & 0xfff) << scale;
+                let imm = ((s_va as u32).wrapping_add(addend) & 0xfff) >> scale;
+                write_ul32(buf, (insn & 0xffc0_03ff) | (imm << 10));
             }
             IMAGE_REL_ARM64_SECREL => {
                 write_ul32(buf, target.offset.wrapping_add(read_ul32(buf)));
             }
             IMAGE_REL_ARM64_SECREL_LOW12A => {
                 let insn = read_ul32(buf);
-                write_ul32(buf, (insn & 0xffc0_03ff) | ((target.offset & 0xfff) << 10));
+                let addend = (insn >> 10) & 0xfff;
+                let imm = target.offset.wrapping_add(addend) & 0xfff;
+                write_ul32(buf, (insn & 0xffc0_03ff) | (imm << 10));
             }
             IMAGE_REL_ARM64_SECREL_HIGH12A => {
                 let insn = read_ul32(buf);
-                write_ul32(buf, (insn & 0xffc0_03ff) | (((target.offset >> 12) & 0xfff) << 10));
+                let addend = ((insn >> 10) & 0xfff) << 12;
+                let imm = (target.offset.wrapping_add(addend) >> 12) & 0xfff;
+                write_ul32(buf, (insn & 0xffc0_03ff) | (imm << 10));
             }
             IMAGE_REL_ARM64_SECREL_LOW12L => {
                 let insn = read_ul32(buf);
                 let scale = ldr_str_scale(insn);
-                write_ul32(buf, (insn & 0xffc0_03ff) | (((target.offset & 0xfff) >> scale) << 10));
+                let addend = ((insn >> 10) & 0xfff) << scale;
+                let imm = (target.offset.wrapping_add(addend) & 0xfff) >> scale;
+                write_ul32(buf, (insn & 0xffc0_03ff) | (imm << 10));
             }
             IMAGE_REL_ARM64_SECTION => {
                 if target.section == 0 {
@@ -300,5 +317,30 @@ mod tests {
         assert_eq!(u32::from_le_bytes(stub[40..44].try_into().unwrap()), 0xaa11_03e0);
         assert_eq!(u32::from_le_bytes(stub[44..48].try_into().unwrap()), 0xd503_201f);
         assert_eq!(u32::from_le_bytes(stub[48..52].try_into().unwrap()), 0x9400_0034);
+
+        // Non-zero addends must be preserved in PAGEOFFSET_12A/12L and SECREL_* relocs.
+        let mut add = (0x9100_0001u32 | (0x10 << 10)).to_le_bytes();
+        Arm64::relocate(&ctx, &mut add, IMAGE_REL_ARM64_PAGEOFFSET_12A, target, place).unwrap();
+        assert_eq!((u32::from_le_bytes(add) >> 10) & 0xfff, 0x58);
+
+        let mut ldr_add = (0xf940_0021u32 | (2 << 10)).to_le_bytes(); // +16 bytes
+        Arm64::relocate(&ctx, &mut ldr_add, IMAGE_REL_ARM64_PAGEOFFSET_12L, target, place).unwrap();
+        assert_eq!((u32::from_le_bytes(ldr_add) >> 10) & 0xfff, (0x48 + 0x10) >> 3);
+
+        let mut sec_hi = (0x9100_0001u32 | (1 << 10)).to_le_bytes();
+        Arm64::relocate(
+            &ctx,
+            &mut sec_hi,
+            IMAGE_REL_ARM64_SECREL_HIGH12A,
+            Address { rva: 0x2500, section: 2, offset: 0x2500 },
+            place,
+        )
+        .unwrap();
+        assert_eq!((u32::from_le_bytes(sec_hi) >> 10) & 0xfff, 3);
+
+        assert_eq!(Arm64::DELAY_UNWIND.len(), 12);
+        let hdr = read_ul32(&Arm64::DELAY_UNWIND[0..4]);
+        assert_eq!(hdr & 0x3ffff, Arm64::DELAY_STUB_SIZE / 4);
+        assert_eq!(Arm64::DELAY_UNWIND[8], 0x99);
     }
 }

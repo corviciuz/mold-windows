@@ -203,21 +203,24 @@ pub fn expand_windows_response_files(argv: Vec<OsString>) -> Vec<Cow<'static, Os
     args
 }
 
-pub fn decode_windows_response_bytes<'a>(path: &Path, data: &'a [u8]) -> Cow<'a, [u8]> {
+pub fn try_decode_windows_response_bytes<'a>(data: &'a [u8]) -> Result<Cow<'a, [u8]>, &'static str> {
     if let Some(rest) = data.strip_prefix(&[0xFF, 0xFE]) {
         if rest.len() % 2 != 0 {
-            fatal!("{}: truncated UTF-16 LE response file", path.display());
+            return Err("truncated UTF-16 LE response file");
         }
         let units: Vec<u16> =
             rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let text = String::from_utf16(&units)
-            .unwrap_or_else(|_| fatal!("{}: invalid UTF-16 LE response file", path.display()));
-        Cow::Owned(text.into_bytes())
+        let text = String::from_utf16(&units).map_err(|_| "invalid UTF-16 LE response file")?;
+        Ok(Cow::Owned(text.into_bytes()))
     } else if let Some(rest) = data.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        Cow::Borrowed(rest)
+        Ok(Cow::Borrowed(rest))
     } else {
-        Cow::Borrowed(data)
+        Ok(Cow::Borrowed(data))
     }
+}
+
+pub fn decode_windows_response_bytes<'a>(path: &Path, data: &'a [u8]) -> Cow<'a, [u8]> {
+    try_decode_windows_response_bytes(data).unwrap_or_else(|e| fatal!("{}: {e}", path.display()))
 }
 
 fn read_windows_response_file(path: &Path, depth: usize) -> Vec<Cow<'static, OsStr>> {

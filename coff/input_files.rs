@@ -187,11 +187,14 @@ impl InputFile {
                     FileKind::ResourceObject(obj)
                 } else if fat_lto_objects
                     && let Some(bc_hdr) = obj.sections.iter().find(|s| &s.name == b".llvmbc\0")
-                    && let Ok(bc_data) = obj.section_data(bc_hdr)
-                    && matches!(get_file_type(bc_data), FileType::Bitcode)
                 {
-                    input.data = bc_data;
-                    FileKind::Bitcode(&[])
+                    let bc_data = obj.section_data(bc_hdr)?;
+                    if matches!(get_file_type(bc_data), FileType::Bitcode) {
+                        input.data = bc_data;
+                        FileKind::Bitcode(&[])
+                    } else {
+                        return Err("invalid LLVM bitcode in .llvmbc section".into());
+                    }
                 } else {
                     for hdr in obj.sections {
                         if &hdr.name == b".drectve" {

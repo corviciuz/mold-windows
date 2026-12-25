@@ -323,6 +323,9 @@ fn write_headers<E: Target>(ctx: &Context<E>, directories: [(u32, u32); 16], buf
         }
         .write(&mut buf[OPTIONAL..]);
     } else {
+        let pe32_u32 = |val: u64, name: &str| {
+            u32::try_from(val).unwrap_or_else(|_| fatal!("{name} exceeds 4 GiB for PE32: {val:#x}"))
+        };
         OptionalHeader32 {
             magic: U16::new(0x10b),
             linker_version: [14, 0],
@@ -332,7 +335,7 @@ fn write_headers<E: Target>(ctx: &Context<E>, directories: [(u32, u32); 16], buf
             entry: U32::new(entry),
             code_base: U32::new(code_base),
             data_base: U32::new(data_base),
-            image_base: U32::new(ctx.image_base as u32),
+            image_base: U32::new(pe32_u32(ctx.image_base, "image base")),
             section_align: U32::new(args.section_align),
             file_align: U32::new(args.file_align),
             os_version: version(args.os_version.unwrap_or(subsystem_version)),
@@ -342,10 +345,10 @@ fn write_headers<E: Target>(ctx: &Context<E>, directories: [(u32, u32); 16], buf
             headers_size: U32::new(ctx.headers_size),
             subsystem: U16::new(args.subsystem.unwrap()),
             dll_characteristics: U16::new(dll_characteristics::<E>(args)),
-            stack_reserve: U32::new(args.stack.0 as u32),
-            stack_commit: U32::new(args.stack.1 as u32),
-            heap_reserve: U32::new(args.heap.0 as u32),
-            heap_commit: U32::new(args.heap.1 as u32),
+            stack_reserve: U32::new(pe32_u32(args.stack.0, "stack reserve")),
+            stack_commit: U32::new(pe32_u32(args.stack.1, "stack commit")),
+            heap_reserve: U32::new(pe32_u32(args.heap.0, "heap reserve")),
+            heap_commit: U32::new(pe32_u32(args.heap.1, "heap commit")),
             num_directories: U32::new(directories.len() as u32),
             directories: directories.map(|(rva, size)| [U32::new(rva), U32::new(size)]),
             ..Default::default()

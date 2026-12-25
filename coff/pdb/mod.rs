@@ -221,20 +221,20 @@ pub fn write_stripped(
     let (gsi, records) = gsi::globals(&mut [], pubs)?;
     let dbi = dbi::build_stripped(machine, sections)?;
     let info = names::stripped_info(&guid);
-    let empty_type = |hash_stream: u16| {
+    let empty_type = || {
         let mut h = vec![0u8; 56];
         mold_common::endian::write_ul32(&mut h[..4], 20040203); // TPI v80
         mold_common::endian::write_ul32(&mut h[4..8], 56);
         mold_common::endian::write_ul32(&mut h[8..12], 0x1000);
         mold_common::endian::write_ul32(&mut h[12..16], 0x1000);
-        h[20..22].copy_from_slice(&hash_stream.to_le_bytes());
-        h[22..24].copy_from_slice(&u16::MAX.to_le_bytes());
+        h[20..22].copy_from_slice(&u16::MAX.to_le_bytes()); // no hash stream
+        h[22..24].copy_from_slice(&u16::MAX.to_le_bytes()); // no aux hash stream
         mold_common::endian::write_ul32(&mut h[24..28], 4); // HashKeySize
-        mold_common::endian::write_ul32(&mut h[28..32], 0x3ffff); // NumHashBuckets
+        mold_common::endian::write_ul32(&mut h[28..32], 0x3ffff); // NumHashBuckets (required by LLVM reader)
         h
     };
-    let tpi_hdr = empty_type(TPI_HASH);
-    let ipi_hdr = empty_type(IPI_HASH);
+    let tpi_hdr = empty_type();
+    let ipi_hdr = empty_type();
     let mut lengths = vec![0usize; MODULES as usize];
     lengths[INFO] = info.len();
     lengths[TPI] = tpi_hdr.len();
@@ -460,6 +460,17 @@ impl Output<'_> {
     }
 }
 
+/// Deterministic parallel 32-byte BLAKE3 hash of the PE image bytes.
+pub fn image_hash(image: &[u8]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&(image.len() as u64).to_le_bytes());
+    let chunks: Vec<&[u8]> = image.chunks(4 << 20).collect();
+    let hashes: Vec<_> =
+        chunks.into_par_iter().with_max_len(1).map(|data| *blake3::hash(data).as_bytes()).collect();
+    hash.update(hashes.as_flattened());
+    *hash.finalize().as_bytes()
+}
+
 /// A debugger uses the GUID and age to decide whether it can reuse a
 /// cached PDB. The image alone does not identify a PDB. Changing just
 /// the line numbers, the compiler PDB or a NatVis file can leave the
@@ -502,6 +513,31 @@ mod tests {
         let root = Some(Path::new("/tmp"));
         assert_eq!(absolute_path(br"..\test.cpp", root), b"/test.cpp");
         assert_eq!(absolute_path(br"c:\src\test.cpp", root), br"c:\src\test.cpp");
+    }
+
+    #[test]
+    fn stripped_pdb_has_empty_type_headers_without_dangling_hash_stream() {
+        let dir = std::env::temp_dir().join(format!("mold-stripped-pdb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.pdb");
+        let guid = [0x11u8; 16];
+        let out = write_stripped(&path, crate::coff::IMAGE_FILE_MACHINE_AMD64, guid, None, &[], vec![])
+            .unwrap();
+        out.close();
+        let data = std::fs::read(&path).unwrap();
+        let tpi = msf::read_stream(&data, TPI as u32).unwrap();
+        let ipi = msf::read_stream(&data, IPI as u32).unwrap();
+        assert_eq!(read_ul16(&tpi[20..22]), u16::MAX);
+        assert_eq!(read_ul16(&ipi[20..22]), u16::MAX);
+        assert_eq!(read_ul32(&tpi[28..32]), 0x3ffff);
+        assert_eq!(read_ul32(&ipi[28..32]), 0x3ffff);
+        let dbi = msf::read_stream(&data, DBI as u32).unwrap();
+        assert_eq!(read_ul16(&dbi[56..58]), 0x0002);
+        assert_eq!(read_ul16(&dbi[58..60]), crate::coff::IMAGE_FILE_MACHINE_AMD64);
+        assert_eq!(image_hash(b"hello"), image_hash(b"hello"));
+        assert_ne!(image_hash(b"hello"), image_hash(b"world"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
