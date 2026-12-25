@@ -1,7 +1,7 @@
 //! Generate the application's XML manifest. Embedded manifests share
 //! the normal resource directory with .res inputs.
 
-use std::collections::HashSet;
+use hashbrown::HashSet;
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -91,12 +91,15 @@ fn manifest_xml(args: &Args, dependencies: &[String]) -> Vec<u8> {
 // Look it up in absolute PATH entries so the input directory cannot
 // supply an mt.exe through Windows' executable search order.
 fn merge_manifests(xml: &[u8], inputs: &[PathBuf]) -> Result<Vec<u8>, String> {
-    let name = if cfg!(windows) { "mt.exe" } else { "llvm-mt" };
+    let candidates: &[&str] = if cfg!(windows) {
+        &["mt.exe", "llvm-mt.exe", "llvm-mt"]
+    } else {
+        &["llvm-mt", "mt"]
+    };
     let tool = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|p| p.is_absolute())
-        .map(|p| p.join(name))
-        .find(|p| p.is_file())
-        .ok_or_else(|| format!("/manifestinput requires {name} on PATH"))?;
+        .find_map(|p| candidates.iter().map(|n| p.join(n)).find(|c| c.is_file()))
+        .ok_or_else(|| format!("/manifestinput requires {} on PATH", candidates[0]))?;
 
     let dir = temp_dir()?;
     let result = run_mt(&tool, &dir, xml, inputs);

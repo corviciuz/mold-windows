@@ -328,7 +328,18 @@ pub fn replace_file(tmp: &Path, dest: &Path) -> io::Result<()> {
 
     // If an in-use executable/DLL prevents direct replacement, rename it aside
     // before moving the new output into place. Preserve the original extension.
-    let mut backup_name = dest.file_name().unwrap_or_default().to_os_string();
+    let base_name = dest.file_name().unwrap_or_default();
+    let stale_prefix = format!("{}.mold-old-", base_name.to_string_lossy());
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()).or(Some(Path::new(".")))
+        && let Ok(entries) = std::fs::read_dir(parent)
+    {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&stale_prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let mut backup_name = base_name.to_os_string();
     backup_name.push(format!(".mold-old-{}", std::process::id()));
     let backup = dest.with_file_name(backup_name);
     let backup_w = to_wide_nul(&backup);

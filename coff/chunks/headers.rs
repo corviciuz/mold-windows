@@ -141,6 +141,7 @@ pub fn write<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
     }
     if dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE].1 == 0
         && let Some(rsrc) = ctx.output_sections.iter().find(|s| s.name == b".rsrc")
+        && rsrc.hdr.virtual_size.get() >= 16
     {
         dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE] =
             (rsrc.hdr.virtual_address.get(), rsrc.hdr.virtual_size.get());

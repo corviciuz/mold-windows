@@ -59,7 +59,68 @@ pub fn acquire_global_lock() {
 }
 
 #[cfg(windows)]
-pub fn acquire_global_lock() {}
+mod win {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::Mutex;
+
+    type Handle = *mut c_void;
+    const INFINITE: u32 = u32::MAX;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED: u32 = 0x80;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(attrs: *mut c_void, initial_owner: i32, name: *const u16) -> Handle;
+        fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
+        fn ReleaseMutex(handle: Handle) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    struct MutexHandle(Handle);
+    unsafe impl Send for MutexHandle {}
+
+    static LOCK_MUTEX: Mutex<Option<MutexHandle>> = Mutex::new(None);
+
+    pub fn acquire() {
+        let user = std::env::var_os("USERNAME").unwrap_or_default();
+        let mut name: Vec<u16> =
+            "Local\\mold-global-lock-".encode_utf16().collect();
+        // Replace '\' so the user name cannot create extra object namespaces.
+        for u in user.encode_wide() {
+            name.push(if u == b'\\' as u16 { b'_' as u16 } else { u });
+        }
+        name.push(0);
+        // SAFETY: name is NUL-terminated; WaitForSingleObject serializes callers
+        // and handles abandoned mutexes if a previous mold process crashed.
+        let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return;
+        }
+        let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+        if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+            unsafe { CloseHandle(handle) };
+            return;
+        }
+        *LOCK_MUTEX.lock().unwrap() = Some(MutexHandle(handle));
+    }
+
+    pub fn release() {
+        if let Some(MutexHandle(handle)) = LOCK_MUTEX.lock().unwrap().take() {
+            unsafe {
+                ReleaseMutex(handle);
+                CloseHandle(handle);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn acquire_global_lock() {
+    if std::env::var_os("MOLD_JOBS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        win::acquire();
+    }
+}
 
 #[cfg(not(windows))]
 pub fn release_global_lock() {
@@ -67,4 +128,17 @@ pub fn release_global_lock() {
 }
 
 #[cfg(windows)]
-pub fn release_global_lock() {}
+pub fn release_global_lock() {
+    win::release();
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_lock_acquire_and_release() {
+        win::acquire();
+        win::release();
+    }
+}

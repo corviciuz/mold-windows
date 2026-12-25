@@ -71,6 +71,17 @@ impl Target for X86_64 {
         }
     }
 
+    fn reloc_width(ty: u16) -> Option<usize> {
+        Some(match ty {
+            IMAGE_REL_AMD64_ABSOLUTE => 0,
+            IMAGE_REL_AMD64_ADDR64 => 8,
+            IMAGE_REL_AMD64_SECTION => 2,
+            IMAGE_REL_AMD64_SECREL7 => 1,
+            IMAGE_REL_AMD64_ADDR32..=IMAGE_REL_AMD64_REL32_5 | IMAGE_REL_AMD64_SECREL => 4,
+            _ => return None,
+        })
+    }
+
     #[inline]
     fn relocate(
         ctx: &Context<Self>,
@@ -79,13 +90,10 @@ impl Target for X86_64 {
         target: Address,
         place: Address,
     ) -> Result<(), &'static str> {
-        let size = match ty {
-            IMAGE_REL_AMD64_ABSOLUTE => return Ok(()),
-            IMAGE_REL_AMD64_ADDR64 => 8,
-            IMAGE_REL_AMD64_SECTION => 2,
-            IMAGE_REL_AMD64_SECREL7 => 1,
-            IMAGE_REL_AMD64_ADDR32..=IMAGE_REL_AMD64_REL32_5 | IMAGE_REL_AMD64_SECREL => 4,
-            _ => return Err("unsupported AMD64 relocation"),
+        let size = match Self::reloc_width(ty) {
+            Some(0) => return Ok(()),
+            Some(n) => n,
+            None => return Err("unsupported AMD64 relocation"),
         };
         if buf.len() < size {
             return Err("relocation extends past end of section");

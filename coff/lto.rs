@@ -324,8 +324,14 @@ struct Generator {
 
 impl Drop for Generator {
     fn drop(&mut self) {
+        // shortcut: MSYS2/LLVM 23 libLTO.dll crashes (0xC0000005) inside
+        // lto_codegen_dispose after lto_codegen_compile; mold exits via
+        // exit_after_cleanup(0), so skip disposal on Windows until LLVM fixes it.
+        #[cfg(not(windows))]
         // SAFETY: we own a non-null generator and all modules are disposed.
-        unsafe { (self.plugin.lto_codegen_dispose)(self.handle) }
+        unsafe {
+            (self.plugin.lto_codegen_dispose)(self.handle)
+        }
     }
 }
 
@@ -492,6 +498,240 @@ fn producer_version(data: &'static [u8]) -> Option<u32> {
     let (symtab, strtab) = read_tables(data)?;
     let version = read_string(symtab.get(4..12)?, strtab)?;
     std::str::from_utf8(version.split(|&b| b == b'.').next()?).ok()?.parse().ok()
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit: 0 }
+    }
+
+    fn total_bits(&self) -> usize {
+        self.data.len() * 8
+    }
+
+    fn read(&mut self, n: u32) -> Option<u64> {
+        let mut val = 0u64;
+        for i in 0..n {
+            let byte = *self.data.get(self.bit >> 3)?;
+            val |= u64::from((byte >> (self.bit & 7)) & 1) << i;
+            self.bit += 1;
+        }
+        Some(val)
+    }
+
+    fn vbr(&mut self, w: u32) -> Option<u64> {
+        if !(2..=32).contains(&w) {
+            return None;
+        }
+        let mask = (1u64 << (w - 1)) - 1;
+        let cont = 1u64 << (w - 1);
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let piece = self.read(w)?;
+            val |= (piece & mask).checked_shl(shift)?;
+            if piece & cont == 0 {
+                return Some(val);
+            }
+            shift = shift.checked_add(w - 1)?;
+            if shift >= 64 {
+                return None;
+            }
+        }
+    }
+
+    fn align32(&mut self) -> Option<()> {
+        let rem = self.bit & 31;
+        if rem != 0 {
+            self.bit = self.bit.checked_add(32 - rem)?;
+        }
+        (self.bit <= self.total_bits()).then_some(())
+    }
+
+    fn skip_bits(&mut self, n: usize) -> Option<()> {
+        self.bit = self.bit.checked_add(n)?;
+        (self.bit <= self.total_bits()).then_some(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AbbrevOp {
+    Literal,
+    Fixed(u32),
+    Vbr(u32),
+    Array,
+    Char6,
+    Blob,
+}
+
+fn read_abbrev_def(br: &mut BitReader<'_>) -> Option<Vec<AbbrevOp>> {
+    let n = usize::try_from(br.vbr(5)?).ok()?;
+    let mut ops = Vec::with_capacity(n);
+    for _ in 0..n {
+        if br.read(1)? != 0 {
+            br.vbr(8)?;
+            ops.push(AbbrevOp::Literal);
+        } else {
+            match br.read(3)? {
+                1 => ops.push(AbbrevOp::Fixed(u32::try_from(br.vbr(5)?).ok()?)),
+                2 => ops.push(AbbrevOp::Vbr(u32::try_from(br.vbr(5)?).ok()?)),
+                3 => ops.push(AbbrevOp::Array),
+                4 => ops.push(AbbrevOp::Char6),
+                5 => ops.push(AbbrevOp::Blob),
+                _ => return None,
+            }
+        }
+    }
+    Some(ops)
+}
+
+fn skip_abbrev_record(br: &mut BitReader<'_>, ops: &[AbbrevOp]) -> Option<()> {
+    let mut i = 0;
+    while i < ops.len() {
+        match ops[i] {
+            AbbrevOp::Literal => {}
+            AbbrevOp::Fixed(w) => br.skip_bits(usize::try_from(w).ok()?)?,
+            AbbrevOp::Vbr(w) => {
+                br.vbr(w)?;
+            }
+            AbbrevOp::Char6 => br.skip_bits(6)?,
+            AbbrevOp::Blob => {
+                let len = usize::try_from(br.vbr(6)?).ok()?;
+                br.align32()?;
+                br.skip_bits(len.checked_mul(8)?)?;
+                br.align32()?;
+            }
+            AbbrevOp::Array => {
+                let cnt = usize::try_from(br.vbr(6)?).ok()?;
+                let elem = *ops.get(i + 1)?;
+                i += 1;
+                match elem {
+                    AbbrevOp::Literal => {}
+                    AbbrevOp::Fixed(w) => br.skip_bits(cnt.checked_mul(usize::try_from(w).ok()?)?)?,
+                    AbbrevOp::Char6 => br.skip_bits(cnt.checked_mul(6)?)?,
+                    AbbrevOp::Vbr(w) => {
+                        for _ in 0..cnt {
+                            br.vbr(w)?;
+                        }
+                    }
+                    AbbrevOp::Array | AbbrevOp::Blob => return None,
+                }
+            }
+        }
+        i += 1;
+    }
+    Some(())
+}
+
+/// Detects whether an LLVM bitcode module contains a ThinLTO summary block
+/// (`GLOBALVAL_SUMMARY_BLOCK_ID = 20`) vs Full LTO (`24`) without calling libLTO.
+/// Returns `None` on unrecognized/malformed bitcode so callers can fall back to `libLTO`.
+fn detect_thin_lto(data: &[u8]) -> Option<bool> {
+    const MODULE_BLOCK_ID: u64 = 8;
+    const BLOCKINFO_BLOCK_ID: u64 = 0;
+    const GLOBALVAL_SUMMARY_BLOCK_ID: u64 = 20;
+    const FULL_LTO_GLOBALVAL_SUMMARY_BLOCK_ID: u64 = 24;
+
+    let mut rest = data.strip_prefix(BITCODE)?;
+    while !rest.is_empty() {
+        let hdr = rest.get(..8)?;
+        let code = read_ul32(hdr);
+        if code & 3 != 1 || (code >> 2) & 0x80 != 0 {
+            return None;
+        }
+        let bid = u64::from((code >> 2) & 0x7f);
+        let cw = code >> 10;
+        let size = (read_ul32(&hdr[4..]) as usize).checked_mul(4)?;
+        let (body, next) = rest[8..].split_at_checked(size)?;
+        rest = next;
+        if bid != MODULE_BLOCK_ID {
+            continue;
+        }
+        if cw == 0 || cw > 32 {
+            return None;
+        }
+        let mut br = BitReader::new(body);
+        let mut abbrevs: Vec<Vec<AbbrevOp>> = Vec::new();
+        while br.bit + cw as usize <= br.total_bits() {
+            match br.read(cw)? {
+                0 => {
+                    br.align32()?;
+                    return Some(false);
+                }
+                1 => {
+                    let sbid = br.vbr(8)?;
+                    let sw = u32::try_from(br.vbr(4)?).ok()?;
+                    br.align32()?;
+                    let words = usize::try_from(br.read(32)?).ok()?;
+                    let sub_bytes = words.checked_mul(4)?;
+                    if sbid == GLOBALVAL_SUMMARY_BLOCK_ID {
+                        return Some(true);
+                    }
+                    if sbid == FULL_LTO_GLOBALVAL_SUMMARY_BLOCK_ID {
+                        return Some(false);
+                    }
+                    if sbid == BLOCKINFO_BLOCK_ID {
+                        let start = br.bit >> 3;
+                        let sub = body.get(start..)?.get(..sub_bytes)?;
+                        let mut sbr = BitReader::new(sub);
+                        let mut cur_bid = u64::MAX;
+                        while sbr.bit + sw as usize <= sbr.total_bits() {
+                            match sbr.read(sw)? {
+                                0 => {
+                                    sbr.align32()?;
+                                    break;
+                                }
+                                2 => {
+                                    let def = read_abbrev_def(&mut sbr)?;
+                                    if cur_bid == MODULE_BLOCK_ID {
+                                        abbrevs.push(def);
+                                    }
+                                }
+                                3 => {
+                                    // code=1 is SETBID; BLOCKNAME (2) / SETRECORDNAME (3) are ignored.
+                                    let rec = sbr.vbr(6)?;
+                                    let cnt = usize::try_from(sbr.vbr(6)?).ok()?;
+                                    let mut first = 0u64;
+                                    for j in 0..cnt {
+                                        let v = sbr.vbr(6)?;
+                                        if j == 0 {
+                                            first = v;
+                                        }
+                                    }
+                                    if rec == 1 && cnt >= 1 {
+                                        cur_bid = first;
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        }
+                        br.skip_bits(sub_bytes.checked_mul(8)?)?;
+                    } else {
+                        br.skip_bits(sub_bytes.checked_mul(8)?)?;
+                    }
+                }
+                2 => abbrevs.push(read_abbrev_def(&mut br)?),
+                3 => {
+                    br.vbr(6)?;
+                    let cnt = usize::try_from(br.vbr(6)?).ok()?;
+                    for _ in 0..cnt {
+                        br.vbr(6)?;
+                    }
+                }
+                id => {
+                    let ops = abbrevs.get(usize::try_from(id - 4).ok()?)?;
+                    skip_abbrev_record(&mut br, ops)?;
+                }
+            }
+        }
+        return Some(false);
+    }
+    Some(false)
 }
 
 /// Inspects a bitcode module's IRSymtab triple without loading libLTO or leaking memory.
@@ -884,6 +1124,7 @@ fn compile(
     let cg = Generator::new(Some(args))?;
     let p = cg.plugin;
     let reader = p.version();
+    let fallback_lock = Mutex::new(());
     let classified: Vec<_> = inputs
         .par_iter()
         .map(|file| {
@@ -901,7 +1142,13 @@ fn compile(
                      Set MOLD_LTO_LIBRARY to the matching library"
                 ));
             }
-            let is_thin = p.is_thin(&path, ir)?;
+            let is_thin = match detect_thin_lto(ir) {
+                Some(thin) => thin,
+                None => {
+                    let _guard = fallback_lock.lock().unwrap();
+                    p.is_thin(&path, ir)?
+                }
+            };
             Ok(((path, ir), is_thin))
         })
         .collect::<Result<_, _>>()?;
@@ -1278,5 +1525,60 @@ mod tests {
         assert_eq!(parse_cache_policy("prune_interval=-1").unwrap().prune_interval, Some(-1));
         assert!(parse_cache_policy("cache_size=101%").is_err());
         assert!(parse_cache_policy("unknown=1").is_err());
+    }
+
+    #[test]
+    fn detects_thinlto_and_full_lto_summary_blocks() {
+        let make_bc = |subblock_id: Option<u8>| {
+            let mut body = Vec::new();
+            let mut bits = 0u64;
+            let mut nbits = 0u32;
+            let push = |bits: &mut u64, nbits: &mut u32, val: u64, w: u32, out: &mut Vec<u8>| {
+                *bits |= val << *nbits;
+                *nbits += w;
+                while *nbits >= 8 {
+                    out.push(*bits as u8);
+                    *bits >>= 8;
+                    *nbits -= 8;
+                }
+            };
+            if let Some(id) = subblock_id {
+                // ENTER_SUBBLOCK (abbrev=1, width=3)
+                push(&mut bits, &mut nbits, 1, 3, &mut body);
+                // block id as vbr(8), code width=3 as vbr(4)
+                push(&mut bits, &mut nbits, u64::from(id), 8, &mut body);
+                push(&mut bits, &mut nbits, 3, 4, &mut body);
+                // align32
+                if nbits % 32 != 0 {
+                    let pad = 32 - (nbits % 32);
+                    push(&mut bits, &mut nbits, 0, pad, &mut body);
+                }
+                while !body.len().is_multiple_of(4) {
+                    push(&mut bits, &mut nbits, 0, 8, &mut body);
+                }
+                body.extend_from_slice(&0u32.to_le_bytes());
+            }
+            // END_BLOCK (abbrev=0, width=3)
+            push(&mut bits, &mut nbits, 0, 3, &mut body);
+            while nbits > 0 {
+                body.push(bits as u8);
+                bits >>= 8;
+                nbits = nbits.saturating_sub(8);
+            }
+            while !body.len().is_multiple_of(4) {
+                body.push(0);
+            }
+            let mut bc = Vec::from(BITCODE);
+            let code = 1u32 | (8 << 2) | (3 << 10); // MODULE_BLOCK_ID=8, width=3
+            bc.extend_from_slice(&code.to_le_bytes());
+            bc.extend_from_slice(&((body.len() / 4) as u32).to_le_bytes());
+            bc.extend_from_slice(&body);
+            bc
+        };
+
+        assert_eq!(detect_thin_lto(&make_bc(Some(20))), Some(true));
+        assert_eq!(detect_thin_lto(&make_bc(Some(24))), Some(false));
+        assert_eq!(detect_thin_lto(&make_bc(None)), Some(false));
+        assert_eq!(detect_thin_lto(b"BC\xc0\xde\x01"), None);
     }
 }

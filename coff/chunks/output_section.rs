@@ -331,19 +331,25 @@ fn sort_classic_idata<E: Target>(ctx: &Context<E>, members: &mut [Member]) {
     let mut iname_to_tail: HashMap<crate::symbol::SymbolId, u32> = HashMap::new();
     let mut file_group: HashMap<u32, (u32, u8)> = HashMap::new();
 
-    for id in 0..ctx.symbols.len() {
-        let sym_id = crate::symbol::SymbolId::new(id);
-        let sym = &ctx.symbols[sym_id];
-        if !sym.name.ends_with(b"_iname") {
-            continue;
-        }
-        let crate::symbol::Origin::Section(sec_id, _) = sym.origin else { continue };
-        let file = &ctx.files[sec_id.file.index()];
-        if !file.alive || file.sections.iter().any(|s| s.name == b".idata$2") {
-            continue;
-        }
-        iname_to_tail.insert(ctx.canonical(sym_id), sec_id.file.0);
-        file_group.insert(sec_id.file.0, (sec_id.file.0, 2));
+    let tails: Vec<_> = (0..ctx.symbols.len())
+        .into_par_iter()
+        .filter_map(|id| {
+            let sym_id = crate::symbol::SymbolId::new(id);
+            let sym = &ctx.symbols[sym_id];
+            if !sym.name.ends_with(b"_iname") {
+                return None;
+            }
+            let crate::symbol::Origin::Section(sec_id, _) = sym.origin else { return None };
+            let file = &ctx.files[sec_id.file.index()];
+            if !file.alive || file.sections.iter().any(|s| s.name == b".idata$2") {
+                return None;
+            }
+            Some((ctx.canonical(sym_id), sec_id.file.0))
+        })
+        .collect();
+    for (canon, fid) in tails {
+        iname_to_tail.insert(canon, fid);
+        file_group.insert(fid, (fid, 2));
     }
     if iname_to_tail.is_empty() {
         return;
@@ -367,16 +373,19 @@ fn sort_classic_idata<E: Target>(ctx: &Context<E>, members: &mut [Member]) {
             }
         }
     }
-    let mut head_to_tail: HashMap<crate::symbol::SymbolId, u32> = HashMap::new();
-    for id in 0..ctx.symbols.len() {
-        let sym_id = crate::symbol::SymbolId::new(id);
-        let sym = &ctx.symbols[sym_id];
-        if let crate::symbol::Origin::Section(sec_id, _) = sym.origin
-            && let Some(&tail) = head_files.get(&sec_id.file.0)
-        {
-            head_to_tail.insert(ctx.canonical(sym_id), tail);
-        }
-    }
+    let head_pairs: Vec<_> = (0..ctx.symbols.len())
+        .into_par_iter()
+        .filter_map(|id| {
+            let sym_id = crate::symbol::SymbolId::new(id);
+            let sym = &ctx.symbols[sym_id];
+            let crate::symbol::Origin::Section(sec_id, _) = sym.origin else { return None };
+            let &tail = head_files.get(&sec_id.file.0)?;
+            Some((ctx.canonical(sym_id), tail))
+        })
+        .collect();
+    let mut head_to_tail: HashMap<crate::symbol::SymbolId, u32> =
+        HashMap::with_capacity(head_pairs.len());
+    head_to_tail.extend(head_pairs);
 
     for &fid in &ctx.object_ids {
         if file_group.contains_key(&fid.0) {
@@ -476,7 +485,7 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
         add_chunk(sections, C::SafeSeh, b".rdata", ctx.safeseh_syms.len() as u32 * 4, 4, RDATA);
     }
     add_chunk(sections, C::Resources, b".rsrc", ctx.resources.size(), 8, RDATA);
-    if ctx.args.mingw {
+    if ctx.args.mingw && !ctx.pseudo_relocs.is_empty() {
         let pseudo_size = 12 + (ctx.pseudo_relocs.len() as u32) * 12;
         add_chunk(sections, C::MinGwPseudoRelocs, b".rdata", pseudo_size, 4, RDATA);
     }

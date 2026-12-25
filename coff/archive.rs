@@ -106,6 +106,101 @@ enum ArOp {
     Delete,
     Print,
     IndexOnly,
+    Move,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArPos {
+    End,
+    After,
+    Before,
+}
+
+fn run_mri() -> Result<(), String> {
+    use std::io::BufRead;
+    let stdin = std::io::stdin();
+    let args = Args::new();
+    let mut output: Option<PathBuf> = None;
+    let mut thin = false;
+    let mut members: Vec<Input> = Vec::new();
+    for line in stdin.lock().lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        let line = line.split(';').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (cmd, rest) = line
+            .split_once(char::is_whitespace)
+            .map_or((line, ""), |(c, r)| (c, r.trim()));
+        match cmd.to_ascii_uppercase().as_str() {
+            "CREATE" | "CREATETHIN" => {
+                if rest.is_empty() {
+                    return Err(format!("MRI {cmd}: missing archive path"));
+                }
+                output = Some(PathBuf::from(rest));
+                thin = cmd.eq_ignore_ascii_case("CREATETHIN");
+                members.clear();
+            }
+            "OPEN" => {
+                let path = PathBuf::from(rest);
+                if !path.is_file() {
+                    return Err(format!("MRI OPEN: file not found: {}", path.display()));
+                }
+                let f = reader::open(&args, &path, false);
+                match get_file_type(f.data) {
+                    FileType::Archive => thin = false,
+                    FileType::ThinArchive => thin = true,
+                    _ => return Err(format!("MRI OPEN: not an archive: {}", path.display())),
+                }
+                members = f.members().collect();
+                output = Some(path);
+            }
+            "ADDMOD" => {
+                for tok in rest.split_whitespace() {
+                    members.push(reader::open(&args, Path::new(tok), false));
+                }
+            }
+            "ADDLIB" => {
+                let f = reader::open(&args, Path::new(rest), false);
+                if !matches!(get_file_type(f.data), FileType::Archive | FileType::ThinArchive) {
+                    return Err(format!("MRI ADDLIB: not an archive: {rest}"));
+                }
+                members.par_extend(f.members());
+            }
+            "DELETE" => {
+                for tok in rest.split_whitespace() {
+                    members.retain(|m| !member_matches(m.name, tok));
+                }
+            }
+            "SAVE" => {
+                let path = output.as_deref().ok_or("MRI SAVE: no output archive opened")?;
+                write_archive_members(
+                    path,
+                    members.clone(),
+                    ArWriteOpts {
+                        thin,
+                        allow_unknown: true,
+                        write_index: true,
+                        full_paths: false,
+                        timestamps: None,
+                    },
+                )?;
+            }
+            "END" => break,
+            "LIST" => {
+                for m in &members {
+                    println!("{}", String::from_utf8_lossy(m.name));
+                }
+            }
+            "VERBOSE" | "CLEAR" => {
+                if cmd.eq_ignore_ascii_case("CLEAR") {
+                    members.clear();
+                }
+            }
+            _ => return Err(format!("MRI: unsupported command: {cmd}")),
+        }
+    }
+    Ok(())
 }
 
 fn read_archive_mtimes(data: &[u8]) -> Vec<u64> {
@@ -185,8 +280,11 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
             break;
         }
         if s == "--help" || s == "-h" {
-            println!("Usage: mold-ar [rcsS|q|t|x|d|p] [--thin] archive [member...]");
+            println!("Usage: mold-ar [rcsS|q|t|x|d|p|m|ab] [--thin|-M] [relpos] archive [member...]");
             return Ok(());
+        }
+        if s == "-M" && op_flags.is_none() {
+            return run_mri();
         }
         if s == "--version" || s == "-V" {
             println!("mold {}", env!("CARGO_PKG_VERSION"));
@@ -215,6 +313,7 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
     let mut preserve_mtime = false;
     let mut full_paths = false;
     let mut expand_archives = false;
+    let mut rel_pos = ArPos::End;
     for ch in flags.chars() {
         match ch {
             'r' => op = Some(ArOp::Replace),
@@ -223,6 +322,7 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
             'x' => op = Some(ArOp::Extract),
             'd' => op = Some(ArOp::Delete),
             'p' => op = Some(ArOp::Print),
+            'm' => op = Some(ArOp::Move),
             's' => {
                 write_index = true;
                 if op.is_none() {
@@ -238,6 +338,8 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
             'o' => preserve_mtime = true,
             'P' => full_paths = true,
             'L' => expand_archives = true,
+            'a' => rel_pos = ArPos::After,
+            'b' | 'i' => rel_pos = ArPos::Before,
             'c' => {}
             other => return Err(format!("unsupported ar flag: {other}")),
         }
@@ -246,9 +348,15 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
     if op == ArOp::IndexOnly {
         write_index = true;
     }
-    let archive_path = positional.first().ok_or("missing archive file")?;
+    let (anchor, rest_pos) = if rel_pos != ArPos::End {
+        let a = positional.first().ok_or("missing position argument")?.clone();
+        (Some(a), &positional[1..])
+    } else {
+        (None, positional.as_slice())
+    };
+    let archive_path = rest_pos.first().ok_or("missing archive file")?;
     let archive_path = PathBuf::from(archive_path);
-    let member_args = &positional[1..];
+    let member_args = &rest_pos[1..];
 
     let args = Args::new();
     let (existing, mut mtimes) = if archive_path.is_file() {
@@ -365,9 +473,12 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
                         .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
                     if preserve_mtime && mtimes[k] != 0 {
                         let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtimes[k]);
-                        if let Ok(file) = std::fs::File::options().write(true).open(&dest) {
-                            let _ = file.set_modified(t);
-                        }
+                        let file = std::fs::File::options()
+                            .write(true)
+                            .open(&dest)
+                            .map_err(|e| format!("cannot open {} to set mtime: {e}", dest.display()))?;
+                        file.set_modified(t)
+                            .map_err(|e| format!("cannot set mtime on {}: {e}", dest.display()))?;
                     }
                     if verbose {
                         println!("x - {}", dest.display());
@@ -415,6 +526,38 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
             }
             write_archive_members(&archive_path, members, write_opts(timestamps))
         }
+        ArOp::Move => {
+            if !archive_path.is_file() {
+                return Err(format!("{}: file not found", archive_path.display()));
+            }
+            let mut kept = Vec::new();
+            let mut kept_ts = Vec::new();
+            let mut moved = Vec::new();
+            let mut moved_ts = Vec::new();
+            for (m, ts) in existing.into_iter().zip(mtimes) {
+                if select(m.name) {
+                    moved.push(m);
+                    moved_ts.push(ts);
+                } else {
+                    kept.push(m);
+                    kept_ts.push(ts);
+                }
+            }
+            check_missing_members(member_args, &matched)?;
+            let insert_at = if let Some(ref anch) = anchor {
+                let pos = kept
+                    .iter()
+                    .position(|m| matches_arg(m.name, anch))
+                    .ok_or_else(|| format!("no entry {anch} in archive"))?;
+                if rel_pos == ArPos::After { pos + 1 } else { pos }
+            } else {
+                kept.len()
+            };
+            kept.splice(insert_at..insert_at, moved);
+            kept_ts.splice(insert_at..insert_at, moved_ts);
+            let final_ts = if deterministic { vec![0; kept_ts.len()] } else { kept_ts };
+            write_archive_members(&archive_path, kept, write_opts(final_ts))
+        }
         ArOp::Replace => {
             let mut members = existing;
             let mut timestamps = if deterministic { vec![0; mtimes.len()] } else { mtimes };
@@ -435,8 +578,15 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
                         if verbose {
                             println!("a - {}", needle);
                         }
-                        members.push(f);
-                        timestamps.push(ts);
+                        let insert_at = if let Some(ref anch) = anchor
+                            && let Some(pos) = members.iter().position(|m| matches_arg(m.name, anch))
+                        {
+                            if rel_pos == ArPos::After { pos + 1 } else { pos }
+                        } else {
+                            members.len()
+                        };
+                        members.insert(insert_at, f);
+                        timestamps.insert(insert_at, ts);
                     }
                 }
             }
@@ -903,6 +1053,18 @@ mod tests {
         run_ar(&[s("ar"), s("rcU"), os(&lib_ts), os(&a)]).unwrap();
         let ts_raw = std::fs::read(&lib_ts).unwrap();
         assert!(read_archive_mtimes(&ts_raw).into_iter().all(|t| t > 0));
+
+        // `m` moves member, `mb`/`ma` position relative to anchor.
+        let lib_mv = dir.join("mv.a");
+        run_ar(&[s("ar"), s("rcs"), os(&lib_mv), os(&a), os(&b)]).unwrap();
+        run_ar(&[s("ar"), s("mb"), s("a.bin"), os(&lib_mv), s("b.bin")]).unwrap();
+        let f_mv = reader::open(&Args::new(), &lib_mv, false);
+        let mv_names: Vec<_> = f_mv.members().map(|m| m.name).collect();
+        assert_eq!(mv_names, [b"b.bin".as_slice(), b"a.bin".as_slice()]);
+        run_ar(&[s("ar"), s("ma"), s("a.bin"), os(&lib_mv), s("b.bin")]).unwrap();
+        let f_mv2 = reader::open(&Args::new(), &lib_mv, false);
+        let mv_names2: Vec<_> = f_mv2.members().map(|m| m.name).collect();
+        assert_eq!(mv_names2, [b"a.bin".as_slice(), b"b.bin".as_slice()]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

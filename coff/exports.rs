@@ -201,7 +201,12 @@ impl Exports {
 
     fn import_library(&self) -> Archive<'_> {
         let count = 3 + self.entries.iter().filter(|e| !e.private).count();
-        let mut lib = Archive { dll: &self.dll, index: Index::new(false, count), data: Vec::new() };
+        let mut lib = Archive {
+            dll: &self.dll,
+            machine: self.machine,
+            index: Index::new(false, count),
+            data: Vec::new(),
+        };
         lib.add_descriptors();
 
         // A named import's hint is its index in the PE name table. PRIVATE
@@ -276,6 +281,7 @@ impl Exports {
 // All import library members have the same name.
 struct Archive<'a> {
     dll: &'a [u8],
+    machine: u16,
     index: Index<'a>,
     data: Vec<u8>,
 }
@@ -303,13 +309,19 @@ impl Archive<'_> {
         let null_thunk = [b"\x7f".as_slice(), stem, b"_NULL_THUNK_DATA"].concat();
         let dll = [self.dll, b"\0"].concat();
 
+        let (reloc_ty, ptr_size, ptr_align) = match self.machine {
+            IMAGE_FILE_MACHINE_I386 => (IMAGE_REL_I386_DIR32NB, 4usize, IMAGE_SCN_ALIGN_4BYTES),
+            IMAGE_FILE_MACHINE_ARM64 => (IMAGE_REL_ARM64_ADDR32NB, 8usize, IMAGE_SCN_ALIGN_8BYTES),
+            _ => (IMAGE_REL_AMD64_ADDR32NB, 8usize, IMAGE_SCN_ALIGN_8BYTES),
+        };
         let reloc = |offset, symbol| Reloc {
             offset: U32::new(offset),
             symbol: U32::new(symbol),
-            ty: U16::new(IMAGE_REL_AMD64_ADDR32NB),
+            ty: U16::new(reloc_ty),
         };
         let relocs = [reloc(0, 3), reloc(12, 2), reloc(16, 4)];
         let object = descriptor_object(
+            self.machine,
             &[
                 (*b".idata$2", IMAGE_SCN_ALIGN_4BYTES, &[0; 20], &relocs),
                 (*b".idata$6", IMAGE_SCN_ALIGN_2BYTES, &dll, &[]),
@@ -328,16 +340,19 @@ impl Archive<'_> {
         self.index.symbol(b"", &descriptor);
 
         let object = descriptor_object(
+            self.machine,
             &[(*b".idata$3", IMAGE_SCN_ALIGN_4BYTES, &[0; 20], &[])],
             &[(null_descriptor, 1, IMAGE_SYM_CLASS_EXTERNAL)],
         );
         self.add(&[&object]);
         self.index.symbol(b"", null_descriptor);
 
+        let null_slot = &[0; 8][..ptr_size];
         let object = descriptor_object(
+            self.machine,
             &[
-                (*b".idata$5", IMAGE_SCN_ALIGN_8BYTES, &[0; 8], &[]),
-                (*b".idata$4", IMAGE_SCN_ALIGN_8BYTES, &[0; 8], &[]),
+                (*b".idata$5", ptr_align, null_slot, &[]),
+                (*b".idata$4", ptr_align, null_slot, &[]),
             ],
             &[(&null_thunk, 1, IMAGE_SYM_CLASS_EXTERNAL)],
         );
@@ -355,7 +370,11 @@ type Section<'a> = ([u8; 8], u32, &'a [u8], &'a [Reloc]);
 
 // The small descriptor objects only need initialized writable sections,
 // image-relative relocations, and symbols at offset zero.
-fn descriptor_object(sections: &[Section<'_>], symbols: &[(&[u8], u16, u8)]) -> Vec<u8> {
+fn descriptor_object(
+    machine: u16,
+    sections: &[Section<'_>],
+    symbols: &[(&[u8], u16, u8)],
+) -> Vec<u8> {
     let mut buf = vec![0; size_of::<FileHeader>() + size_of::<SectionHeader>() * sections.len()];
     for (i, &(name, align, data, relocs)) in sections.iter().enumerate() {
         let mut header = SectionHeader {
@@ -379,7 +398,7 @@ fn descriptor_object(sections: &[Section<'_>], symbols: &[(&[u8], u16, u8)]) -> 
     }
 
     FileHeader {
-        machine: U16::new(IMAGE_FILE_MACHINE_AMD64),
+        machine: U16::new(machine),
         num_sections: U16::new(sections.len() as u16),
         symbol_offset: U32::new(buf.len() as u32),
         num_symbols: U32::new(symbols.len() as u32),
@@ -583,5 +602,32 @@ mod tests {
         assert_eq!(import(6).name, b"sym");
         assert_eq!(import(6).import_name, b"E");
         assert_eq!(import(6).dll, dll);
+    }
+
+    #[test]
+    fn import_library_i386_and_arm64_descriptors() {
+        for (machine, expected_reloc, expected_slot) in [
+            (IMAGE_FILE_MACHINE_I386, IMAGE_REL_I386_DIR32NB, 4u32),
+            (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR32NB, 8u32),
+        ] {
+            let exports = Exports::new_for_machine(b"foo.dll", &[export("fn1")], 0, machine).unwrap();
+            let (index, objects) = exports.import_library().finish().unwrap();
+            let buf = [index, objects].concat();
+            let first = member(&buf, 8);
+            let second = member(&buf, 68 + first.len());
+            let off = |i: usize| read_ul32(&second[4 + i * 4..]) as usize;
+
+            let desc = CoffObject::parse(member(&buf, off(0))).unwrap();
+            assert_eq!(desc.machine, machine);
+            for rel in desc.relocations(&desc.sections[0]).unwrap() {
+                assert_eq!(rel.ty.get(), expected_reloc);
+            }
+            let null_desc = CoffObject::parse(member(&buf, off(1))).unwrap();
+            assert_eq!(null_desc.machine, machine);
+            let null_thunk = CoffObject::parse(member(&buf, off(2))).unwrap();
+            assert_eq!(null_thunk.machine, machine);
+            assert_eq!(null_thunk.sections[0].size.get(), expected_slot);
+            assert_eq!(null_thunk.sections[1].size.get(), expected_slot);
+        }
     }
 }

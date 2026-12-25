@@ -83,10 +83,11 @@ fn collect_safeseh<E: Target>(ctx: &mut Context<E>) {
             }
             for chunk in sec.data(file).as_chunks::<4>().0 {
                 let idx = mold_common::endian::read_ul32(chunk) as usize;
-                if let Some(&sym_id) = file.symbols.get(idx)
-                    && sym_id.is_global()
-                {
-                    syms.push(sym_id);
+                let Some(&sym_id) = file.symbols.get(idx) else { continue };
+                if sym_id.is_global() {
+                    syms.push(crate::context::SafesehSym::Global(sym_id));
+                } else if matches!(file.local_origin(fid, idx as u32), Origin::Section(..)) {
+                    syms.push(crate::context::SafesehSym::Local(fid, idx as u32));
                 }
             }
         }
@@ -190,10 +191,18 @@ pub fn assign_symbol_addresses<E: Target>(ctx: &mut Context<E>) {
     if ctx.args.mingw {
         ctx.symbols[ctx.syms.ctor_list].addr = Some(ctx.chunk_location(ChunkId::MinGwCtorHead).addr);
         ctx.symbols[ctx.syms.dtor_list].addr = Some(ctx.chunk_location(ChunkId::MinGwDtorHead).addr);
-        let pseudo = ctx.chunk_location(ChunkId::MinGwPseudoRelocs).addr;
-        let pseudo_size = 12 + (ctx.pseudo_relocs.len() as u32) * 12;
-        ctx.symbols[ctx.syms.pseudo_reloc_start].addr = Some(pseudo);
-        ctx.symbols[ctx.syms.pseudo_reloc_end].addr = Some(pseudo.plus(pseudo_size));
+        if ctx.pseudo_relocs.is_empty() {
+            let base = ctx.output_sections.first().map_or(Address { rva: 0, section: u16::MAX, offset: 0 }, |s| {
+                Address { rva: s.hdr.virtual_address.get(), section: 1, offset: 0 }
+            });
+            ctx.symbols[ctx.syms.pseudo_reloc_start].addr = Some(base);
+            ctx.symbols[ctx.syms.pseudo_reloc_end].addr = Some(base);
+        } else {
+            let pseudo = ctx.chunk_location(ChunkId::MinGwPseudoRelocs).addr;
+            let pseudo_size = 12 + (ctx.pseudo_relocs.len() as u32) * 12;
+            ctx.symbols[ctx.syms.pseudo_reloc_start].addr = Some(pseudo);
+            ctx.symbols[ctx.syms.pseudo_reloc_end].addr = Some(pseudo.plus(pseudo_size));
+        }
     }
     if !E::IS_64 {
         if !ctx.safeseh_syms.is_empty() {

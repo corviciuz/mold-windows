@@ -76,6 +76,21 @@ if "$clang_bin" -O2 -flto=thin -ffat-lto-objects -c "$win_t/repro.c" -o "$win_t/
   fi
 fi
 
+# /manifestinput merge via llvm-mt or mt.exe if present on PATH
+mt_bin=$(command -v mt.exe || command -v llvm-mt.exe || command -v llvm-mt || true)
+if [ -n "$mt_bin" ]; then
+  cat <<'EOF' > "$t/extra.manifest"
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <description>mold-manifest-merge</description>
+</assembly>
+EOF
+  "$LLD_LINK_MOLD" /nologo /subsystem:console /entry:mainCRTStartup \
+    /manifest:embed "/manifestinput:$win_t/extra.manifest" \
+    "$win_t/repro.obj" "/out:$win_t/mi.exe"
+  "$readobj" --coff-resources "$win_t/mi.exe" | grep -q "Type: MANIFEST (ID 24)"
+fi
+
 # -----------------------------------------------------------------------------
 # 4. mold-ar flags: S, P, L, U, o, u, missing-member errors, corrupt COFF error
 # -----------------------------------------------------------------------------
@@ -150,6 +165,22 @@ not "$mold_ar" d "$win_t/base.a" nope.o 2>/dev/null
 open('$win_t/corrupt.obj', 'wb').write(b'\x64\x86\x05\x00' + b'\x00' * 8)
 "
 not "$mold_ar" rcs "$win_t/corrupt.a" "$win_t/corrupt.obj" 2>/dev/null
+
+# m / mb / ma positioning and -M MRI script
+"$mold_ar" rcs "$win_t/mv.a" "$win_t/ar_sub/a.o" "$win_t/ar_sub/b.o"
+"$mold_ar" mb a.o "$win_t/mv.a" b.o
+test "$("$mold_ar" t "$win_t/mv.a" | head -n1 | tr -d '\r')" = "b.o"
+"$mold_ar" ma a.o "$win_t/mv.a" b.o
+test "$("$mold_ar" t "$win_t/mv.a" | head -n1 | tr -d '\r')" = "a.o"
+cat <<EOF | "$mold_ar" -M
+CREATE $win_t/mri.a
+ADDMOD $win_t/ar_sub/a.o
+ADDLIB $win_t/base.a
+DELETE b.o
+SAVE
+END
+EOF
+test "$("$mold_ar" t "$win_t/mri.a" | wc -l)" -eq 2
 
 # -----------------------------------------------------------------------------
 # 5. /exclude-symbols in .drectve (MinGW DLL auto-export)

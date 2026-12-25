@@ -78,6 +78,7 @@ pub trait Target: Copy + Send + Sync + 'static {
     fn write_range_thunk(_buf: &mut [u8], _thunk_rva: u32, _target_rva: u32) {}
 
     fn base_reloc(ty: u16) -> Option<u16>;
+    fn reloc_width(ty: u16) -> Option<usize>;
     fn relocate(
         ctx: &Context<Self>,
         buf: &mut [u8],

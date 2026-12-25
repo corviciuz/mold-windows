@@ -99,7 +99,12 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
             let mut rvas: Vec<u32> = ctx
                 .safeseh_syms
                 .iter()
-                .filter_map(|&id| ctx.symbol_addr(id).map(|a| a.rva))
+                .filter_map(|&sym| match sym {
+                    crate::context::SafesehSym::Global(id) => ctx.symbol_addr(id).map(|a| a.rva),
+                    crate::context::SafesehSym::Local(fid, idx) => {
+                        ctx.address(fid, idx).map(|a| a.rva)
+                    }
+                })
                 .collect();
             rvas.sort_unstable();
             rvas.dedup();

@@ -56,7 +56,7 @@ pub struct Context<E: Target> {
     /// MinGW runtime pseudo-relocations: (imp_sym_id, target_sec, rel_off, bits).
     pub pseudo_relocs: Vec<(SymbolId, SectionId, u32, u32)>,
     /// i386 SafeSEH handler symbols collected from `.sxdata`.
-    pub safeseh_syms: Vec<SymbolId>,
+    pub safeseh_syms: Vec<SafesehSym>,
     pub delay_helper: Option<SymbolId>,
     pub entry: Option<SymbolId>,
     pub image_base: u64,
@@ -86,6 +86,12 @@ pub struct Context<E: Target> {
 
     pub timers: Timers,
     target: PhantomData<E>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum SafesehSym {
+    Global(SymbolId),
+    Local(FileId, u32),
 }
 
 #[derive(Clone)]

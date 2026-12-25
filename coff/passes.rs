@@ -1134,28 +1134,24 @@ fn pull_mingw_auto_imports<E: Target>(
 }
 
 fn alias_mingw_auto_imports<E: Target>(ctx: &mut Context<E>) {
-    let mut updates = Vec::new();
-    for id in 0..ctx.symbols.len() {
-        let sym_id = SymbolId::new(id);
-        let sym = &ctx.symbols[sym_id];
-        if !sym.is_public() || sym.origin != Origin::Undefined {
-            continue;
-        }
-        let Some(imp_id) = find_imp_candidate(ctx, sym.name) else {
-            continue;
-        };
-        let Some(def) = ctx.symbols[imp_id].owner() else {
-            continue;
-        };
-        let is_imp_origin = match ctx.symbols[imp_id].origin {
-            Origin::Import(..) => true,
-            Origin::Section(sec_id, _) => ctx.section(sec_id).name == b".idata$5",
-            _ => false,
-        };
-        if ctx.files[def.file.index()].alive && is_imp_origin {
-            updates.push((sym_id, imp_id));
-        }
-    }
+    let updates: Vec<_> = (0..ctx.symbols.len())
+        .into_par_iter()
+        .filter_map(|id| {
+            let sym_id = SymbolId::new(id);
+            let sym = &ctx.symbols[sym_id];
+            if !sym.is_public() || sym.origin != Origin::Undefined {
+                return None;
+            }
+            let imp_id = find_imp_candidate(ctx, sym.name)?;
+            let def = ctx.symbols[imp_id].owner()?;
+            let is_imp_origin = match ctx.symbols[imp_id].origin {
+                Origin::Import(..) => true,
+                Origin::Section(sec_id, _) => ctx.section(sec_id).name == b".idata$5",
+                _ => false,
+            };
+            (ctx.files[def.file.index()].alive && is_imp_origin).then_some((sym_id, imp_id))
+        })
+        .collect();
     for (sym_id, imp_id) in updates {
         ctx.symbols[sym_id].origin = Origin::Alias(imp_id);
         ctx.symbols[imp_id].referenced.store(true, Relaxed);

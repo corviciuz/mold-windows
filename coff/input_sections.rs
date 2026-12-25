@@ -302,7 +302,11 @@ impl InputSection {
                     s.is_global() && ctx.symbols[ctx.canonical(*s)].origin == Origin::Undefined
                 }) =>
             {
-                // Address::absolute(0) would overflow PC-relative REL32 at PE32+ image base.
+                if let Some(width) = E::reloc_width(rel.ty.get())
+                    && dest.len() >= width
+                {
+                    dest[..width].fill(0);
+                }
                 return;
             }
             None => fail("relocation to a discarded section"),
