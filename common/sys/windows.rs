@@ -1,4 +1,4 @@
-use std::ffi::{CStr, OsStr, c_void};
+use std::ffi::{CStr, c_void};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -292,11 +292,6 @@ pub fn replace_file(tmp: &Path, dest: &Path) -> io::Result<()> {
     let tmp_w = to_wide_nul(tmp);
     let dest_w = to_wide_nul(dest);
 
-    let attrs = unsafe { GetFileAttributesW(dest_w.as_ptr()) };
-    if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
-        unsafe { SetFileAttributesW(dest_w.as_ptr(), attrs & !FILE_ATTRIBUTE_READONLY) };
-    }
-
     if unsafe {
         MoveFileExW(
             tmp_w.as_ptr(),
@@ -308,9 +303,25 @@ pub fn replace_file(tmp: &Path, dest: &Path) -> io::Result<()> {
         return Ok(());
     }
 
+    let err = io::Error::last_os_error();
+    let attrs = unsafe { GetFileAttributesW(dest_w.as_ptr()) };
+    let had_readonly = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0;
+    if had_readonly {
+        unsafe { SetFileAttributesW(dest_w.as_ptr(), attrs & !FILE_ATTRIBUTE_READONLY) };
+        if unsafe {
+            MoveFileExW(
+                tmp_w.as_ptr(),
+                dest_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } != 0
+        {
+            return Ok(());
+        }
+    }
+
     // If an in-use executable/DLL prevents direct replacement, rename it aside
     // before moving the new output into place.
-    let err = io::Error::last_os_error();
     let backup = dest.with_extension(format!("mold-old-{}", std::process::id()));
     let backup_w = to_wide_nul(&backup);
     if unsafe { MoveFileExW(dest_w.as_ptr(), backup_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) } != 0 {
@@ -328,12 +339,10 @@ pub fn replace_file(tmp: &Path, dest: &Path) -> io::Result<()> {
         // Restore original `dest` if moving `tmp` into place failed after backup.
         unsafe { MoveFileExW(backup_w.as_ptr(), dest_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
     }
+    if had_readonly {
+        unsafe { SetFileAttributesW(dest_w.as_ptr(), attrs) };
+    }
     Err(err)
-}
-
-pub fn find_file(dir: &Path, name: &OsStr) -> Option<PathBuf> {
-    let exact = dir.join(name);
-    exact.is_file().then_some(exact)
 }
 
 pub fn alloc_zeroed_pages(bufsize: usize) -> io::Result<*mut u8> {

@@ -733,6 +733,11 @@ fn insert_range_islands<E: Target>(ctx: &mut Context<E>) {
                     } else {
                         m_pos + 1
                     };
+                if let Some(&(old_pos, _)) = assigned.get(&key)
+                    && let Some(old_entries) = islands_by_pos.get_mut(&old_pos)
+                {
+                    old_entries.retain(|e| (e.0, e.1) != key);
+                }
                 let entries = islands_by_pos.entry(after_pos).or_default();
                 let slot_idx = entries.len();
                 entries.push((sec_id, rel.offset.get(), s_rva));

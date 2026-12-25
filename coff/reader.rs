@@ -269,6 +269,29 @@ pub fn parse_inputs<E: Target>(
 
     ctx.symbols.gather(bins.into_values().collect(), weak.len());
     ctx.symbols.add_weak_references(&mut ctx.files, weak);
+    if !ctx.args.wraps.is_empty() {
+        apply_wraps(ctx, first);
+    }
+}
+
+fn apply_wraps<E: Target>(ctx: &mut Context<E>, first: usize) {
+    let mut map = HashMap::with_capacity(ctx.args.wraps.len() * 2);
+    for name in &ctx.args.wraps {
+        let sym = ctx.symbols.intern(name.as_bytes());
+        let wrap = ctx.symbols.intern([b"__wrap_", name.as_bytes()].concat().as_slice());
+        let real = ctx.symbols.intern([b"__real_", name.as_bytes()].concat().as_slice());
+        map.insert(sym, wrap);
+        map.insert(real, sym);
+    }
+    for file in &mut ctx.files[first..] {
+        for g in &file.globals {
+            if matches!(g.kind, crate::symbol::Kind::Undefined | crate::symbol::Kind::Optional)
+                && let Some(&target) = map.get(&file.symbols[g.raw as usize])
+            {
+                file.symbols[g.raw as usize] = target;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

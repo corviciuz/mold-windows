@@ -218,6 +218,12 @@ pub struct Args {
     pub mllvm: Vec<String>,
     pub thin_lto_cache: Option<PathBuf>,
     pub archive_list: bool,
+    pub archive_remove: Vec<String>,
+    pub archive_extract: Vec<String>,
+    pub wraps: Vec<String>,
+    pub auto_import: bool,
+    pub runtime_pseudo_reloc: bool,
+    pub sysroot: Option<PathBuf>,
     pub thread_count: Option<usize>,
     pub verbose: bool,
     pub stats: bool,
@@ -985,6 +991,8 @@ impl Args {
             allow_bind: true,
             allow_isolation: true,
             manifest_uac: Some(("asInvoker".into(), "false".into())),
+            auto_import: true,
+            runtime_pseudo_reloc: true,
             lto_opt_level: 2,
             ..Self::default()
         }
@@ -1062,6 +1070,8 @@ impl Args {
             "dll" if value.is_none() => self.dll = true,
             "lib" if value.is_none() => opts.lib = true,
             "list" if value.is_none() => self.archive_list = true,
+            "remove" => self.archive_remove.push(required(value)?.to_owned()),
+            "extract" => self.archive_extract.push(required(value)?.to_owned()),
             "llvmlibthin" if value.is_none() => opts.thin = true,
             "llvmlibempty" if value.is_none() => opts.empty = true,
             "delayload" => self.delay_loads.push(required(value)?.into()),
@@ -1173,10 +1183,7 @@ impl Args {
             "fat-lto-objects" if value.is_none() => self.fat_lto_objects = true,
             "no-fat-lto-objects" if value.is_none() => self.fat_lto_objects = false,
             "kill-at" if value.is_none() => self.kill_at = true,
-            "lldltocachepolicy" => {
-                self.lto_cache_policy = Some(required(value)?.to_owned());
-                opts.warnings.push(format!("ignoring unsupported /{key}"));
-            }
+            "lldltocachepolicy" => self.lto_cache_policy = Some(required(value)?.to_owned()),
             "errorlimit" | "functionpadmin" | "mapinfo" | "swaprun" => {
                 opts.warnings.push(format!("ignoring unsupported /{key}"));
             }
@@ -1244,7 +1251,7 @@ impl Args {
             }
         }
         if opts.lib {
-            if self.archive_list {
+            if self.archive_list || !self.archive_extract.is_empty() {
                 if self.inputs.is_empty() {
                     return Err("no input files".into());
                 }

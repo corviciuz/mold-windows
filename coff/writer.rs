@@ -137,7 +137,7 @@ fn collect_pseudo_relocs<E: Target>(ctx: &mut Context<E>) {
 
 pub fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("create_synthetic_sections");
-    if ctx.args.mingw && !ctx.auto_import_syms.is_empty() {
+    if ctx.args.mingw && ctx.args.runtime_pseudo_reloc && !ctx.auto_import_syms.is_empty() {
         collect_pseudo_relocs(ctx);
     }
     if !E::IS_64 {

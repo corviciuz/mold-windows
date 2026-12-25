@@ -202,25 +202,36 @@ impl GuardTables {
     /// The CRT provides the load configuration, including the relocations
     /// against our symbols. Check the relocated fields read by the loader.
     pub fn check_load_config<E: Target>(ctx: &Context<E>, align: u32, off: u32, data: &[u8]) {
-        if !E::IS_64 {
-            return;
-        }
         if !ctx.args.guard_cf {
             return;
         }
-        if align < 8 {
-            warn!("'_load_config_used' requires 8-byte alignment (section alignment is {align})");
-        } else if !off.is_multiple_of(8) {
-            warn!("'_load_config_used' section offset {off:#x} is not aligned to 8 bytes");
+        let ptr_align = E::POINTER_SIZE;
+        if align < ptr_align {
+            warn!(
+                "'_load_config_used' requires {ptr_align}-byte alignment (section alignment is {align})"
+            );
+        } else if !off.is_multiple_of(ptr_align) {
+            warn!(
+                "'_load_config_used' section offset {off:#x} is not aligned to {ptr_align} bytes"
+            );
         }
 
         // The directory has grown over time. Check each group of fields
         // only if present or requested by the user.
         let size = data.len();
-        if size < 148 {
+        let (min_flags, fids_off, flags_off, iat_min, iat_off, lj_min, lj_off, eh_min, eh_off) =
+            if E::IS_64 {
+                (148, 128, 144, 176, 160, 192, 176, 280, 264)
+            } else {
+                (92, 80, 88, 112, 104, 120, 112, 172, 164)
+            };
+        if size < min_flags {
             warn!("'_load_config_used' structure too small to include GuardFlags");
             return;
         }
+        let read_ptr = |offset: usize| {
+            if E::IS_64 { read_ul64(&data[offset..]) } else { u64::from(read_ul32(&data[offset..])) }
+        };
         let check = |symbol: SymbolId, field: &str, actual: u64| {
             if let Some(addr) = ctx.symbol_addr(symbol) {
                 let base = if addr.section == 0 { 0 } else { ctx.image_base };
@@ -230,35 +241,32 @@ impl GuardTables {
             }
         };
         let pair = |table: usize, offset: usize, field: &str| {
-            check(ctx.syms.guard[table][0], &format!("{field}Table"), read_ul64(&data[offset..]));
-            check(
-                ctx.syms.guard[table][1],
-                &format!("{field}Count"),
-                read_ul64(&data[offset + 8..]),
-            );
+            let stride = E::POINTER_SIZE as usize;
+            check(ctx.syms.guard[table][0], &format!("{field}Table"), read_ptr(offset));
+            check(ctx.syms.guard[table][1], &format!("{field}Count"), read_ptr(offset + stride));
         };
-        pair(FIDS, 128, "GuardCFFunction");
-        check(ctx.syms.guard_flags, "GuardFlags", u64::from(read_ul32(&data[144..])));
-        if size >= 176 {
-            pair(IAT, 160, "GuardAddressTakenIatEntry");
+        pair(FIDS, fids_off, "GuardCFFunction");
+        check(ctx.syms.guard_flags, "GuardFlags", u64::from(read_ul32(&data[flags_off..])));
+        if size >= iat_min {
+            pair(IAT, iat_off, "GuardAddressTakenIatEntry");
         }
         if ctx.args.guard_longjmp {
-            if size < 192 {
+            if size < lj_min {
                 warn!(
                     "'_load_config_used' structure too small to include GuardLongJumpTargetCount"
                 );
                 return;
             }
-            pair(LONGJMP, 176, "GuardLongJumpTarget");
+            pair(LONGJMP, lj_off, "GuardLongJumpTarget");
         }
         if ctx.args.guard_ehcont {
-            if size < 280 {
+            if size < eh_min {
                 warn!(
                     "'_load_config_used' structure too small to include GuardEHContinuationCount"
                 );
                 return;
             }
-            pair(EHCONT, 264, "GuardEHContinuation");
+            pair(EHCONT, eh_off, "GuardEHContinuation");
         }
     }
 }

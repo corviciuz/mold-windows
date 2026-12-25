@@ -26,19 +26,25 @@ fn thread_count(args: &Args) -> usize {
 }
 
 use crate::coff::{
-    CoffObject, FileType, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
-    IMAGE_FILE_MACHINE_I386, ImportObject, get_file_type,
+    ANON_OBJECT, FileType, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
+    IMAGE_FILE_MACHINE_I386, get_file_type,
 };
+use mold_common::endian::read_ul16;
 
 fn infer_machine(args: &Args) -> &'static str {
+    use std::io::Read;
     if let Some(m) = args.machine {
         return m;
     }
+    let mut buf = [0u8; 64];
     for path in &args.inputs {
-        let Ok(data) = std::fs::read(path) else { continue };
-        let machine = match get_file_type(&data) {
-            FileType::Object => CoffObject::parse_headers(&data).ok().map(|o| o.machine),
-            FileType::Import => ImportObject::parse(&data).ok().map(|i| i.machine),
+        let Ok(mut file) = std::fs::File::open(path) else { continue };
+        let Ok(n) = file.read(&mut buf) else { continue };
+        let data = &buf[..n];
+        let machine = match get_file_type(data) {
+            FileType::Object if data.starts_with(ANON_OBJECT) => data.get(6..8).map(read_ul16),
+            FileType::Object => data.get(0..2).map(read_ul16),
+            FileType::Import => data.get(6..8).map(read_ul16),
             _ => None,
         };
         match machine {
@@ -95,6 +101,8 @@ pub fn link_args<E: Target>(mut args: Args) {
         OutputKind::Archive { thin } => {
             if args.archive_list {
                 archive::list(args).unwrap_or_else(|e| fatal!("{e}"));
+            } else if !args.archive_extract.is_empty() {
+                archive::extract(args).unwrap_or_else(|e| fatal!("{e}"));
             } else {
                 let _t = ctx.timer("write_archive");
                 archive::write(args, thin).unwrap_or_else(|e| fatal!("{e}"));

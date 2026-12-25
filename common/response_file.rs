@@ -203,7 +203,7 @@ pub fn expand_windows_response_files(argv: Vec<OsString>) -> Vec<Cow<'static, Os
     args
 }
 
-fn decode_windows_response_bytes<'a>(path: &Path, data: &'a [u8]) -> Cow<'a, [u8]> {
+pub fn decode_windows_response_bytes<'a>(path: &Path, data: &'a [u8]) -> Cow<'a, [u8]> {
     if let Some(rest) = data.strip_prefix(&[0xFF, 0xFE]) {
         if rest.len() % 2 != 0 {
             fatal!("{}: truncated UTF-16 LE response file", path.display());
@@ -214,7 +214,7 @@ fn decode_windows_response_bytes<'a>(path: &Path, data: &'a [u8]) -> Cow<'a, [u8
             .unwrap_or_else(|_| fatal!("{}: invalid UTF-16 LE response file", path.display()));
         Cow::Owned(text.into_bytes())
     } else if let Some(rest) = data.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        Cow::Owned(rest.to_vec())
+        Cow::Borrowed(rest)
     } else {
         Cow::Borrowed(data)
     }

@@ -879,7 +879,7 @@ fn resolve_archives<E: Target>(
         let (subsystem, direct) = find_roots(ctx, state);
         selected = mark_live_objects(ctx, selected.as_deref(), &mut refs, direct);
         if selected.is_none() {
-            if ctx.args.mingw && pull_mingw_auto_imports(ctx, &mut selected) {
+            if ctx.args.mingw && ctx.args.auto_import && pull_mingw_auto_imports(ctx, &refs, &mut selected) {
                 continue;
             }
             return subsystem.unwrap_or_else(|err| fatal!("{err}"));
@@ -925,7 +925,7 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     select_definitions(ctx, Scope::Live);
     check_duplicate_symbols(ctx);
     resolve_fallbacks(ctx, &mut state);
-    if ctx.args.mingw {
+    if ctx.args.mingw && ctx.args.auto_import {
         alias_mingw_auto_imports(ctx);
     }
 
@@ -961,10 +961,15 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
         for e in &mut ctx.args.directives.exports {
             if let Some(pos) = e.name.rfind('@')
                 && pos > 0
+                && !e.name[pos + 1..].is_empty()
                 && e.name[pos + 1..].bytes().all(|b| b.is_ascii_digit())
             {
+                let orig = e.name.clone();
                 e.name.truncate(pos);
-                e.target = e.name.clone();
+                // Auto-exports on i386 store `_sym@N` as target for `sym@N`; keep explicit aliases.
+                if e.target == orig || e.target.strip_prefix('_') == Some(orig.as_str()) {
+                    e.target = e.name.clone();
+                }
             }
         }
     }
@@ -1085,11 +1090,11 @@ fn find_imp_candidate<E: Target>(ctx: &Context<E>, name: &[u8]) -> Option<Symbol
 
 fn pull_mingw_auto_imports<E: Target>(
     ctx: &mut Context<E>,
+    refs: &[SymbolId],
     selected: &mut Option<Vec<bool>>,
 ) -> bool {
     let mut to_mark = Vec::new();
-    for id in 0..ctx.symbols.len() {
-        let sym_id = SymbolId::new(id);
+    for &sym_id in refs {
         let sym = &ctx.symbols[sym_id];
         if !sym.is_public() || sym.owner().is_some() {
             continue;

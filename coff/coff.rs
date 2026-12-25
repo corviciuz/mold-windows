@@ -13,7 +13,7 @@ pub use crate::coff_consts::*;
 
 /// BigObj and short import objects both start with these four bytes.
 /// BigObj additionally identifies itself with a GUID at offset 12.
-const ANON_OBJECT: &[u8] = b"\x00\x00\xff\xff";
+pub(crate) const ANON_OBJECT: &[u8] = b"\x00\x00\xff\xff";
 const BIGOBJ: &[u8] = b"\xc7\xa1\xba\xd1\xee\xba\xa9\x4b\xaf\x20\xfa\xf6\x6a\xa4\xdc\xb8";
 const CL_GL: &[u8] = b"\x38\xfe\xb3\x0c\xa5\xd9\xab\x4d\xac\x9b\xd6\xb6\x22\x26\x53\xc2";
 const RESOURCE: &[u8] = b"\0\0\0\0\x20\0\0\0\xff\xff\0\0\xff\xff\0\0";

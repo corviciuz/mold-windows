@@ -57,22 +57,6 @@ mod tests {
     }
 
     #[test]
-    fn finds_file_case_insensitively_on_windows() {
-        let dir = std::env::temp_dir().join(format!("mold-sys-ci-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        let target = dir.join("Kernel32.Lib");
-        fs::write(&target, b"lib").unwrap();
-
-        assert!(find_file(&dir, std::ffi::OsStr::new("Kernel32.Lib")).is_some());
-        #[cfg(windows)]
-        assert!(find_file(&dir, std::ffi::OsStr::new("kernel32.lib")).is_some());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn allocates_and_frees_zeroed_pages() {
         let len = 64 * 1024;
         let ptr = alloc_zeroed_pages(len).unwrap();

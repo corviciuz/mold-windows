@@ -95,6 +95,7 @@ enum Flavor {
     Macho,
     Coff,
     CoffGnu,
+    Ar,
 }
 
 fn link_fn<F: Copy>(targets: &[(&str, F)], target: &str) -> F {
@@ -134,6 +135,14 @@ fn is_lib_driver(argv0: &OsStr) -> bool {
         || name.starts_with("mold-lib.")
 }
 
+fn is_ar_driver(argv0: &OsStr) -> bool {
+    let name = exe_stem(argv0);
+    matches!(name.as_str(), "ar" | "mold-ar" | "llvm-ar")
+        || name.starts_with("mold-ar.")
+        || name.starts_with("llvm-ar.")
+        || (name.contains("mingw32") && name.ends_with("-ar"))
+}
+
 fn is_mingw_driver(argv0: &OsStr) -> bool {
     let name = exe_stem(argv0);
     name.contains("mingw32") && name.contains("ld")
@@ -144,6 +153,8 @@ fn parse_flavor(val: &str) -> Flavor {
         Flavor::Coff
     } else if val.eq_ignore_ascii_case("mingw") || val.eq_ignore_ascii_case("coff-gnu") {
         Flavor::CoffGnu
+    } else if val.eq_ignore_ascii_case("ar") {
+        Flavor::Ar
     } else if val.eq_ignore_ascii_case("darwin") || val.eq_ignore_ascii_case("ld64") {
         Flavor::Macho
     } else if val.eq_ignore_ascii_case("gnu") || val.eq_ignore_ascii_case("elf") {
@@ -161,30 +172,40 @@ fn extract_flavor(args: &mut Vec<OsString>) -> Option<Flavor> {
     if let Some(argv0) = iter.next() {
         out.push(argv0);
     }
+    let mut first = true;
     while let Some(arg) = iter.next() {
         if let Some(s) = arg.to_str() {
+            if s == "--" || (first && (s == "-run" || s == "--run")) {
+                out.push(arg);
+                out.extend(iter);
+                break;
+            }
             if s.eq_ignore_ascii_case("-flavor") || s.eq_ignore_ascii_case("--flavor") {
                 let Some(next) = iter.next() else {
                     eprintln!("mold: missing argument to {s}");
                     std::process::exit(1);
                 };
                 flavor = Some(parse_flavor(&next.to_string_lossy()));
+                first = false;
                 continue;
             }
-            if let Some(val) = s
-                .strip_prefix("--flavor=")
-                .or_else(|| s.strip_prefix("-flavor="))
-                .or_else(|| {
-                    s.as_bytes()
-                        .get(..8)
-                        .is_some_and(|p| p.eq_ignore_ascii_case(b"/flavor:"))
-                        .then(|| &s[8..])
-                })
-            {
+            let b = s.as_bytes();
+            let val = if b.get(..9).is_some_and(|p| p.eq_ignore_ascii_case(b"--flavor=")) {
+                Some(&s[9..])
+            } else if b.get(..8).is_some_and(|p| {
+                p.eq_ignore_ascii_case(b"-flavor=") || p.eq_ignore_ascii_case(b"/flavor:")
+            }) {
+                Some(&s[8..])
+            } else {
+                None
+            };
+            if let Some(val) = val {
                 flavor = Some(parse_flavor(val));
+                first = false;
                 continue;
             }
         }
+        first = false;
         out.push(arg);
     }
     *args = out;
@@ -199,6 +220,8 @@ fn main() {
         } else if args.first().is_some_and(|argv0| is_lib_driver(argv0)) {
             args.insert(1, OsString::from("/lib"));
             Flavor::Coff
+        } else if args.first().is_some_and(|argv0| is_ar_driver(argv0)) {
+            Flavor::Ar
         } else if args.first().is_some_and(|argv0| is_coff_driver(argv0)) {
             Flavor::Coff
         } else if args.first().is_some_and(|argv0| is_mingw_driver(argv0))
@@ -228,6 +251,9 @@ fn main() {
             let link = |target: &str, parsed| link_fn(COFF_TARGETS, target)(parsed);
             mold_coff::driver::main_mingw(args, link);
         }
+        Flavor::Ar => {
+            mold_coff::archive::main_ar(args);
+        }
         Flavor::Elf => {
             let Some(&(initial_target, _)) = ELF_TARGETS.first() else {
                 eprintln!(
@@ -252,6 +278,10 @@ mod tests {
         assert!(is_coff_driver(OsStr::new(r"C:\bin\LLD-LINK.EXE")));
         assert!(is_coff_driver(OsStr::new("mold-link.exe")));
         assert!(is_coff_driver(OsStr::new("link.exe")));
+        assert!(is_ar_driver(OsStr::new("ar.exe")));
+        assert!(is_ar_driver(OsStr::new("mold-ar.exe")));
+        assert!(is_ar_driver(OsStr::new("llvm-ar")));
+        assert!(is_ar_driver(OsStr::new("x86_64-w64-mingw32-ar.exe")));
         assert!(!is_coff_driver(OsStr::new("mold.exe")));
         assert!(!is_coff_driver(OsStr::new("🦀a")));
         assert!(is_ld64(OsStr::new("ld64.mold.exe")));
@@ -284,6 +314,28 @@ mod tests {
         // Non-ASCII slash argument must not panic on UTF-8 boundary slicing.
         let mut non_ascii = vec![OsString::from("mold"), OsString::from("/abcdef🦀")];
         assert_eq!(extract_flavor(&mut non_ascii), None);
+
+        // Must stop at `-run` and `--`, and match `--FLAVOR=` case-insensitively.
+        let mut run_args = vec![
+            OsString::from("mold"),
+            OsString::from("-run"),
+            OsString::from("tool"),
+            OsString::from("-flavor"),
+            OsString::from("darwin"),
+        ];
+        assert_eq!(extract_flavor(&mut run_args), None);
+        assert_eq!(run_args.len(), 5);
+
+        let mut dashdash = vec![
+            OsString::from("mold"),
+            OsString::from("--"),
+            OsString::from("/flavor:coff"),
+        ];
+        assert_eq!(extract_flavor(&mut dashdash), None);
+        assert_eq!(dashdash.len(), 3);
+
+        let mut upper = vec![OsString::from("mold"), OsString::from("--FLAVOR=COFF")];
+        assert_eq!(extract_flavor(&mut upper), Some(Flavor::Coff));
     }
 
     #[test]

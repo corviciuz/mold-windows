@@ -72,31 +72,34 @@ impl Target for Arm64 {
         let adrp = encode_adrp_into(0x9000_0010, u64::from(rva), u64::from(slot));
         let add = 0x9100_0210 | ((slot & 0xfff) << 10);
         let b = encode_branch26(0x1400_0000, u64::from(rva + 8), u64::from(tail))
-            .unwrap_or(0x1400_0000);
+            .unwrap_or_else(|e| fatal!("{e}"));
         write_ul32(&mut buf[0..4], adrp);
         write_ul32(&mut buf[4..8], add);
         write_ul32(&mut buf[8..12], b);
     }
 
-    fn write_delay_tail(buf: &mut [u8], rva: u32, _desc: u32, stub: u32) {
-        let b = encode_branch26(0x1400_0000, u64::from(rva), u64::from(stub))
-            .unwrap_or(0x1400_0000);
-        write_ul32(&mut buf[0..4], b);
-        write_ul32(&mut buf[4..8], 0xd503_201f);
-        write_ul32(&mut buf[8..12], 0xd503_201f);
+    fn write_delay_tail(buf: &mut [u8], rva: u32, desc: u32, stub: u32) {
+        // Put &DelayLoadDescriptor in x17; the function thunk placed &IAT[i] in x16.
+        let adrp = encode_adrp_into(0x9000_0011, u64::from(rva), u64::from(desc));
+        let add = 0x9100_0231 | ((desc & 0xfff) << 10);
+        let b = encode_branch26(0x1400_0000, u64::from(rva + 8), u64::from(stub))
+            .unwrap_or_else(|e| fatal!("{e}"));
+        write_ul32(&mut buf[0..4], adrp);
+        write_ul32(&mut buf[4..8], add);
+        write_ul32(&mut buf[8..12], b);
     }
 
     fn write_delay_stub(buf: &mut [u8], rva: u32, helper: u32) {
         let mut insns = [
             0xa9b3_7bfd, 0xa901_07e0, 0xa902_0fe2, 0xa903_17e4,
             0xa904_1fe6, 0xad02_87e0, 0xad03_8fe2, 0xad04_97e4,
-            0xad05_9fe6, 0xaa10_03e1, 0x9000_0000, 0x9100_0000,
+            0xad05_9fe6, 0xaa10_03e1, 0xaa11_03e0, 0xd503_201f,
             0x9400_0000, 0xaa00_03f0, 0xad42_87e0, 0xad43_8fe2,
             0xad44_97e4, 0xad45_9fe6, 0xa941_07e0, 0xa942_0fe2,
             0xa943_17e4, 0xa944_1fe6, 0xa8cd_7bfd, 0xd61f_0200,
         ];
         insns[12] = encode_branch26(insns[12], u64::from(rva + 48), u64::from(helper))
-            .unwrap_or(insns[12]);
+            .unwrap_or_else(|e| fatal!("{e}"));
         for (i, w) in insns.iter().enumerate() {
             write_ul32(&mut buf[i * 4..i * 4 + 4], *w);
         }
@@ -284,5 +287,18 @@ mod tests {
         assert_eq!(u32::from_le_bytes(thunk[0..4].try_into().unwrap()), 0xb000_0010);
         assert_eq!(u32::from_le_bytes(thunk[4..8].try_into().unwrap()), 0xf940_2210);
         assert_eq!(u32::from_le_bytes(thunk[8..12].try_into().unwrap()), 0xd61f_0200);
+
+        let mut tail = [0u8; 12];
+        Arm64::write_delay_tail(&mut tail, 0x1040, 0x2080, 0x1100);
+        assert_eq!(u32::from_le_bytes(tail[0..4].try_into().unwrap()), 0xb000_0011);
+        assert_eq!(u32::from_le_bytes(tail[4..8].try_into().unwrap()), 0x9102_0231);
+        assert_eq!(u32::from_le_bytes(tail[8..12].try_into().unwrap()), 0x1400_002e);
+
+        let mut stub = [0u8; 96];
+        Arm64::write_delay_stub(&mut stub, 0x1100, 0x1200);
+        assert_eq!(u32::from_le_bytes(stub[36..40].try_into().unwrap()), 0xaa10_03e1);
+        assert_eq!(u32::from_le_bytes(stub[40..44].try_into().unwrap()), 0xaa11_03e0);
+        assert_eq!(u32::from_le_bytes(stub[44..48].try_into().unwrap()), 0xd503_201f);
+        assert_eq!(u32::from_le_bytes(stub[48..52].try_into().unwrap()), 0x9400_0034);
     }
 }

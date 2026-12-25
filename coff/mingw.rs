@@ -18,18 +18,27 @@ pub fn is_pe_emulation(val: &str) -> bool {
 }
 
 /// Returns `true` if `args` (or any `@file` response file) selects a Windows PE emulation.
+/// Best-effort and non-fatal so non-PE invocations aren't aborted before their own driver runs.
 pub fn has_pe_emulation(args: &[OsString]) -> bool {
     if args.len() <= 1 {
         return false;
     }
-    let items = mold_common::response_file::expand_response_files(args[1..].to_vec(), true);
+    let slice: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    scan_pe_emulation(&slice, 0)
+}
+
+fn scan_pe_emulation(items: &[String], depth: usize) -> bool {
+    if depth > 10 {
+        return false;
+    }
     let mut i = 0;
     while i < items.len() {
-        let s = items[i].to_string_lossy();
+        let s = items[i].as_str();
+        if s == "--" {
+            return false;
+        }
         if s == "-m" {
-            if let Some(next) = items.get(i + 1)
-                && is_pe_emulation(&next.to_string_lossy())
-            {
+            if items.get(i + 1).is_some_and(|next| is_pe_emulation(next)) {
                 return true;
             }
             i += 2;
@@ -39,6 +48,41 @@ pub fn has_pe_emulation(args: &[OsString]) -> bool {
             && is_pe_emulation(val)
         {
             return true;
+        }
+        if let Some(path) = s.strip_prefix('@')
+            && !path.is_empty()
+            && !matches!(
+                s,
+                _ if s.starts_with("@rpath")
+                    || s.starts_with("@loader_path")
+                    || s.starts_with("@executable_path")
+            )
+            && let Ok(raw) = std::fs::read(path)
+        {
+            let bytes = if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+                if rest.len() % 2 != 0 {
+                    i += 1;
+                    continue;
+                }
+                let units: Vec<u16> =
+                    rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                let Ok(text) = String::from_utf16(&units) else {
+                    i += 1;
+                    continue;
+                };
+                text.into_bytes()
+            } else if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+                rest.to_vec()
+            } else {
+                raw
+            };
+            if let Ok(tokens) = mold_common::response_file::tokenize_windows_args(&bytes) {
+                let nested: Vec<String> =
+                    tokens.into_iter().map(|t| String::from_utf8_lossy(&t).into_owned()).collect();
+                if scan_pe_emulation(&nested, depth + 1) {
+                    return true;
+                }
+            }
         }
         i += 1;
     }
@@ -142,6 +186,54 @@ fn resolve_mingw_library(spec: &str, static_only: bool, libpaths: &[PathBuf]) ->
     None
 }
 
+fn expand_sysroot(path: &Path, sysroot: Option<&Path>) -> PathBuf {
+    if let Some(root) = sysroot
+        && let Some(s) = path.to_str()
+        && let Some(rest) = s.strip_prefix('=')
+    {
+        return root.join(rest.trim_start_matches(['/', '\\']));
+    }
+    path.to_path_buf()
+}
+
+fn apply_kv_flag(args: &mut Args, flag: &str, val: &str) {
+    let parse_u16 = || val.parse::<u16>().unwrap_or_else(|_| fatal!("invalid {flag} value: {val}"));
+    match flag {
+        "-Map" => args.map = Some(PathBuf::from(val)),
+        "-sysroot" => args.sysroot = Some(PathBuf::from(val)),
+        "-wrap" => args.wraps.push(val.to_owned()),
+        "-threads" => {
+            let n = val.parse::<usize>().unwrap_or_else(|_| fatal!("invalid {flag} value: {val}"));
+            if n == 0 {
+                fatal!("invalid {flag} value: {val}");
+            }
+            args.thread_count = Some(n);
+        }
+        "-major-os-version" => {
+            let (_, min) = args.os_version.unwrap_or((6, 0));
+            args.os_version = Some((parse_u16(), min));
+        }
+        "-minor-os-version" => {
+            let (maj, _) = args.os_version.unwrap_or((6, 0));
+            args.os_version = Some((maj, parse_u16()));
+        }
+        "-major-image-version" => args.version.0 = parse_u16(),
+        "-minor-image-version" => args.version.1 = parse_u16(),
+        "-major-subsystem-version" => {
+            let (_, min) = args.subsystem_version.unwrap_or((6, 0));
+            args.subsystem_version = Some((parse_u16(), min));
+        }
+        "-minor-subsystem-version" => {
+            let (maj, _) = args.subsystem_version.unwrap_or((6, 0));
+            args.subsystem_version = Some((maj, parse_u16()));
+        }
+        "-error-limit" => {
+            mold_common::warn!("ignoring unsupported option: -{flag}");
+        }
+        _ => {}
+    }
+}
+
 pub fn parse_args(argv: &[OsString]) -> Args {
     let mut args = Args::new();
     args.mingw = true;
@@ -157,6 +249,9 @@ pub fn parse_args(argv: &[OsString]) -> Args {
     let mut whole_archive = false;
     let mut i = 0;
 
+    #[cfg(windows)]
+    let expanded = mold_common::response_file::expand_windows_response_files(argv[1..].to_vec());
+    #[cfg(not(windows))]
     let expanded = mold_common::response_file::expand_response_files(argv[1..].to_vec(), false);
 
     while i < expanded.len() {
@@ -394,7 +489,8 @@ pub fn parse_args(argv: &[OsString]) -> Args {
         } else if let Some(v) = k.strip_prefix("-thinlto-cache-dir=") {
             args.thin_lto_cache = Some(PathBuf::from(v));
         } else if k == "-thinlto-cache-policy" {
-            args.lto_cache_policy = Some(next_arg(&expanded, &mut i, s).to_string_lossy().into_owned());
+            args.lto_cache_policy =
+                Some(next_arg(&expanded, &mut i, s).to_string_lossy().into_owned());
         } else if let Some(v) = k.strip_prefix("-thinlto-cache-policy=") {
             args.lto_cache_policy = Some(v.to_owned());
         } else if k == "-pdb" {
@@ -453,9 +549,16 @@ pub fn parse_args(argv: &[OsString]) -> Args {
                 | "-wrap"
         ) {
             let val = next_arg(&expanded, &mut i, s);
-            if k == "-Map" {
-                args.map = Some(PathBuf::from(val));
-            }
+            let vs = val.to_string_lossy();
+            apply_kv_flag(&mut args, k, &vs);
+        } else if k == "-enable-auto-import" {
+            args.auto_import = true;
+        } else if k == "-disable-auto-import" {
+            args.auto_import = false;
+        } else if k == "-enable-runtime-pseudo-reloc" {
+            args.runtime_pseudo_reloc = true;
+        } else if k == "-disable-runtime-pseudo-reloc" {
+            args.runtime_pseudo_reloc = false;
         } else if matches!(
             k,
             "-(" | "-)"
@@ -464,10 +567,6 @@ pub fn parse_args(argv: &[OsString]) -> Args {
                 | "-as-needed"
                 | "-no-as-needed"
                 | "-build-id"
-                | "-enable-auto-import"
-                | "-disable-auto-import"
-                | "-enable-runtime-pseudo-reloc"
-                | "-disable-runtime-pseudo-reloc"
                 | "-enable-stdcall-fixup"
                 | "-disable-stdcall-fixup"
                 | "-enable-auto-image-base"
@@ -484,6 +583,7 @@ pub fn parse_args(argv: &[OsString]) -> Args {
                 | "-no-pie"
         ) || k.starts_with("-O")
             || k.starts_with("-sysroot=")
+            || k.starts_with("-wrap=")
             || k.starts_with("-build-id=")
             || k.starts_with("-Map=")
             || k.starts_with("-threads=")
@@ -495,19 +595,17 @@ pub fn parse_args(argv: &[OsString]) -> Args {
             || k.starts_with("-plugin=")
             || k.starts_with("-plugin-opt=")
         {
-            if let Some(v) = k.strip_prefix("-Map=") {
-                args.map = Some(PathBuf::from(v));
+            if let Some((flag, val)) = k.split_once('=') {
+                apply_kv_flag(&mut args, flag, val);
             }
         } else {
             fatal!("unknown option: {s}");
         }
     }
 
-    if let Some(lib_env) = std::env::var_os("LIB") {
-        for dir in std::env::split_paths(&lib_env) {
-            if !dir.as_os_str().is_empty() {
-                args.libpaths.push(dir);
-            }
+    if let Some(sysroot) = args.sysroot.clone() {
+        for dir in &mut args.libpaths {
+            *dir = expand_sysroot(dir, Some(&sysroot));
         }
     }
 
@@ -575,6 +673,11 @@ mod tests {
             OsString::from("--subsystem"),
             OsString::from("windows:6.1"),
             OsString::from("--kill-at"),
+            OsString::from("--wrap=malloc"),
+            OsString::from("--sysroot=/my/sysroot"),
+            OsString::from("-L=/lib"),
+            OsString::from("--disable-auto-import"),
+            OsString::from("--disable-runtime-pseudo-reloc"),
             OsString::from("crt2.o"),
         ]);
         assert!(args.mingw);
@@ -583,6 +686,9 @@ mod tests {
         assert!(args.gc && args.icf && args.icf_safe && args.kill_at);
         assert_eq!(args.subsystem, Some(IMAGE_SUBSYSTEM_WINDOWS_GUI));
         assert_eq!(args.subsystem_version, Some((6, 1)));
+        assert_eq!(args.wraps, ["malloc"]);
+        assert_eq!(args.libpaths, [PathBuf::from("/my/sysroot").join("lib")]);
+        assert!(!args.auto_import && !args.runtime_pseudo_reloc);
     }
 
     #[test]
@@ -600,5 +706,34 @@ mod tests {
         ]);
         let _ = std::fs::remove_file(&rsp);
         assert!(found);
+
+        assert!(!has_pe_emulation(&[
+            OsString::from("mold"),
+            OsString::from("@nonexistent_mold_test.rsp"),
+        ]));
+        assert!(!has_pe_emulation(&[
+            OsString::from("mold"),
+            OsString::from("--"),
+            OsString::from("-m"),
+            OsString::from("i386pep"),
+        ]));
+
+        let utf16_rsp = dir_utf16_rsp();
+        let found16 = has_pe_emulation(&[
+            OsString::from("mold"),
+            OsString::from(format!("@{}", utf16_rsp.display())),
+        ]);
+        let _ = std::fs::remove_file(&utf16_rsp);
+        assert!(found16);
+    }
+
+    fn dir_utf16_rsp() -> PathBuf {
+        let rsp = std::env::temp_dir().join(format!("mold_pe_u16_{}.rsp", std::process::id()));
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in "-m i386pep C:\\src\\main.o\n".encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&rsp, bytes).unwrap();
+        rsp
     }
 }

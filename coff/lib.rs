@@ -2,7 +2,7 @@
 
 pub mod arch;
 mod arm64;
-pub(crate) mod archive;
+pub mod archive;
 pub(crate) mod chunks;
 pub mod cmdline;
 pub mod coff;

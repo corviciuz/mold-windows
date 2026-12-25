@@ -1,4 +1,4 @@
-use std::ffi::{CStr, CString, OsStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_void};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -89,11 +89,6 @@ pub fn to_long_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-pub fn find_file(dir: &Path, name: &OsStr) -> Option<PathBuf> {
-    let candidate = dir.join(name);
-    candidate.is_file().then_some(candidate)
-}
-
 pub fn alloc_zeroed_pages(bufsize: usize) -> io::Result<*mut u8> {
     let ptr = unsafe {
         libc::mmap(
@@ -167,12 +162,4 @@ impl DynamicLibrary {
             unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
         }
     }
-}
-
-pub fn os_str_to_cstring(s: &OsStr) -> Result<CString, std::ffi::NulError> {
-    CString::new(s.as_encoded_bytes())
-}
-
-pub fn raw_c_char_ptr(s: &CStr) -> *const c_char {
-    s.as_ptr()
 }
