@@ -13,6 +13,7 @@ use crate::arch::{Address, Target};
 use crate::chunks::headers::header_size;
 use crate::chunks::{self, ChunkId, Location, debug};
 use crate::cmdline::Args;
+use crate::symbol::Origin;
 use crate::coff::*;
 use crate::context::Context;
 use crate::input_sections::SectionId;
@@ -93,6 +94,7 @@ pub(crate) fn output_name<'a>(args: &'a Args, original: &'a [u8]) -> &'a [u8] {
         }
         name = match name {
             b".xdata" | b".CRT" | b".idata" | b".didat" | b".edata" | b".00cfg" => b".rdata",
+            b".ctors" | b".dtors" if args.mingw => b".rdata",
             b".bss" => b".data",
             _ => return name,
         };
@@ -272,7 +274,8 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
                 RDATA | IMAGE_SCN_MEM_DISCARDABLE
             } else {
                 match out.name.as_slice() {
-                    b".CRT" | b".xdata" | b".pdata" | b".idata" | b".rsrc" => RDATA,
+                    b".CRT" | b".ctors" | b".dtors" | b".xdata" | b".pdata" | b".idata"
+                    | b".rsrc" => RDATA,
                     // The TLS template is a single range ending at _tls_end.
                     // Moving zero-filled fields to the BSS tail could put them
                     // outside the template. Keep their bytes in the image.
@@ -298,9 +301,8 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
     parts.par_sort_by_key(|p| p.0);
     let mut indices = HashMap::new();
     let mut sections = Vec::new();
-    for (name, part) in parts {
-        let base = name_without_suffix(name);
-        let index = *indices.entry(base).or_insert_with(|| {
+    for (_name, part) in parts {
+        let index = *indices.entry(part.name.clone()).or_insert_with(|| {
             sections.push(Vec::new());
             sections.len() - 1
         });
@@ -539,9 +541,67 @@ fn merge_sections(sections: &mut Vec<OutputSection>, args: &Args) {
     }
 }
 
+fn dedup_pdata<E: Target>(ctx: &Context<E>, members: &mut Vec<Member>) {
+    if E::RUNTIME_FUNCTION_SIZE == 0 {
+        return;
+    }
+    let rf_size = E::RUNTIME_FUNCTION_SIZE as u32;
+    let target_of = |id: SectionId| -> Option<(SectionId, u32, bool)> {
+        let file = &ctx.files[id.file.index()];
+        let sec = ctx.section(id);
+        if sec.size != rf_size {
+            return None;
+        }
+        let rel = sec.relocs(file).iter().find(|r| r.offset.get() == 0)?;
+        let raw_sym = rel.symbol.get();
+        let sym = *file.symbols.get(raw_sym as usize)?;
+        let origin = if sym.is_global() {
+            ctx.symbols[ctx.try_canonical(sym)?].origin
+        } else {
+            file.local_origin(id.file, raw_sym)
+        };
+        let Origin::Section(sec_id, off) = origin else { return None };
+        let folded = ctx.section(sec_id).replacement();
+        let leader = folded.unwrap_or(sec_id);
+        let data = sec.data(file);
+        let addend = if data.len() >= 4 { mold_common::endian::read_ul32(data) } else { 0 };
+        Some((leader, off.wrapping_add(addend), folded.is_some()))
+    };
+
+    // First keep every record whose target is the surviving ICF leader.
+    let mut seen: hashbrown::HashSet<(SectionId, u32)> = hashbrown::HashSet::new();
+    let targets: Vec<_> = members
+        .iter()
+        .map(|m| match m.piece {
+            Piece::Input(id) => target_of(id),
+            _ => None,
+        })
+        .collect();
+    for t in &targets {
+        if let Some((leader, off, false)) = *t {
+            seen.insert((leader, off));
+        }
+    }
+    let mut kept_primary: hashbrown::HashSet<(SectionId, u32)> = hashbrown::HashSet::new();
+    let mut idx = 0;
+    members.retain(|_| {
+        let keep = match targets[idx] {
+            None => true,
+            Some((leader, off, false)) => kept_primary.insert((leader, off)),
+            Some((leader, off, true)) => seen.insert((leader, off)),
+        };
+        idx += 1;
+        keep
+    });
+}
+
 pub fn assign_addresses<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("assign_addresses");
-    merge_sections(&mut ctx.output_sections, &ctx.args);
+    if let Some(idx) = ctx.output_sections.iter().position(|s| s.name == b".pdata") {
+        let mut members = std::mem::take(&mut ctx.output_sections[idx].members);
+        dedup_pdata(ctx, &mut members);
+        ctx.output_sections[idx].members = members;
+    }
     if ctx.args.mingw {
         let ptr = E::POINTER_SIZE;
         let wrap_list = |sections: &mut Vec<OutputSection>,
@@ -552,6 +612,7 @@ pub fn assign_addresses<E: Target>(ctx: &mut Context<E>) {
                 sections.push(OutputSection::new(name));
                 sections.len() - 1
             });
+            sections[idx].hdr.characteristics.set(RDATA);
             sections[idx].members.insert(
                 0,
                 Member {
@@ -569,6 +630,7 @@ pub fn assign_addresses<E: Target>(ctx: &mut Context<E>) {
         wrap_list(&mut ctx.output_sections, b".ctors", ChunkId::MinGwCtorHead, ChunkId::MinGwCtorTail);
         wrap_list(&mut ctx.output_sections, b".dtors", ChunkId::MinGwDtorHead, ChunkId::MinGwDtorTail);
     }
+    merge_sections(&mut ctx.output_sections, &ctx.args);
     ctx.output_sections
         .sort_by(|a, b| order(&a.name).cmp(&order(&b.name)).then(a.name.cmp(&b.name)));
     if ctx.args.mingw
@@ -1064,5 +1126,14 @@ mod tests {
             offset += m.size;
         }
         assert_eq!(size, offset);
+    }
+
+    #[test]
+    fn mingw_merges_ctors_dtors_into_rdata() {
+        let args = Args { mingw: true, ..Args::default() };
+        assert_eq!(output_name(&args, b".ctors"), b".rdata");
+        assert_eq!(output_name(&args, b".dtors"), b".rdata");
+        let msvc = Args { mingw: false, ..Args::default() };
+        assert_eq!(output_name(&msvc, b".ctors"), b".ctors");
     }
 }
