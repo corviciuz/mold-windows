@@ -294,12 +294,13 @@ fn prepare_work_dir(mold: &Path) -> io::Result<PathBuf> {
         "lld-link.exe",
         "mold-link.exe",
         "mold-lib.exe",
+        "mold-ar.exe",
         "link.exe",
         "lib.exe",
     ];
     #[cfg(not(windows))]
     const LINKER_NAMES: &[&str] =
-        &["mold", "ld", "ld.lld", "ld64.mold", "lld-link", "mold-link", "mold-lib"];
+        &["mold", "ld", "ld.lld", "ld64.mold", "lld-link", "mold-link", "mold-lib", "mold-ar"];
     for name in LINKER_NAMES {
         replace_file_link(&mold, &work_dir.join(name))?;
     }
@@ -348,21 +349,10 @@ fn find_windows_bash() -> PathBuf {
     if let Some(bash) = env::var_os("MOLD_TEST_BASH").filter(|s| !s.is_empty()) {
         return PathBuf::from(bash);
     }
-    for candidate in [
-        r"D:\Programmezez\msys64\usr\bin\bash.exe",
-        r"C:\msys64\usr\bin\bash.exe",
-        r"C:\Program Files\Git\bin\bash.exe",
-        r"C:\Program Files\Git\usr\bin\bash.exe",
-    ] {
-        let p = Path::new(candidate);
-        if p.is_file() {
-            return p.to_path_buf();
-        }
-    }
     if let Some(paths) = env::var_os("PATH") {
         for dir in env::split_paths(&paths) {
-            let dir_str = dir.to_string_lossy();
-            if dir_str.contains("System32") || dir_str.contains("WindowsApps") {
+            let dir_lower = dir.to_string_lossy().to_ascii_lowercase();
+            if dir_lower.contains("system32") || dir_lower.contains("windowsapps") {
                 continue;
             }
             let p = dir.join("bash.exe");

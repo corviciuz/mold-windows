@@ -4,8 +4,8 @@
 clang_bin=$(command -v clang || true)
 llvm_ar=$(command -v llvm-ar || true)
 llvm_nm=$(command -v llvm-nm || true)
-gcc_bin="/mingw64/bin/gcc.exe"
-gnu_ar="/mingw64/bin/ar.exe"
+gcc_bin=$(command -v gcc || command -v "$MINGW_TRIPLE-gcc" || true)
+gnu_ar=$(command -v ar || command -v "$MINGW_TRIPLE-ar" || true)
 
 [ -n "$clang_bin" ] || skip
 

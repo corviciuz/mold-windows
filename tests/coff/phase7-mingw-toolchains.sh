@@ -9,8 +9,8 @@ pdbutil=$(command -v llvm-pdbutil || true)
 cmake_bin=$(command -v cmake || true)
 ninja_bin=$(command -v ninja || true)
 cargo_bin=$(command -v cargo || true)
-gpp_bin="/mingw64/bin/g++.exe"
-dlltool_gnu="/mingw64/bin/dlltool.exe"
+gpp_bin=$(command -v g++ || command -v "$MINGW_TRIPLE-g++" || true)
+dlltool_gnu=$(command -v dlltool || command -v "$MINGW_TRIPLE-dlltool" || true)
 
 [ -n "$clang_bin" ] || skip
 [ -n "$clangxx_bin" ] || skip

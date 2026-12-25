@@ -17,9 +17,6 @@ rustc_bin=$(command -v rustc || true)
 # Ensure MSYS2 / Windows PATH resolves libLTO.dll
 clang_dir=$(dirname "$clang_bin")
 export PATH="$clang_dir:$PATH"
-if [ -d "/clang64/bin" ]; then
-  export PATH="/clang64/bin:$PATH"
-fi
 
 cat <<'EOF' > "$t/k32.def"
 LIBRARY KERNEL32.dll

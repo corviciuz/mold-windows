@@ -7,6 +7,12 @@ if [ -z "$MACHINE" ]; then
   MACHINE=x86_64
 fi
 
+case "$MACHINE" in
+  i386) MINGW_TRIPLE=i686-w64-mingw32 ;;
+  arm64) MINGW_TRIPLE=aarch64-w64-mingw32 ;;
+  *) MINGW_TRIPLE=x86_64-w64-mingw32 ;;
+esac
+
 TESTDIR="out/test/$MACHINE"
 testname=$(basename "$0" .sh)
 t="$TESTDIR/$testname"

@@ -108,7 +108,7 @@ EOF
 
 # Find system kernel32 implib (prefer clang64 libkernel32.a if no MSVC LIB env)
 k32_arg=""
-if [ -n "${LIB:-}" ] || [ -f "/c/Program Files (x86)/Windows Kits/10/Lib/"*"/um/x64/kernel32.lib" ]; then
+if [ -n "${LIB:-}" ]; then
   k32_arg="kernel32.lib"
 else
   k32_dir=$(dirname "$clang_bin")/../lib

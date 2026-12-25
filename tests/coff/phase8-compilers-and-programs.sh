@@ -7,9 +7,9 @@ clangcl_bin=$(command -v clang-cl || true)
 rustc_bin=$(command -v rustc || true)
 cargo_bin=$(command -v cargo || true)
 pdbutil=$(command -v llvm-pdbutil || true)
-gcc_bin="/mingw64/bin/gcc.exe"
-gpp_bin="/mingw64/bin/g++.exe"
-dlltool_gnu="/mingw64/bin/dlltool.exe"
+gcc_bin=$(command -v gcc || command -v "$MINGW_TRIPLE-gcc" || true)
+gpp_bin=$(command -v g++ || command -v "$MINGW_TRIPLE-g++" || true)
+dlltool_gnu=$(command -v dlltool || command -v "$MINGW_TRIPLE-dlltool" || true)
 
 [ -n "$clang_bin" ] || skip
 [ -n "$clangxx_bin" ] || skip

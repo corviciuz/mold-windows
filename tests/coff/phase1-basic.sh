@@ -16,8 +16,11 @@ if [ -n "$LIB" ]; then
     fi
   done
 fi
-if [ -z "$K32_LIB" ] && [ -f "/d/Programmezez/msys64/clang64/lib/libkernel32.a" ]; then
-  K32_LIB="/d/Programmezez/msys64/clang64/lib/libkernel32.a"
+if [ -z "$K32_LIB" ] && command -v clang >/dev/null 2>&1; then
+  cand="$(dirname "$(command -v clang)")/../lib/libkernel32.a"
+  if [ -f "$cand" ]; then
+    K32_LIB="$cand"
+  fi
 fi
 [ -n "$K32_LIB" ] || skip
 
