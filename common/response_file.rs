@@ -58,23 +58,10 @@ fn response_file(arg: &[u8], macho: bool) -> Option<&Path> {
         .map(|path| Path::new(os_str(path)))
 }
 
-/// Opens a response file, tokenizes its contents, and returns the tokens.
-fn read_response_file(path: &Path, depth: usize, macho: bool) -> Vec<Cow<'static, OsStr>> {
-    if depth > 10 {
-        fatal!("{}: response file nesting too deep", path.display());
-    }
-
-    let mf = MappedFile::must_open(path);
-    mf.set_dependency(false);
-    let data = mf.data();
-
-    // Arguments are passed on as C strings, e.g. to the LTO plugin, so they
-    // must not contain a NUL byte. Arguments given by the OS never do.
-    if data.contains(&0) {
-        fatal!("{}: response file contains a NUL byte", path.display());
-    }
-
-    let mut expanded = Vec::new();
+/// Tokenizes a GNU-style response file where `\` escapes the next byte and
+/// both single and double quotes are supported.
+pub fn try_tokenize_gnu_args(data: &[u8]) -> Result<Vec<Cow<'_, [u8]>>, &'static str> {
+    let mut tokens = Vec::new();
     let mut i = 0;
 
     while i < data.len() {
@@ -95,7 +82,7 @@ fn read_response_file(path: &Path, depth: usize, macho: bool) -> Vec<Cow<'static
             let c = data[i];
             if c == b'\\' {
                 if i + 1 == data.len() {
-                    fatal!("{}: premature end of input", path.display());
+                    return Err("premature end of input");
                 }
                 tok.to_mut().push(data[i + 1]);
                 i += 2;
@@ -117,8 +104,32 @@ fn read_response_file(path: &Path, depth: usize, macho: bool) -> Vec<Cow<'static
             }
         }
         if quote.is_some() {
-            fatal!("{}: premature end of input", path.display());
+            return Err("premature end of input");
         }
+        tokens.push(tok);
+    }
+    Ok(tokens)
+}
+
+/// Opens a response file, tokenizes its contents, and returns the tokens.
+fn read_response_file(path: &Path, depth: usize, macho: bool) -> Vec<Cow<'static, OsStr>> {
+    if depth > 10 {
+        fatal!("{}: response file nesting too deep", path.display());
+    }
+
+    let mf = MappedFile::must_open(path);
+    mf.set_dependency(false);
+    let data = mf.data();
+
+    // Arguments are passed on as C strings, e.g. to the LTO plugin, so they
+    // must not contain a NUL byte. Arguments given by the OS never do.
+    if data.contains(&0) {
+        fatal!("{}: response file contains a NUL byte", path.display());
+    }
+
+    let tokens = try_tokenize_gnu_args(data).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
+    let mut expanded = Vec::with_capacity(tokens.len());
+    for tok in tokens {
         if let Some(nested) = response_file(&tok, macho) {
             expanded.extend(read_response_file(nested, depth + 1, macho));
         } else {
@@ -135,62 +146,108 @@ fn read_response_file(path: &Path, depth: usize, macho: bool) -> Vec<Cow<'static
     expanded
 }
 
-/// Tokenizes a Windows-style command line or `.drectve` section where `\` is
-/// literal except in `\"` (and `\\"` -> `\"` per MSVC/LLVM Windows rules).
-pub fn tokenize_windows_args(data: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
-    let mut tokens = Vec::new();
+fn windows_sep(c: u8) -> bool {
+    is_space(c) || c == 0
+}
+
+fn next_windows_arg<'a>(
+    data: &mut &'a [u8],
+    comment: Option<u8>,
+    strict: bool,
+) -> Result<Option<Cow<'a, [u8]>>, &'static str> {
+    let Some(start) = data.iter().position(|&c| !windows_sep(c)) else {
+        *data = &[];
+        return Ok(None);
+    };
+    let slice = &data[start..];
+    if comment == Some(slice[0]) {
+        *data = &[];
+        return Ok(None);
+    }
+    let mut quoted = false;
+    let mut buf = Vec::new();
+    let mut begin = 0;
     let mut i = 0;
-    while i < data.len() {
-        while i < data.len() && (is_space(data[i]) || data[i] == 0) {
-            i += 1;
-        }
-        if i == data.len() {
-            break;
-        }
-        let mut tok = Vec::new();
-        let mut in_quote = false;
-        while i < data.len() {
-            let c = data[i];
-            if !in_quote && (is_space(c) || c == 0) {
-                break;
+    while i < slice.len() {
+        let c = slice[i];
+        if c == b'"' {
+            // 2n backslashes followed by a quote represent n backslashes
+            // and a delimiter. The (2n+1)th escapes the quote instead.
+            let mut j = i;
+            while j > begin && slice[j - 1] == b'\\' {
+                j -= 1;
             }
-            if c == b'\\' {
-                let mut slashes = 0;
-                while i + slashes < data.len() && data[i + slashes] == b'\\' {
-                    slashes += 1;
-                }
-                if i + slashes < data.len() && data[i + slashes] == b'"' {
-                    tok.extend(std::iter::repeat_n(b'\\', slashes / 2));
-                    if slashes % 2 == 1 {
-                        tok.push(b'"');
-                        i += slashes + 1;
-                    } else {
-                        i += slashes;
-                        in_quote = !in_quote;
-                        i += 1;
-                    }
-                } else {
-                    tok.extend(std::iter::repeat_n(b'\\', slashes));
-                    i += slashes;
-                }
-            } else if c == b'"' {
-                in_quote = !in_quote;
+            let n = i - j;
+            buf.extend_from_slice(&slice[begin..j + n / 2]);
+            if n % 2 != 0 {
+                buf.push(b'"');
+            } else if quoted && slice.get(i + 1) == Some(&b'"') && comment.is_none() {
+                buf.push(b'"');
                 i += 1;
             } else {
-                tok.push(c);
-                i += 1;
+                quoted = !quoted;
             }
+            begin = i + 1;
+        } else if !quoted && (windows_sep(c) || comment == Some(c)) {
+            break;
         }
-        if in_quote {
-            return Err("premature end of input");
-        }
+        i += 1;
+    }
+    if strict && quoted {
+        return Err("premature end of input");
+    }
+    let (token, rest) = slice.split_at(i);
+    *data = rest;
+    if begin == 0 {
+        Ok(Some(Cow::Borrowed(token)))
+    } else {
+        buf.extend_from_slice(&token[begin..]);
+        Ok(Some(Cow::Owned(buf)))
+    }
+}
+
+/// Response files, LINK, _LINK_ and .drectve all use Windows quoting
+/// rules. Unquoted arguments can borrow the input even when they contain
+/// backslashes, so most filenames and directives need no copying.
+pub fn split_windows_args(mut data: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
+    std::iter::from_fn(move || next_windows_arg(&mut data, None, false).unwrap())
+}
+
+/// Strict variant of [`split_windows_args`] that errors on unterminated quotes
+/// and stops at an unquoted line comment byte (e.g. `Some(b';')` for MRI).
+pub fn try_split_windows_args(
+    mut data: &[u8],
+    comment: Option<u8>,
+) -> Result<Vec<Cow<'_, [u8]>>, &'static str> {
+    let mut tokens = Vec::new();
+    while let Some(tok) = next_windows_arg(&mut data, comment, true)? {
         tokens.push(tok);
     }
     Ok(tokens)
 }
 
+/// Decodes UTF-16 LE/BE or strips a UTF-8 BOM. MSVC tools and rustc emit
+/// UTF-16LE with a BOM when a Windows command line exceeds OS limits.
+pub fn decode_windows_text(data: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
+    let little = data.starts_with(&[0xff, 0xfe]);
+    if !little && !data.starts_with(&[0xfe, 0xff]) {
+        return Ok(Cow::Borrowed(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data)));
+    }
+    let (words, tail) = data[2..].as_chunks::<2>();
+    if !tail.is_empty() {
+        return Err("odd number of bytes in UTF-16 input");
+    }
+    let units = words
+        .iter()
+        .map(|&bytes| if little { u16::from_le_bytes(bytes) } else { u16::from_be_bytes(bytes) });
+    let text = char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .map_err(|_| "invalid UTF-16 input")?;
+    Ok(Cow::Owned(text.into_bytes()))
+}
+
 /// Replaces `@file` arguments using Windows `link.exe` / `lld-link` response-file
-/// rules, including UTF-16 LE BOM and UTF-8 BOM decoding.
+/// rules, including UTF-16 LE/BE BOM and UTF-8 BOM decoding.
 pub fn expand_windows_response_files(argv: Vec<OsString>) -> Vec<Cow<'static, OsStr>> {
     let mut args = Vec::new();
     for arg in argv {
@@ -203,43 +260,25 @@ pub fn expand_windows_response_files(argv: Vec<OsString>) -> Vec<Cow<'static, Os
     args
 }
 
-pub fn try_decode_windows_response_bytes<'a>(data: &'a [u8]) -> Result<Cow<'a, [u8]>, &'static str> {
-    if let Some(rest) = data.strip_prefix(&[0xFF, 0xFE]) {
-        if rest.len() % 2 != 0 {
-            return Err("truncated UTF-16 LE response file");
-        }
-        let units: Vec<u16> =
-            rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let text = String::from_utf16(&units).map_err(|_| "invalid UTF-16 LE response file")?;
-        Ok(Cow::Owned(text.into_bytes()))
-    } else if let Some(rest) = data.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        Ok(Cow::Borrowed(rest))
-    } else {
-        Ok(Cow::Borrowed(data))
-    }
-}
-
-pub fn decode_windows_response_bytes<'a>(path: &Path, data: &'a [u8]) -> Cow<'a, [u8]> {
-    try_decode_windows_response_bytes(data).unwrap_or_else(|e| fatal!("{}: {e}", path.display()))
-}
-
 fn read_windows_response_file(path: &Path, depth: usize) -> Vec<Cow<'static, OsStr>> {
     if depth > 10 {
         fatal!("{}: response file nesting too deep", path.display());
     }
     let mf = MappedFile::must_open(path);
     mf.set_dependency(false);
-    let bytes = decode_windows_response_bytes(path, mf.data());
+    let bytes = decode_windows_text(mf.data()).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
     if bytes.contains(&0) {
         fatal!("{}: response file contains a NUL byte", path.display());
     }
-    let tokens = tokenize_windows_args(&bytes).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
+    let tokens =
+        try_split_windows_args(&bytes, None).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
     let mut expanded = Vec::with_capacity(tokens.len());
     for tok in tokens {
         if let Some(nested) = response_file(&tok, false) {
             expanded.extend(read_windows_response_file(nested, depth + 1));
         } else {
             let os = tok
+                .into_owned()
                 .into_os_string()
                 .unwrap_or_else(|e| fatal!("invalid OS string: {}", display(e.as_bytes())));
             expanded.push(Cow::Owned(os));
@@ -279,5 +318,17 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gnu_tokenize_and_strict_windows_split() {
+        let gnu = try_tokenize_gnu_args(br#"-m i386pep foo\ bar.o 'a b'"#).unwrap();
+        assert_eq!(
+            gnu.iter().map(|s| s.as_ref()).collect::<Vec<_>>(),
+            vec![b"-m".as_slice(), b"i386pep", b"foo bar.o", b"a b"]
+        );
+        assert!(try_split_windows_args(br#"ADDMOD "unterminated"#, Some(b';')).is_err());
+        let mri = try_split_windows_args(br#"ADDMOD "a b.obj" ; comment"#, Some(b';')).unwrap();
+        assert_eq!(mri.iter().map(|s| s.as_ref()).collect::<Vec<_>>(), vec![b"ADDMOD".as_slice(), b"a b.obj"]);
     }
 }

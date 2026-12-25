@@ -27,7 +27,10 @@ fn codeview_size(args: &Args) -> u32 {
 }
 
 pub fn directory_size(args: &Args) -> u32 {
-    ENTRY * (u32::from(args.debug) + u32::from(args.cet_compat) + u32::from(args.brepro))
+    ENTRY
+        * (u32::from(args.pdb_alt_path.is_some())
+            + u32::from(args.cet_compat)
+            + u32::from(args.brepro))
 }
 
 pub fn size(args: &Args) -> u32 {
@@ -162,6 +165,13 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>, image: &mut [u8]) -> Option<Output
     let Some(path) = ctx.args.pdb.as_deref() else {
         if let Some(stripped_path) = &ctx.args.pdb_stripped {
             let guid: [u8; 16] = pdb::image_hash(image)[..16].try_into().unwrap();
+            if ctx.args.pdb_alt_path.is_some() {
+                let offset = ctx.chunk_location(ChunkId::Debug).file_offset
+                    + directory_size(&ctx.args)
+                    + 4 * u32::from(ctx.args.cet_compat)
+                    + 4;
+                image[offset as usize..][..16].copy_from_slice(&guid);
+            }
             let stripped = pdb::write_stripped(
                 stripped_path,
                 E::MACHINE,

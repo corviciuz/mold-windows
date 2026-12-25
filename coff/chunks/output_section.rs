@@ -805,15 +805,18 @@ fn insert_range_islands<E: Target>(ctx: &mut Context<E>) {
                     } else {
                         m_pos + 1
                     };
-                if let Some(&(old_pos, _)) = assigned.get(&key)
-                    && let Some(old_entries) = islands_by_pos.get_mut(&old_pos)
-                {
-                    old_entries.retain(|e| (e.0, e.1) != key);
-                    for (new_slot, &(s_id, r_off, _)) in old_entries.iter().enumerate() {
-                        assigned.insert((s_id, r_off), (old_pos, new_slot));
+                if let Some(&(old_pos, _)) = assigned.get(&key) {
+                    if old_pos == after_pos {
+                        fatal!("ARM64 section is too large for BRANCH26 range extension");
                     }
-                    if old_entries.is_empty() {
-                        islands_by_pos.remove(&old_pos);
+                    if let Some(old_entries) = islands_by_pos.get_mut(&old_pos) {
+                        old_entries.retain(|e| (e.0, e.1) != key);
+                        for (new_slot, &(s_id, r_off, _)) in old_entries.iter().enumerate() {
+                            assigned.insert((s_id, r_off), (old_pos, new_slot));
+                        }
+                        if old_entries.is_empty() {
+                            islands_by_pos.remove(&old_pos);
+                        }
                     }
                 }
                 let entries = islands_by_pos.entry(after_pos).or_default();

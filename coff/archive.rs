@@ -116,63 +116,12 @@ fn open_exact(path: &Path) -> Result<Input, String> {
 }
 
 fn split_mri_args(line: &str) -> Result<Vec<String>, String> {
-    let mut args = Vec::new();
-    let mut chars = line.chars().peekable();
-    while let Some(&ch) = chars.peek() {
-        if ch.is_whitespace() {
-            chars.next();
-            continue;
-        }
-        if ch == ';' {
-            break;
-        }
-        let mut tok = String::new();
-        if ch == '"' {
-            chars.next();
-            let mut closed = false;
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    let mut slashes = 1usize;
-                    while chars.peek() == Some(&'\\') {
-                        chars.next();
-                        slashes += 1;
-                    }
-                    if chars.peek() == Some(&'"') {
-                        // Windows quoting rule: backslashes only escape a following `"`.
-                        for _ in 0..slashes / 2 {
-                            tok.push('\\');
-                        }
-                        if slashes % 2 == 1 {
-                            chars.next();
-                            tok.push('"');
-                        }
-                    } else {
-                        for _ in 0..slashes {
-                            tok.push('\\');
-                        }
-                    }
-                } else if c == '"' {
-                    closed = true;
-                    break;
-                } else {
-                    tok.push(c);
-                }
-            }
-            if !closed {
-                return Err("MRI: unterminated quote".into());
-            }
-        } else {
-            while let Some(&c) = chars.peek() {
-                if c.is_whitespace() || c == ';' {
-                    break;
-                }
-                tok.push(c);
-                chars.next();
-            }
-        }
-        args.push(tok);
-    }
-    Ok(args)
+    let tokens = mold_common::response_file::try_split_windows_args(line.as_bytes(), Some(b';'))
+        .map_err(|_| "MRI: unterminated quote".to_owned())?;
+    tokens
+        .into_iter()
+        .map(|tok| String::from_utf8(tok.into_owned()).map_err(|e| e.to_string()))
+        .collect()
 }
 
 fn run_mri() -> Result<(), String> {
@@ -361,6 +310,7 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
     let mut verbose = false;
     let mut write_index = true;
     let mut deterministic = true;
+    let mut force_deterministic = false;
     let mut update_only = false;
     let mut preserve_mtime = false;
     let mut full_paths = false;
@@ -385,7 +335,10 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
             'T' => thin = true,
             'v' => verbose = true,
             'u' => update_only = true,
-            'D' => deterministic = true,
+            'D' => {
+                deterministic = true;
+                force_deterministic = true;
+            }
             'U' => deterministic = false,
             'o' => preserve_mtime = true,
             'P' => full_paths = true,
@@ -427,6 +380,9 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
         (Vec::new(), Vec::new())
     };
     mtimes.resize(existing.len(), 0);
+    if update_only && !force_deterministic && mtimes.iter().any(|&t| t != 0) {
+        deterministic = false;
+    }
 
     let matches_arg = |name: &[u8], pat: &str| {
         if full_paths {
@@ -1157,6 +1113,9 @@ mod tests {
         run_ar(&[s("ar"), s("ru"), os(&lib_upd), os(&old_file)]).unwrap();
         let ms_newer: Vec<_> = open_exact(&lib_upd).unwrap().members().collect();
         assert_eq!(ms_newer[0].data, b"v3");
+        // Preserves non-zero timestamps on `ru` unless `-D` is passed.
+        assert!(read_archive_mtimes(&std::fs::read(&lib_upd).unwrap()).iter().all(|&t| t > 0));
+        run_ar(&[s("ar"), s("rD"), os(&lib_upd), os(&old_file)]).unwrap();
         assert!(read_archive_mtimes(&std::fs::read(&lib_upd).unwrap()).iter().all(|&t| t == 0));
 
         // Extensionless archive and member paths work without appending `.obj`.

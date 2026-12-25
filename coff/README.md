@@ -1,8 +1,10 @@
 # Linking Windows programs with mold
 
-mold supports the Windows/x86-64 target. `mold-link.exe` and
-`mold-lib.exe` are drop-in replacements for Microsoft's `link.exe` and
-`lib.exe`, respectively.
+mold supports Windows `x86-64`, `i386`, and `arm64` targets. `mold-link.exe`,
+`mold-lib.exe`, and `mold-ar.exe` are drop-in replacements for Microsoft's
+`link.exe`, `lib.exe`, and GNU `ar`, respectively. For MinGW/GNU `ld`
+compatibility, invoke `mold.exe` with `-m i386pep` / `i386pe` / `arm64pe` (or
+`--flavor=mingw`).
 
 To install mold, open an x64 Developer PowerShell at the root of the
 mold repository and run the following commands.

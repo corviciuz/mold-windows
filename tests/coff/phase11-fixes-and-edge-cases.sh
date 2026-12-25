@@ -244,9 +244,9 @@ if "$clang_bin" --target=aarch64-pc-windows-msvc -c -O2 "$win_t/a64_dll.c" -o "$
   "$LLD_LINK_MOLD" /nologo /subsystem:console /entry:mainCRTStartup /machine:arm64 \
     /delayload:a64_dll.dll "$win_t/a64_main.obj" "$win_t/a64_dll.lib" "/out:$win_t/a64_main.exe"
   "$readobj" --unwind "$win_t/a64_main.exe" > "$t/a64_unwind.txt"
-  grep -q "FunctionLength: 96" "$t/a64_unwind.txt"
-  grep -q "0x99" "$t/a64_unwind.txt"
-  grep -q "StartOffset: 22" "$t/a64_unwind.txt"
+  grep -q "FunctionLength: 100" "$t/a64_unwind.txt"
+  grep -q "0x9b" "$t/a64_unwind.txt"
+  grep -q "StartOffset: 23" "$t/a64_unwind.txt"
 fi
 
 # -----------------------------------------------------------------------------

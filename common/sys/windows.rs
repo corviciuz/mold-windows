@@ -187,13 +187,16 @@ impl Drop for FileMapping {
 /// Converts a Windows path to an extended-length `\\?\` path when it nears `MAX_PATH`.
 pub fn to_long_path(path: &Path) -> PathBuf {
     let raw = path.as_os_str().as_encoded_bytes();
-    if raw.starts_with(br"\\?\")
-        || raw.starts_with(br"\\.\")
-        || path.as_os_str().encode_wide().count() < 248
-    {
+    if raw.starts_with(br"\\?\") || raw.starts_with(br"\\.\") {
+        return path.to_path_buf();
+    }
+    if path.is_absolute() && path.as_os_str().encode_wide().count() < 248 {
         return path.to_path_buf();
     }
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if abs.as_os_str().encode_wide().count() < 248 {
+        return path.to_path_buf();
+    }
     let abs_str = abs.as_os_str().to_string_lossy();
     if abs_str.starts_with(r"\\?\") {
         abs
@@ -476,10 +479,19 @@ unsafe impl Sync for DynamicLibrary {}
 
 impl DynamicLibrary {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let wide = to_wide_nul(path);
+        let resolved = if !path.is_absolute() && path.components().count() == 1 {
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(path))
+                .find(|cand| cand.is_file())
+                .unwrap_or_else(|| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        };
+        let wide = to_wide_nul(&resolved);
         // Never search the working directory for dependencies; DLL_LOAD_DIR
         // requires an absolute path on Windows.
-        let flags = if path.is_absolute() {
+        let flags = if resolved.is_absolute() {
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
         } else {
             LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
@@ -515,5 +527,18 @@ mod tests {
         let long_ascii = format!(r"C:\{}\a.obj", "a".repeat(250));
         let lp = to_long_path(Path::new(&long_ascii));
         assert!(lp.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+
+        // Relative path shorter than 248 units whose resolved path exceeds 248 must also get `\\?\`.
+        if let Ok(cwd) = std::env::current_dir() {
+            let cwd_len = cwd.as_os_str().encode_wide().count();
+            if cwd_len < 240 {
+                let rel_len = 247usize.saturating_sub(cwd_len) + 5;
+                if rel_len < 248 {
+                    let rel = format!(r"{}\a.obj", "b".repeat(rel_len));
+                    let lp_rel = to_long_path(Path::new(&rel));
+                    assert!(lp_rel.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+                }
+            }
+        }
     }
 }

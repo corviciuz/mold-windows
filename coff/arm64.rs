@@ -53,14 +53,14 @@ impl Target for Arm64 {
     const SECTION_RELOCATION: u16 = IMAGE_REL_ARM64_SECTION;
     const IMPORT_THUNK_SIZE: u32 = 12;
     const DELAY_THUNK_SIZE: u32 = 12;
-    const DELAY_STUB_SIZE: u32 = 96;
-    // PE32+ ARM64 .xdata: FuncLen=24 (96 B), Ver=0, X=0, E=0, EpilogCount=1, CodeWords=1;
-    // epilog starts at insn 22 (`ldp x29, x30, [sp], #208`), index 0;
-    // code 0x99 = save_fplr_x(208) (`stp/ldp x29, x30, [sp, #-208]!`), 0xe4 = end.
+    const DELAY_STUB_SIZE: u32 = 100;
+    // PE32+ ARM64 .xdata: FuncLen=25 (100 B), Ver=0, X=0, E=0, EpilogCount=1, CodeWords=1;
+    // epilog starts at insn 23 (`ldp x29, x30, [sp], #224`), index 0;
+    // code 0x9b = save_fplr_x(224) (`stp/ldp x29, x30, [sp, #-224]!`), 0xe4 = end.
     const DELAY_UNWIND: &'static [u8] = &[
-        0x18, 0x00, 0x40, 0x08, // header
-        0x16, 0x00, 0x00, 0x00, // epilog scope (start offset 22, code index 0)
-        0x99, 0xe4, 0xe4, 0xe4, // unwind codes
+        0x19, 0x00, 0x40, 0x08, // header
+        0x17, 0x00, 0x00, 0x00, // epilog scope (start offset 23, code index 0)
+        0x9b, 0xe4, 0xe4, 0xe4, // unwind codes
     ];
     const RUNTIME_FUNCTION_SIZE: usize = 8;
     const RANGE_THUNK_SIZE: u32 = 12;
@@ -97,13 +97,33 @@ impl Target for Arm64 {
     }
 
     fn write_delay_stub(buf: &mut [u8], rva: u32, helper: u32) {
+        // Save/restore x0-x7, q0-q7, and x8 (AAPCS64 indirect result pointer).
         let mut insns = [
-            0xa9b3_7bfd, 0xa901_07e0, 0xa902_0fe2, 0xa903_17e4,
-            0xa904_1fe6, 0xad02_87e0, 0xad03_8fe2, 0xad04_97e4,
-            0xad05_9fe6, 0xaa10_03e1, 0xaa11_03e0, 0xd503_201f,
-            0x9400_0000, 0xaa00_03f0, 0xad42_87e0, 0xad43_8fe2,
-            0xad44_97e4, 0xad45_9fe6, 0xa941_07e0, 0xa942_0fe2,
-            0xa943_17e4, 0xa944_1fe6, 0xa8cd_7bfd, 0xd61f_0200,
+            0xa9b2_7bfd, // stp x29, x30, [sp, #-224]!
+            0xa901_07e0, // stp x0, x1, [sp, #16]
+            0xa902_0fe2, // stp x2, x3, [sp, #32]
+            0xa903_17e4, // stp x4, x5, [sp, #48]
+            0xa904_1fe6, // stp x6, x7, [sp, #64]
+            0xad02_87e0, // stp q0, q1, [sp, #80]
+            0xad03_8fe2, // stp q2, q3, [sp, #112]
+            0xad04_97e4, // stp q4, q5, [sp, #144]
+            0xad05_9fe6, // stp q6, q7, [sp, #176]
+            0xf900_6be8, // str x8, [sp, #208]
+            0xaa10_03e1, // mov x1, x16
+            0xaa11_03e0, // mov x0, x17
+            0x9400_0000, // bl helper (patched below)
+            0xaa00_03f0, // mov x16, x0
+            0xf940_6be8, // ldr x8, [sp, #208]
+            0xad42_87e0, // ldp q0, q1, [sp, #80]
+            0xad43_8fe2, // ldp q2, q3, [sp, #112]
+            0xad44_97e4, // ldp q4, q5, [sp, #144]
+            0xad45_9fe6, // ldp q6, q7, [sp, #176]
+            0xa941_07e0, // ldp x0, x1, [sp, #16]
+            0xa942_0fe2, // ldp x2, x3, [sp, #32]
+            0xa943_17e4, // ldp x4, x5, [sp, #48]
+            0xa944_1fe6, // ldp x6, x7, [sp, #64]
+            0xa8ce_7bfd, // ldp x29, x30, [sp], #224
+            0xd61f_0200, // br x16
         ];
         insns[12] = encode_branch26(insns[12], u64::from(rva + 48), u64::from(helper))
             .unwrap_or_else(|e| fatal!("{e}"));
@@ -319,12 +339,13 @@ mod tests {
         assert_eq!(u32::from_le_bytes(tail[4..8].try_into().unwrap()), 0x9102_0231);
         assert_eq!(u32::from_le_bytes(tail[8..12].try_into().unwrap()), 0x1400_002e);
 
-        let mut stub = [0u8; 96];
+        let mut stub = [0u8; 100];
         Arm64::write_delay_stub(&mut stub, 0x1100, 0x1200);
-        assert_eq!(u32::from_le_bytes(stub[36..40].try_into().unwrap()), 0xaa10_03e1);
-        assert_eq!(u32::from_le_bytes(stub[40..44].try_into().unwrap()), 0xaa11_03e0);
-        assert_eq!(u32::from_le_bytes(stub[44..48].try_into().unwrap()), 0xd503_201f);
+        assert_eq!(u32::from_le_bytes(stub[36..40].try_into().unwrap()), 0xf900_6be8);
+        assert_eq!(u32::from_le_bytes(stub[40..44].try_into().unwrap()), 0xaa10_03e1);
+        assert_eq!(u32::from_le_bytes(stub[44..48].try_into().unwrap()), 0xaa11_03e0);
         assert_eq!(u32::from_le_bytes(stub[48..52].try_into().unwrap()), 0x9400_0034);
+        assert_eq!(u32::from_le_bytes(stub[56..60].try_into().unwrap()), 0xf940_6be8);
 
         // Non-zero addends must be preserved in PAGEOFFSET_12A/12L and SECREL_* relocs.
         let mut add = (0x9100_0001u32 | (0x10 << 10)).to_le_bytes();
@@ -349,6 +370,6 @@ mod tests {
         assert_eq!(Arm64::DELAY_UNWIND.len(), 12);
         let hdr = read_ul32(&Arm64::DELAY_UNWIND[0..4]);
         assert_eq!(hdr & 0x3ffff, Arm64::DELAY_STUB_SIZE / 4);
-        assert_eq!(Arm64::DELAY_UNWIND[8], 0x99);
+        assert_eq!(Arm64::DELAY_UNWIND[8], 0x9b);
     }
 }

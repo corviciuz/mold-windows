@@ -59,17 +59,23 @@ fn scan_pe_emulation(items: &[String], depth: usize) -> bool {
             )
             && let Ok(raw) = std::fs::read(path)
         {
-            let Ok(bytes) = mold_common::response_file::try_decode_windows_response_bytes(&raw)
-            else {
-                i += 1;
-                continue;
-            };
-            if let Ok(tokens) = mold_common::response_file::tokenize_windows_args(&bytes) {
-                let nested: Vec<String> =
-                    tokens.into_iter().map(|t| String::from_utf8_lossy(&t).into_owned()).collect();
-                if scan_pe_emulation(&nested, depth + 1) {
-                    return true;
-                }
+            #[cfg(windows)]
+            let nested: Option<Vec<String>> =
+                mold_common::response_file::decode_windows_text(&raw).ok().and_then(|b| {
+                    let toks = mold_common::response_file::try_split_windows_args(&b, None).ok()?;
+                    Some(
+                        toks.into_iter().map(|t| String::from_utf8_lossy(&t).into_owned()).collect(),
+                    )
+                });
+            #[cfg(not(windows))]
+            let nested: Option<Vec<String>> =
+                mold_common::response_file::try_tokenize_gnu_args(&raw).ok().map(|toks| {
+                    toks.into_iter().map(|t| String::from_utf8_lossy(&t).into_owned()).collect()
+                });
+            if let Some(nested) = nested
+                && scan_pe_emulation(&nested, depth + 1)
+            {
+                return true;
             }
         }
         i += 1;
@@ -351,6 +357,10 @@ pub fn parse_args(argv: &[OsString]) -> Args {
                 next_arg(&expanded, &mut i, s).to_string_lossy().into_owned()
             };
             let (lhs, rhs) = v.split_once('=').unwrap_or_else(|| fatal!("invalid --defsym: {v}"));
+            if rhs.contains(['+', '-', '*', '/', '(', ')']) {
+                fatal!("unsupported --defsym expression (only symbol aliases are supported): {v}");
+            }
+            mold_common::warn!("treating --defsym:{lhs}={rhs} as weak fallback (/alternatename)");
             args.directives.alternate_names.push((lhs.to_owned(), rhs.to_owned()));
         } else if k == "-dynamicbase" {
             args.dynamic_base = true;

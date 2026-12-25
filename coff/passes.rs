@@ -959,20 +959,7 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
         add_mingw_auto_exports(ctx);
     }
     if ctx.args.kill_at {
-        for e in &mut ctx.args.directives.exports {
-            if let Some(pos) = e.name.rfind('@')
-                && pos > 0
-                && !e.name[pos + 1..].is_empty()
-                && e.name[pos + 1..].bytes().all(|b| b.is_ascii_digit())
-            {
-                let orig = e.name.clone();
-                e.name.truncate(pos);
-                // Auto-exports on i386 store `_sym@N` as target for `sym@N`; keep explicit aliases.
-                if e.target == orig || e.target.strip_prefix('_') == Some(orig.as_str()) {
-                    e.target = e.name.clone();
-                }
-            }
-        }
+        apply_kill_at(&mut ctx.args.directives.exports);
     }
     if ctx.args.verbose {
         notice!(
@@ -982,6 +969,23 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
         );
     }
     error::checkpoint();
+}
+
+fn apply_kill_at(exports: &mut [cmdline::Export]) {
+    for e in exports {
+        if let Some(pos) = e.name.rfind('@')
+            && pos > 0
+            && !e.name[pos + 1..].is_empty()
+            && e.name[pos + 1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            let orig = e.name.clone();
+            e.name.truncate(pos);
+            // Auto-exports on i386 store `_sym@N` as target for `sym@N`; keep explicit aliases.
+            if e.target == orig || e.target.strip_prefix('_') == Some(orig.as_str()) {
+                e.target = e.name.clone();
+            }
+        }
+    }
 }
 
 fn is_mingw_auto_export_excluded(name: &str) -> bool {
@@ -1035,18 +1039,18 @@ fn add_mingw_auto_exports<E: Target>(ctx: &mut Context<E>) {
                 }
             }
             let name_str = std::str::from_utf8(sym.name).ok()?;
-            if is_mingw_auto_export_excluded(name_str)
-                || ctx.args.exclude_symbols.contains(name_str)
-                || existing.contains(name_str)
-            {
-                return None;
-            }
-            let is_data = (ctx.section(sec_id).flags & IMAGE_SCN_CNT_CODE) == 0;
             let export_name = if !E::IS_64 {
                 name_str.strip_prefix('_').unwrap_or(name_str).to_owned()
             } else {
                 name_str.to_owned()
             };
+            if is_mingw_auto_export_excluded(name_str)
+                || ctx.args.exclude_symbols.contains(name_str)
+                || existing.contains(&export_name)
+            {
+                return None;
+            }
+            let is_data = (ctx.section(sec_id).flags & IMAGE_SCN_CNT_CODE) == 0;
             Some(cmdline::Export {
                 name: export_name,
                 target: name_str.to_owned(),
@@ -1057,7 +1061,7 @@ fn add_mingw_auto_exports<E: Target>(ctx: &mut Context<E>) {
         })
         .collect();
     added.par_sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.target.cmp(&b.target)));
-    added.dedup_by(|b, a| a.target == b.target);
+    added.dedup_by(|b, a| a.name == b.name);
     for e in &added {
         if let Some(id) = e.symbol {
             ctx.roots.push(id);
@@ -1217,4 +1221,77 @@ pub fn show_stats<E: Target>(ctx: &Context<E>) {
         ("live_sections", live_sections),
         ("relocations", relocations),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::I386;
+
+    #[test]
+    fn mingw_auto_export_dedups_stripped_i386_names() {
+        let mut args = Args::new();
+        args.mingw = true;
+        args.dll = true;
+        args.export_all_symbols = true;
+        args.directives.exports.push(cmdline::Export {
+            name: "foo".into(),
+            target: "_foo".into(),
+            ..Default::default()
+        });
+        let mut ctx = Context::<I386>::new(args);
+        let obj = crate::coff::FileHeader {
+            machine: crate::coff::U16::new(IMAGE_FILE_MACHINE_I386),
+            num_sections: crate::coff::U16::new(1),
+            ..Default::default()
+        };
+        let sec = crate::coff::SectionHeader {
+            name: *b".text\0\0\0",
+            characteristics: crate::coff::U32::new(IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE),
+            ..Default::default()
+        };
+        let mut data = Vec::new();
+        data.extend_from_slice(obj.as_bytes());
+        data.extend_from_slice(sec.as_bytes());
+        let mut file = InputFile::parse_headers(
+            crate::input_files::Input {
+                name: b"a.o",
+                archive: None,
+                data: mold_common::mem::leak_bytes(data),
+            },
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        file.init_sections(&ctx.args, &[Comdat::None], |_, _| true).unwrap();
+        let sym_foo = ctx.symbols.intern(b"_foo");
+        ctx.symbols[sym_foo].origin = Origin::Section(SectionId::new(FileId(0), 0), 0);
+        let sym_bar1 = ctx.symbols.intern(b"_bar");
+        ctx.symbols[sym_bar1].origin = Origin::Section(SectionId::new(FileId(0), 0), 0);
+        let sym_bar2 = ctx.symbols.intern(b"bar");
+        ctx.symbols[sym_bar2].origin = Origin::Section(SectionId::new(FileId(0), 0), 0);
+        ctx.files.push(file);
+        add_mingw_auto_exports(&mut ctx);
+        let names: Vec<_> = ctx.args.directives.exports.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["foo", "bar"]);
+    }
+
+    #[test]
+    fn kill_at_strips_auto_target_and_keeps_alias() {
+        let mut exports = vec![
+            cmdline::Export {
+                name: "foo@8".into(),
+                target: "_foo@8".into(),
+                ..Default::default()
+            },
+            cmdline::Export {
+                name: "bar@4".into(),
+                target: "real_bar".into(),
+                ..Default::default()
+            },
+        ];
+        apply_kill_at(&mut exports);
+        assert_eq!((exports[0].name.as_str(), exports[0].target.as_str()), ("foo", "foo"));
+        assert_eq!((exports[1].name.as_str(), exports[1].target.as_str()), ("bar", "real_bar"));
+    }
 }

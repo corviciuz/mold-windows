@@ -1,14 +1,14 @@
 //! The link.exe command line and the linker options embedded in COFF
 //! objects. We use the Windows command line syntax even on a Unix host.
 
-use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use hashbrown::{HashMap, HashSet};
-use mold_common::bytes::{display, is_space, os_str, split_once};
+use mold_common::bytes::{display, os_str, split_once};
 use mold_common::perf::Counter;
+use mold_common::response_file::{decode_windows_text as decode_text, split_windows_args as split_args};
 use mold_common::{error, fatal, out, warn};
 
 use crate::coff::*;
@@ -22,7 +22,7 @@ const HELP: &str = "Usage: mold-link [options] file...
   --version                    Show version information
   @FILE                        Read options and inputs from FILE
   /repro                       Save the link inputs in <output>.repro.tar
-  /machine:x64                 Target x86-64 Windows
+  /machine:x64|x86|arm64       Target x86-64, x86, or ARM64 Windows
   /out:FILE                    Write the image to FILE
   /lib                         Create a static library from object files
   /llvmlibthin                 Store paths to the objects in a thin archive
@@ -253,57 +253,6 @@ pub(crate) fn host_path(s: &[u8]) -> PathBuf {
     PathBuf::from(os_str(s))
 }
 
-fn separator(c: u8) -> bool {
-    is_space(c) || c == 0
-}
-
-/// Response files, LINK, _LINK_ and .drectve all use Windows quoting
-/// rules. Unquoted arguments can borrow the input even when they contain
-/// backslashes, so most filenames and directives need no copying.
-fn split_args(mut data: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
-    std::iter::from_fn(move || {
-        let start = data.iter().position(|&c| !separator(c))?;
-        data = &data[start..];
-        let mut quoted = false;
-        let mut buf = Vec::new();
-        let mut begin = 0;
-        let mut i = 0;
-        while i < data.len() {
-            let c = data[i];
-            if c == b'"' {
-                // 2n backslashes followed by a quote represent n backslashes
-                // and a delimiter. The (2n+1)th escapes the quote instead.
-                let mut j = i;
-                while j > begin && data[j - 1] == b'\\' {
-                    j -= 1;
-                }
-                let n = i - j;
-                buf.extend_from_slice(&data[begin..j + n / 2]);
-                if n % 2 != 0 {
-                    buf.push(b'"');
-                } else if quoted && data.get(i + 1) == Some(&b'"') {
-                    buf.push(b'"');
-                    i += 1;
-                } else {
-                    quoted = !quoted;
-                }
-                begin = i + 1;
-            } else if !quoted && separator(c) {
-                break;
-            }
-            i += 1;
-        }
-        let (token, rest) = data.split_at(i);
-        data = rest;
-        if begin == 0 {
-            Some(Cow::Borrowed(token))
-        } else {
-            buf.extend_from_slice(&token[begin..]);
-            Some(Cow::Owned(buf))
-        }
-    })
-}
-
 // In a Windows response file a run of backslashes is literal except
 // before a quote. This includes the closing quote of the argument.
 pub(crate) fn append_argument(out: &mut Vec<u8>, arg: &[u8]) {
@@ -318,26 +267,6 @@ pub(crate) fn append_argument(out: &mut Vec<u8>, arg: &[u8]) {
     }
     out.extend(std::iter::repeat_n(b'\\', slashes));
     out.extend_from_slice(b"\"\n");
-}
-
-/// MSVC tools can write UTF-16 text files. rustc uses UTF-16LE with
-/// a byte order mark when an MSVC command line no longer fits.
-fn decode_text(data: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
-    let little = data.starts_with(&[0xff, 0xfe]);
-    if !little && !data.starts_with(&[0xfe, 0xff]) {
-        return Ok(Cow::Borrowed(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data)));
-    }
-    let (words, tail) = data[2..].as_chunks::<2>();
-    if !tail.is_empty() {
-        return Err("odd number of bytes in UTF-16 input");
-    }
-    let units = words
-        .iter()
-        .map(|&bytes| if little { u16::from_le_bytes(bytes) } else { u16::from_be_bytes(bytes) });
-    let text = char::decode_utf16(units)
-        .collect::<Result<String, _>>()
-        .map_err(|_| "invalid UTF-16 input")?;
-    Ok(Cow::Owned(text.into_bytes()))
 }
 
 fn expand_response_file(arg: &[u8], depth: usize, out: &mut Vec<OsString>) {
@@ -1331,6 +1260,15 @@ impl Args {
                     std::path::absolute(&*pdb).map_err(|e| format!("{}: {e}", pdb.display()))?;
                 mold_common::path::clean_path(&abs).to_string_lossy().into_owned()
             });
+        } else if let Some(stripped) = &self.pdb_stripped {
+            self.pdb = None;
+            self.pdb_alt_path = Some(if let Some(alt) = &self.pdb_alt_path {
+                expand_pdb_path(alt, stripped, &self.output)
+            } else {
+                let abs = std::path::absolute(stripped)
+                    .map_err(|e| format!("{}: {e}", stripped.display()))?;
+                mold_common::path::clean_path(&abs).to_string_lossy().into_owned()
+            });
         } else {
             self.pdb = None;
             self.pdb_alt_path = None;
@@ -1481,6 +1419,12 @@ mod tests {
         let reset = options(&["/force", "/force:no", "a.obj"]).unwrap();
         assert!(!reset.force_unresolved);
         assert!(!reset.force_multiple);
+
+        let stripped = options(&["/pdbstripped:only.stripped.pdb", "a.obj"]).unwrap();
+        assert!(!stripped.debug);
+        assert!(stripped.pdb.is_none());
+        assert_eq!(stripped.pdb_stripped.as_deref(), Some(Path::new("only.stripped.pdb")));
+        assert!(stripped.pdb_alt_path.is_some());
 
         let mut d = Directives::default();
         let mut ex = HashSet::new();

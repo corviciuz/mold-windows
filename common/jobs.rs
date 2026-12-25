@@ -83,6 +83,9 @@ mod win {
     static LOCK_MUTEX: Mutex<Option<MutexHandle>> = Mutex::new(None);
 
     pub fn acquire() {
+        if LOCK_MUTEX.lock().unwrap().is_some() {
+            return;
+        }
         let user = std::env::var_os("USERNAME").unwrap_or_default();
         let mut name: Vec<u16> =
             "Local\\mold-global-lock-".encode_utf16().collect();
@@ -138,6 +141,7 @@ mod tests {
 
     #[test]
     fn global_lock_acquire_and_release() {
+        win::acquire();
         win::acquire();
         win::release();
     }

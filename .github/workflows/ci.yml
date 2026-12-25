@@ -104,6 +104,14 @@ jobs:
         $env:PATH = "$vs\VC\Tools\Llvm\x64\bin;$env:PATH"
         Get-Command clang.exe, llvm-ar.exe -ErrorAction Stop | Out-Null
         cargo test --locked --test integration -- --timeout 180
+    - name: check COFF i386 and arm64 feature builds
+      run: |
+        cargo check --locked -p mold --no-default-features --features coff-i386
+        cargo check --locked -p mold --no-default-features --features coff-arm64
+    - name: test COFF MinGW/multi-arch shell suite
+      run: |
+        $env:MOLD_COFF_SH_ONLY = '1'
+        cargo test --locked --test integration -- phase --timeout 180
     - name: archive COFF test results
       uses: actions/upload-artifact@v7
       if: failure()
