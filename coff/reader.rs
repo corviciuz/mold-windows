@@ -129,7 +129,8 @@ impl Reader {
 
     pub fn read_defaults<E: Target>(&mut self, ctx: &mut Context<E>) -> bool {
         let dirs = &ctx.args.directives;
-        if dirs.no_default_libs || dirs.default_libs.len() == self.default_index {
+        // GNU/MinGW ld passes all libraries explicitly and ignores MSVC .drectve /defaultlib entries.
+        if ctx.args.mingw || dirs.no_default_libs || dirs.default_libs.len() == self.default_index {
             return false;
         }
         let excluded: HashSet<_> =
