@@ -117,7 +117,11 @@ fn open_options(mode: u32) -> OpenOptions {
 
 #[cfg(windows)]
 fn open_options(_mode: u32) -> OpenOptions {
-    OpenOptions::new()
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut options = OpenOptions::new();
+    // Request DELETE so FileDispositionInfo can arm delete-on-close before mapping.
+    options.access_mode(sys::OUTPUT_ACCESS_MODE);
+    options
 }
 
 fn set_permissions(file: &File, perm: u32) -> io::Result<()> {
@@ -150,7 +154,7 @@ pub fn cleanup() {
         if let Ok(mut guard) = file.path.lock()
             && let Some(path) = guard.take()
         {
-            let _ = std::fs::remove_file(path);
+            sys::remove_tmp_file(&path);
         }
     }
 }
@@ -162,6 +166,8 @@ enum Storage {
         // A mapping may reserve more address space than the file's `len`.
         map: Option<FileMapping>,
         len: usize,
+        #[cfg(windows)]
+        delete_on_close: bool,
     },
     Memory(Vec<u8>),
 }
@@ -321,6 +327,10 @@ impl OutputFile {
                 .unwrap_or_else(|e| fatal!("cannot open {}: {}", tmp.display(), strerror(&e)))
         });
         record.set_path(Some(&tmp));
+        // Mark for deletion before mapping so TerminateProcess cleans up even
+        // on filesystems where deleting an actively mapped file fails.
+        #[cfg(windows)]
+        let delete_on_close = sys::set_delete_disposition(&file, true).is_ok();
 
         set_permissions(&file, perm)
             .unwrap_or_else(|e| fatal!("{}: fchmod failed: {}", tmp.display(), strerror(&e)));
@@ -334,7 +344,13 @@ impl OutputFile {
             record,
             path: path.to_path_buf(),
             tmp_path: Some(tmp),
-            storage: Storage::File { file, map, len },
+            storage: Storage::File {
+                file,
+                map,
+                len,
+                #[cfg(windows)]
+                delete_on_close,
+            },
             perm,
         };
         #[cfg(not(windows))]
@@ -381,7 +397,7 @@ impl OutputFile {
     /// Sets the size of a file opened with [`Self::open_locked`].
     pub fn resize(&mut self, size: u64) {
         let new_len = buffer_len(&self.path, size);
-        let Storage::File { file, map, len } = &mut self.storage else {
+        let Storage::File { file, map, len, .. } = &mut self.storage else {
             panic!("resizing an output file that isn't a file");
         };
         file.set_len(size).unwrap_or_else(|e| {
@@ -427,7 +443,7 @@ impl OutputFile {
         let new_len = buffer_len(&self.path, self.len() as u64 + size as u64);
         match &mut self.storage {
             Storage::Memory(vec) => vec.resize(new_len, 0),
-            Storage::File { file, map, len } => {
+            Storage::File { file, map, len, .. } => {
                 file.set_len(new_len as u64).unwrap_or_else(|e| {
                     fatal!("{}: ftruncate failed: {}", self.path.display(), strerror(&e))
                 });
@@ -459,8 +475,20 @@ impl OutputFile {
         self.record.set_buffer_range(0, 0);
         // Hold the file (and any lock) through publication of the output.
         let _file = match self.storage {
-            Storage::File { file, map, .. } => {
+            Storage::File {
+                file,
+                map,
+                #[cfg(windows)]
+                delete_on_close,
+                ..
+            } => {
                 drop(map);
+                #[cfg(windows)]
+                if delete_on_close {
+                    sys::set_delete_disposition(&file, false).unwrap_or_else(|e| {
+                        fatal!("{}: cannot clear delete disposition: {}", self.path.display(), strerror(&e))
+                    });
+                }
                 Some(file)
             }
             Storage::Memory(vec) => {

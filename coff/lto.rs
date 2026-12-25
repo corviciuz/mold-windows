@@ -18,6 +18,7 @@ use hashbrown::HashSet;
 use mold_common::bytes::display;
 use mold_common::endian::{read_ul16, read_ul32, read_ul64};
 use mold_common::mem::leak_bytes;
+use mold_common::sys::DynamicLibrary;
 use mold_common::{error, fatal};
 use rayon::prelude::*;
 
@@ -33,34 +34,11 @@ type Handle = *mut c_void;
 const LTO_CODEGEN_PIC_MODEL_DYNAMIC: u32 = 1;
 
 #[cfg(not(windows))]
-fn load_library() -> Result<Handle, String> {
-    use std::os::unix::ffi::OsStrExt;
-
+fn load_library() -> Result<DynamicLibrary, String> {
     let default = if cfg!(target_os = "macos") { "libLTO.dylib" } else { "libLTO.so" };
     let path = std::env::var_os("MOLD_LTO_LIBRARY").unwrap_or_else(|| default.into());
-    let name = CString::new(path.as_bytes()).map_err(|e| e.to_string())?;
-    // SAFETY: name is NUL-terminated. The handle stays open for the
-    // process lifetime, so all function pointers below remain valid.
-    let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    if handle.is_null() {
-        // SAFETY: dlopen failed. Copy its diagnostic before another call.
-        let err = unsafe { libc::dlerror() };
-        let msg = if err.is_null() {
-            format!("cannot load {}", path.to_string_lossy())
-        } else {
-            // SAFETY: the diagnostic returned by dlerror is NUL-terminated.
-            unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
-        };
-        return Err(format!("LTO: {msg}. Set MOLD_LTO_LIBRARY to the path to {default}"));
-    }
-    Ok(handle)
-}
-
-#[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
-    fn GetProcAddress(handle: Handle, name: *const c_char) -> *mut c_void;
+    DynamicLibrary::open(std::path::Path::new(&path))
+        .map_err(|msg| format!("LTO: {msg}. Set MOLD_LTO_LIBRARY to the path to {default}"))
 }
 
 static EXPLICIT_LIB: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -72,9 +50,8 @@ pub fn set_library(path: Option<&std::path::Path>) {
 }
 
 #[cfg(windows)]
-fn load_library() -> Result<Handle, String> {
+fn load_library() -> Result<DynamicLibrary, String> {
     use std::env::{current_exe, split_paths, var_os};
-    use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
 
     let path = if let Some(path) = EXPLICIT_LIB.get() {
@@ -114,35 +91,16 @@ fn load_library() -> Result<Handle, String> {
                 "LTO: cannot find LTO.dll or libLTO.dll. Add LLVM's bin directory to PATH or set MOLD_LTO_LIBRARY",
             )?
     };
-    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    // Search for dependencies in the plugin directory and the standard
-    // safe search directories, never implicitly in the working directory.
-    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
-    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x1000;
-    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
-    // SAFETY: name is a NUL-terminated absolute path. Keep the library
-    // loaded for as long as the process uses these function pointers.
-    let handle = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), flags) };
-    if handle.is_null() {
-        let err = std::io::Error::last_os_error();
-        return Err(format!("LTO: cannot load {}: {err}", path.display()));
-    }
-    Ok(handle)
+    DynamicLibrary::open(&path).map_err(|err| format!("LTO: cannot load {}: {err}", path.display()))
 }
 
 /// # Safety
-/// `handle` must be a live library and `F` the C function pointer type
-/// of the named export.
-unsafe fn lookup<F: Copy>(handle: Handle, name: &CStr) -> Result<F, String> {
-    #[cfg(not(windows))]
-    // SAFETY: the handle is live and name is NUL-terminated.
-    let addr = unsafe { libc::dlsym(handle, name.as_ptr()) };
-    #[cfg(windows)]
-    // SAFETY: the handle is live and name is NUL-terminated.
-    let addr = unsafe { GetProcAddress(handle, name.as_ptr()) };
-    if addr.is_null() {
-        return Err(format!("LTO: libLTO does not provide {}", name.to_string_lossy()));
-    }
+/// `lib` must remain live for the process lifetime and `F` must match the C
+/// function pointer type of the named export.
+unsafe fn lookup<F: Copy>(lib: &DynamicLibrary, name: &CStr) -> Result<F, String> {
+    let addr = lib
+        .symbol(name)
+        .ok_or_else(|| format!("LTO: libLTO does not provide {}", name.to_string_lossy()))?;
     assert_eq!(size_of::<F>(), size_of::<Handle>());
     // SAFETY: This is the function's C ABI per the caller's contract.
     Ok(unsafe { std::mem::transmute_copy(&addr) })
@@ -165,32 +123,32 @@ macro_rules! api {
 
         impl Plugin {
             fn load() -> Result<Self, String> {
-                let handle = load_library()?;
+                let lib = load_library()?;
                 // SAFETY: load_library keeps the handle live for the process
                 // lifetime. Each signature below matches the LLVM C API.
                 unsafe {
                     Ok(Self {
-                        $($name: lookup(handle, CStr::from_bytes_with_nul(
+                        $($name: lookup(&lib, CStr::from_bytes_with_nul(
                             concat!(stringify!($name), "\0").as_bytes()
                         ).unwrap())?,)*
                         set_cache_pruning_interval: lookup(
-                            handle,
+                            &lib,
                             c"thinlto_codegen_set_cache_pruning_interval",
                         ).ok(),
                         set_cache_entry_expiration: lookup(
-                            handle,
+                            &lib,
                             c"thinlto_codegen_set_cache_entry_expiration",
                         ).ok(),
                         set_cache_size_percent: lookup(
-                            handle,
+                            &lib,
                             c"thinlto_codegen_set_final_cache_size_relative_to_available_space",
                         ).ok(),
                         set_cache_size_bytes: lookup(
-                            handle,
+                            &lib,
                             c"thinlto_codegen_set_cache_size_bytes",
                         ).ok(),
                         set_cache_size_files: lookup(
-                            handle,
+                            &lib,
                             c"thinlto_codegen_set_cache_size_files",
                         ).ok(),
                     })
@@ -734,11 +692,8 @@ fn detect_thin_lto(data: &[u8]) -> Option<bool> {
     Some(false)
 }
 
-/// Inspects a bitcode module's IRSymtab triple without loading libLTO or leaking memory.
-pub fn peek_machine(data: &[u8]) -> Option<u16> {
+fn machine_from_tables(symtab: &[u8], strtab: &[u8]) -> Option<u16> {
     use crate::coff::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386};
-    let bc = bitcode(data)?;
-    let (symtab, strtab) = read_tables(bc)?;
     let hdr = symtab.get(..76)?;
     if !matches!(read_ul32(hdr), 3 | 4) {
         return None;
@@ -755,6 +710,86 @@ pub fn peek_machine(data: &[u8]) -> Option<u16> {
     } else {
         None
     }
+}
+
+#[cfg(test)]
+pub fn peek_machine(data: &[u8]) -> Option<u16> {
+    let bc = bitcode(data)?;
+    let (symtab, strtab) = read_tables(bc)?;
+    machine_from_tables(symtab, strtab)
+}
+
+/// Inspects a bitcode module's IRSymtab triple by seeking past unrelated
+/// top-level blocks with 64-bit offsets so multi-GiB bitcode files work on
+/// 32-bit hosts without mapping or copying the entire file.
+pub fn peek_machine_file(file: &mut std::fs::File) -> Option<u16> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let file_len = file.metadata().ok().filter(|m| m.is_file())?.len();
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).ok()?;
+    let (mut pos, end) = if magic == WRAPPER {
+        let mut rest = [0u8; 16];
+        file.read_exact(&mut rest).ok()?;
+        let offset = u64::from(read_ul32(&rest[4..]));
+        let size = u64::from(read_ul32(&rest[8..]));
+        let end = offset.checked_add(size)?;
+        if end > file_len || size <= 4 || size % 4 != 0 {
+            return None;
+        }
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        file.read_exact(&mut magic).ok()?;
+        if magic != BITCODE {
+            return None;
+        }
+        (offset + 4, end)
+    } else if magic == BITCODE && file_len > 4 && file_len % 4 == 0 {
+        (4, file_len)
+    } else {
+        return None;
+    };
+
+    let mut symtab_block = None;
+    let mut strtab_block = None;
+    let mut hdr = [0u8; 8];
+    while pos < end {
+        if end - pos < 8 {
+            return None;
+        }
+        file.read_exact(&mut hdr).ok()?;
+        let code = read_ul32(&hdr);
+        if code & 3 != 1 || code >> 2 & 0x80 != 0 || code >> 10 >= 8 {
+            return None;
+        }
+        let size = u64::from(read_ul32(&hdr[4..])).checked_mul(4)?;
+        let next = pos.checked_add(8)?.checked_add(size)?;
+        if next > end {
+            return None;
+        }
+        match code >> 2 & 0x7f {
+            23 if code >> 10 == 3 => {
+                let mut buf = vec![0u8; usize::try_from(size).ok()?];
+                file.read_exact(&mut buf).ok()?;
+                strtab_block = Some(buf);
+            }
+            25 if code >> 10 == 3 => {
+                let mut buf = vec![0u8; usize::try_from(size).ok()?];
+                file.read_exact(&mut buf).ok()?;
+                symtab_block = Some(buf);
+            }
+            _ => {
+                file.seek(SeekFrom::Current(i64::try_from(size).ok()?)).ok()?;
+            }
+        }
+        pos = next;
+        if symtab_block.is_some() && strtab_block.is_some() {
+            break;
+        }
+    }
+    let symtab = read_blob(symtab_block.as_deref()?)?;
+    let strtab = read_blob(strtab_block.as_deref()?)?;
+    machine_from_tables(symtab, strtab)
 }
 
 /// Reading the table directly avoids decoding IR for unused archive
@@ -1580,5 +1615,37 @@ mod tests {
         assert_eq!(detect_thin_lto(&make_bc(Some(24))), Some(false));
         assert_eq!(detect_thin_lto(&make_bc(None)), Some(false));
         assert_eq!(detect_thin_lto(b"BC\xc0\xde\x01"), None);
+    }
+
+    #[test]
+    fn peek_machine_file_matches_slice() {
+        let dir = std::env::temp_dir().join(format!("mold-lto-peek-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = sample(3);
+        let expected = peek_machine(&raw);
+        assert!(expected.is_some());
+
+        let raw_path = dir.join("raw.bc");
+        std::fs::write(&raw_path, &raw).unwrap();
+        let mut f = std::fs::File::open(&raw_path).unwrap();
+        assert_eq!(peek_machine_file(&mut f), expected);
+
+        let mut wrapped = WRAPPER.to_vec();
+        wrapped.extend_from_slice(&0u32.to_le_bytes());
+        wrapped.extend_from_slice(&20u32.to_le_bytes());
+        wrapped.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        wrapped.extend_from_slice(&0u32.to_le_bytes());
+        wrapped.extend_from_slice(&raw);
+        let wrap_path = dir.join("wrap.bc");
+        std::fs::write(&wrap_path, &wrapped).unwrap();
+        let mut wf = std::fs::File::open(&wrap_path).unwrap();
+        assert_eq!(peek_machine_file(&mut wf), expected);
+
+        let bad_path = dir.join("bad.bc");
+        std::fs::write(&bad_path, b"BC\xc0\xde\x01\x02\x03\x04").unwrap();
+        let mut bf = std::fs::File::open(&bad_path).unwrap();
+        assert_eq!(peek_machine_file(&mut bf), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

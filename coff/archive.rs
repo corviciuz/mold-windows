@@ -66,12 +66,7 @@ pub fn extract(args: &Args) -> Result<(), String> {
                             let dest = if single_out {
                                 args.output.clone()
                             } else {
-                                let base = member
-                                    .name
-                                    .rsplit(|&c| c == b'/' || c == b'\\')
-                                    .next()
-                                    .unwrap_or(member.name);
-                                PathBuf::from(String::from_utf8_lossy(base).into_owned())
+                                safe_extract_name(member.name)?
                             };
                             std::fs::write(&dest, member.data)
                                 .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
@@ -116,37 +111,93 @@ enum ArPos {
     Before,
 }
 
+fn open_exact(path: &Path) -> Result<Input, String> {
+    Input::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))
+}
+
+fn split_mri_args(line: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == ';' {
+            break;
+        }
+        let mut tok = String::new();
+        if ch == '"' {
+            chars.next();
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    let mut slashes = 1usize;
+                    while chars.peek() == Some(&'\\') {
+                        chars.next();
+                        slashes += 1;
+                    }
+                    if chars.peek() == Some(&'"') {
+                        // Windows quoting rule: backslashes only escape a following `"`.
+                        for _ in 0..slashes / 2 {
+                            tok.push('\\');
+                        }
+                        if slashes % 2 == 1 {
+                            chars.next();
+                            tok.push('"');
+                        }
+                    } else {
+                        for _ in 0..slashes {
+                            tok.push('\\');
+                        }
+                    }
+                } else if c == '"' {
+                    closed = true;
+                    break;
+                } else {
+                    tok.push(c);
+                }
+            }
+            if !closed {
+                return Err("MRI: unterminated quote".into());
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() || c == ';' {
+                    break;
+                }
+                tok.push(c);
+                chars.next();
+            }
+        }
+        args.push(tok);
+    }
+    Ok(args)
+}
+
 fn run_mri() -> Result<(), String> {
-    use std::io::BufRead;
-    let stdin = std::io::stdin();
-    let args = Args::new();
+    run_mri_from(std::io::stdin().lock())
+}
+
+fn run_mri_from(reader: impl std::io::BufRead) -> Result<(), String> {
     let mut output: Option<PathBuf> = None;
     let mut thin = false;
     let mut members: Vec<Input> = Vec::new();
-    for line in stdin.lock().lines() {
+    for line in reader.lines() {
         let line = line.map_err(|e| e.to_string())?;
-        let line = line.split(';').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let (cmd, rest) = line
-            .split_once(char::is_whitespace)
-            .map_or((line, ""), |(c, r)| (c, r.trim()));
+        let toks = split_mri_args(&line)?;
+        let Some((cmd, args)) = toks.split_first() else { continue };
         match cmd.to_ascii_uppercase().as_str() {
             "CREATE" | "CREATETHIN" => {
-                if rest.is_empty() {
-                    return Err(format!("MRI {cmd}: missing archive path"));
-                }
-                output = Some(PathBuf::from(rest));
+                let path = args.first().ok_or_else(|| format!("MRI {cmd}: missing archive path"))?;
+                output = Some(PathBuf::from(path));
                 thin = cmd.eq_ignore_ascii_case("CREATETHIN");
                 members.clear();
             }
             "OPEN" => {
-                let path = PathBuf::from(rest);
-                if !path.is_file() {
-                    return Err(format!("MRI OPEN: file not found: {}", path.display()));
-                }
-                let f = reader::open(&args, &path, false);
+                let raw = args.first().ok_or("MRI OPEN: missing archive path")?;
+                let path = PathBuf::from(raw);
+                let f = open_exact(&path)?;
                 match get_file_type(f.data) {
                     FileType::Archive => thin = false,
                     FileType::ThinArchive => thin = true,
@@ -156,19 +207,20 @@ fn run_mri() -> Result<(), String> {
                 output = Some(path);
             }
             "ADDMOD" => {
-                for tok in rest.split_whitespace() {
-                    members.push(reader::open(&args, Path::new(tok), false));
+                for tok in args {
+                    members.push(open_exact(Path::new(tok))?);
                 }
             }
             "ADDLIB" => {
-                let f = reader::open(&args, Path::new(rest), false);
+                let raw = args.first().ok_or("MRI ADDLIB: missing archive path")?;
+                let f = open_exact(Path::new(raw))?;
                 if !matches!(get_file_type(f.data), FileType::Archive | FileType::ThinArchive) {
-                    return Err(format!("MRI ADDLIB: not an archive: {rest}"));
+                    return Err(format!("MRI ADDLIB: not an archive: {raw}"));
                 }
                 members.par_extend(f.members());
             }
             "DELETE" => {
-                for tok in rest.split_whitespace() {
+                for tok in args {
                     members.retain(|m| !member_matches(m.name, tok));
                 }
             }
@@ -358,9 +410,8 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
     let archive_path = PathBuf::from(archive_path);
     let member_args = &rest_pos[1..];
 
-    let args = Args::new();
     let (existing, mut mtimes) = if archive_path.is_file() {
-        let f = reader::open(&args, &archive_path, false);
+        let f = open_exact(&archive_path)?;
         match get_file_type(f.data) {
             FileType::Archive | FileType::ThinArchive => {
                 if matches!(get_file_type(f.data), FileType::ThinArchive) {
@@ -408,18 +459,17 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
 
     let expand_input = |p: &str| -> Result<Vec<(Input, u64)>, String> {
         let path = PathBuf::from(p);
-        let f = reader::open(&args, &path, false);
+        let f = open_exact(&path)?;
         if expand_archives && matches!(get_file_type(f.data), FileType::Archive | FileType::ThinArchive) {
             let ts = read_archive_mtimes(f.data);
             let ms: Vec<_> = f.members().collect();
             return Ok(ms
                 .into_iter()
                 .enumerate()
-                .map(|(k, m)| (m, if deterministic { 0 } else { ts.get(k).copied().unwrap_or(0) }))
+                .map(|(k, m)| (m, ts.get(k).copied().unwrap_or(0)))
                 .collect());
         }
-        let ts = if deterministic { 0 } else { file_mtime_secs(&path) };
-        Ok(vec![(f, ts)])
+        Ok(vec![(f, file_mtime_secs(&path))])
     };
 
     let write_opts = |ts: Vec<u64>| ArWriteOpts {
@@ -560,13 +610,13 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
         }
         ArOp::Replace => {
             let mut members = existing;
-            let mut timestamps = if deterministic { vec![0; mtimes.len()] } else { mtimes };
+            let mut timestamps = mtimes;
+            let mut changed = false;
             for p in member_args {
                 for (f, ts) in expand_input(p)? {
                     let needle = String::from_utf8_lossy(f.name).into_owned();
-                    let compare_ts = if deterministic { file_mtime_secs(f.path()) } else { ts };
                     if let Some(pos) = members.iter().position(|m| matches_arg(m.name, &needle)) {
-                        if update_only && compare_ts <= timestamps[pos] && timestamps[pos] != 0 {
+                        if update_only && ts <= timestamps[pos] && timestamps[pos] != 0 {
                             continue;
                         }
                         if verbose {
@@ -574,21 +624,28 @@ fn run_ar(argv: &[std::ffi::OsString]) -> Result<(), String> {
                         }
                         members[pos] = f;
                         timestamps[pos] = ts;
+                        changed = true;
                     } else {
                         if verbose {
                             println!("a - {}", needle);
                         }
-                        let insert_at = if let Some(ref anch) = anchor
-                            && let Some(pos) = members.iter().position(|m| matches_arg(m.name, anch))
-                        {
+                        let insert_at = if let Some(ref anch) = anchor {
+                            let pos = members
+                                .iter()
+                                .position(|m| matches_arg(m.name, anch))
+                                .ok_or_else(|| format!("no entry {anch} in archive"))?;
                             if rel_pos == ArPos::After { pos + 1 } else { pos }
                         } else {
                             members.len()
                         };
                         members.insert(insert_at, f);
                         timestamps.insert(insert_at, ts);
+                        changed = true;
                     }
                 }
+            }
+            if update_only && !changed && archive_path.is_file() {
+                return Ok(());
             }
             write_archive_members(&archive_path, members, write_opts(timestamps))
         }
@@ -1065,6 +1122,82 @@ mod tests {
         let f_mv2 = reader::open(&Args::new(), &lib_mv, false);
         let mv_names2: Vec<_> = f_mv2.members().map(|m| m.name).collect();
         assert_eq!(mv_names2, [b"a.bin".as_slice(), b"b.bin".as_slice()]);
+
+        // Missing anchor returns an error in both `m` and `r`.
+        let c = dir.join("c.bin");
+        std::fs::write(&c, b"charlie").unwrap();
+        assert!(run_ar(&[s("ar"), s("mb"), s("nope.bin"), os(&lib_mv), s("b.bin")]).is_err());
+        assert!(run_ar(&[s("ar"), s("rb"), s("nope.bin"), os(&lib_mv), os(&c)]).is_err());
+        assert!(run_ar(&[s("ar"), s("ra"), s("nope.bin"), os(&lib_mv), os(&c)]).is_err());
+
+        // `ru` in default deterministic mode respects existing archive mtimes.
+        let old_file = dir.join("upd.bin");
+        std::fs::write(&old_file, b"v1").unwrap();
+        let t1 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let t2 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_100);
+        std::fs::File::options().write(true).open(&old_file).unwrap().set_modified(t1).unwrap();
+        let lib_upd = dir.join("upd.a");
+        run_ar(&[s("ar"), s("rcU"), os(&lib_upd), os(&old_file)]).unwrap();
+        std::fs::write(&old_file, b"v2").unwrap();
+        std::fs::File::options().write(true).open(&old_file).unwrap().set_modified(t1).unwrap();
+        run_ar(&[s("ar"), s("ru"), os(&lib_upd), os(&old_file)]).unwrap();
+        let ms_same: Vec<_> = open_exact(&lib_upd).unwrap().members().collect();
+        assert_eq!(ms_same[0].data, b"v1");
+        std::fs::File::options().write(true).open(&old_file).unwrap().set_modified(t2).unwrap();
+        run_ar(&[s("ar"), s("rcU"), os(&lib_upd), os(&old_file)]).unwrap();
+        std::fs::write(&old_file, b"v1").unwrap();
+        std::fs::File::options().write(true).open(&old_file).unwrap().set_modified(t1).unwrap();
+        run_ar(&[s("ar"), s("ru"), os(&lib_upd), os(&old_file)]).unwrap();
+        let ms_older: Vec<_> = open_exact(&lib_upd).unwrap().members().collect();
+        assert_eq!(ms_older[0].data, b"v2");
+        assert!(read_archive_mtimes(&std::fs::read(&lib_upd).unwrap()).iter().all(|&t| t > 0));
+        std::fs::write(&old_file, b"v3").unwrap();
+        let t3 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_200);
+        std::fs::File::options().write(true).open(&old_file).unwrap().set_modified(t3).unwrap();
+        run_ar(&[s("ar"), s("ru"), os(&lib_upd), os(&old_file)]).unwrap();
+        let ms_newer: Vec<_> = open_exact(&lib_upd).unwrap().members().collect();
+        assert_eq!(ms_newer[0].data, b"v3");
+        assert!(read_archive_mtimes(&std::fs::read(&lib_upd).unwrap()).iter().all(|&t| t == 0));
+
+        // Extensionless archive and member paths work without appending `.obj`.
+        let extless_mod = dir.join("rawmod");
+        let extless_ar = dir.join("libraw");
+        std::fs::write(&extless_mod, b"rawdata").unwrap();
+        run_ar(&[s("ar"), s("rcs"), os(&extless_ar), os(&extless_mod)]).unwrap();
+        let ext_ms: Vec<_> = open_exact(&extless_ar).unwrap().members().collect();
+        assert_eq!(ext_ms.len(), 1);
+        assert_eq!(ext_ms[0].name, b"rawmod");
+        assert_eq!(ext_ms[0].data, b"rawdata");
+
+        // MRI scripts handle quoted paths with spaces and Windows backslashes.
+        let space_dir = dir.join("dir with spaces");
+        std::fs::create_dir_all(&space_dir).unwrap();
+        let spaced_mod = space_dir.join("my mod");
+        let spaced_ar = space_dir.join("out lib");
+        std::fs::write(&spaced_mod, b"spaced").unwrap();
+        let script = format!(
+            "CREATE \"{}\" ; comment\nADDMOD \"{}\"\nADDLIB \"{}\"\nDELETE rawmod\nSAVE\nEND\n",
+            spaced_ar.display(),
+            spaced_mod.display(),
+            extless_ar.display(),
+        );
+        run_mri_from(script.as_bytes()).unwrap();
+        let mri_ms: Vec<_> = open_exact(&spaced_ar).unwrap().members().collect();
+        assert_eq!(mri_ms.len(), 1);
+        assert_eq!(mri_ms[0].name, b"my mod");
+        assert_eq!(mri_ms[0].data, b"spaced");
+        assert_eq!(
+            split_mri_args("ADDMOD \"C:\\Program Files\\a b.obj\" \"x \\\"y\\\".obj\" \"C:\\dir\\\\\" c.obj ; trailing").unwrap(),
+            ["ADDMOD", "C:\\Program Files\\a b.obj", "x \"y\".obj", "C:\\dir\\", "c.obj"]
+        );
+        assert!(split_mri_args("ADDMOD \"unterminated").is_err());
+        assert!(split_mri_args("ADDMOD \"unterminated\\\"").is_err());
+
+        // `safe_extract_name` rejects traversal/empty names used by `extract`.
+        assert!(safe_extract_name(b"").is_err());
+        assert!(safe_extract_name(b".").is_err());
+        assert!(safe_extract_name(b"..").is_err());
+        assert!(safe_extract_name(b"dir/..").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

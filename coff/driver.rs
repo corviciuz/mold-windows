@@ -45,7 +45,7 @@ fn infer_machine(args: &Args) -> &'static str {
             FileType::Object if data.starts_with(ANON_OBJECT) => data.get(6..8).map(read_ul16),
             FileType::Object => data.get(0..2).map(read_ul16),
             FileType::Import => data.get(6..8).map(read_ul16),
-            FileType::Bitcode => std::fs::read(path).ok().and_then(|b| crate::lto::peek_machine(&b)),
+            FileType::Bitcode => crate::lto::peek_machine_file(&mut file),
             _ => None,
         };
         match machine {

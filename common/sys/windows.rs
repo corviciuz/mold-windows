@@ -13,6 +13,9 @@ type Bool = i32;
 const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
 
 const GENERIC_READ: Dword = 0x8000_0000;
+pub const GENERIC_WRITE: Dword = 0x4000_0000;
+pub const DELETE: Dword = 0x0001_0000;
+pub const OUTPUT_ACCESS_MODE: Dword = GENERIC_READ | GENERIC_WRITE | DELETE;
 const FILE_SHARE_READ: Dword = 0x0000_0001;
 const FILE_SHARE_WRITE: Dword = 0x0000_0002;
 const FILE_SHARE_DELETE: Dword = 0x0000_0004;
@@ -20,6 +23,12 @@ const OPEN_EXISTING: Dword = 3;
 const FILE_ATTRIBUTE_READONLY: Dword = 0x0000_0001;
 const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
 const INVALID_FILE_ATTRIBUTES: Dword = u32::MAX;
+const FILE_DISPOSITION_INFO: Dword = 4;
+
+#[repr(C)]
+struct FileDispositionInfo {
+    delete_file: u8,
+}
 
 const PAGE_READONLY: Dword = 0x0000_0002;
 const PAGE_READWRITE: Dword = 0x0000_0004;
@@ -90,6 +99,12 @@ unsafe extern "system" {
         file: Handle,
         file_information: *mut ByHandleFileInformation,
     ) -> Bool;
+    fn SetFileInformationByHandle(
+        file: Handle,
+        file_information_class: Dword,
+        file_information: *const c_void,
+        buffer_size: Dword,
+    ) -> Bool;
     fn GetFileAttributesW(file_name: *const u16) -> Dword;
     fn SetFileAttributesW(file_name: *const u16, file_attributes: Dword) -> Bool;
     fn MoveFileExW(existing_file_name: *const u16, new_file_name: *const u16, flags: Dword)
@@ -110,9 +125,16 @@ unsafe extern "system" {
         kernel: *mut FileTime,
         user: *mut FileTime,
     ) -> Bool;
-    fn LoadLibraryW(lib_file_name: *const u16) -> Handle;
+    fn LoadLibraryExW(
+        lib_file_name: *const u16,
+        file: Handle,
+        flags: Dword,
+    ) -> Handle;
     fn GetProcAddress(module: Handle, proc_name: *const i8) -> *mut c_void;
 }
+
+const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: Dword = 0x0000_0100;
+const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: Dword = 0x0000_1000;
 
 /// Unique file identity `(volume_serial, file_index_high, file_index_low)`.
 pub type FileId = (u32, u32, u32);
@@ -243,6 +265,37 @@ fn map_view(file: &File, len: usize, protect: Dword, access: Dword) -> io::Resul
         return Err(err);
     }
     Ok(FileMapping { ptr: ptr.cast(), len, mapping })
+}
+
+/// Marks or unmarks an open file handle (opened with `DELETE` access) for
+/// deletion when all handles and mappings close. Used on temporary outputs so
+/// `TerminateProcess` deletes them without unmapping views under live threads.
+pub fn set_delete_disposition(file: &File, delete: bool) -> io::Result<()> {
+    let info = FileDispositionInfo { delete_file: u8::from(delete) };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle().cast(),
+            FILE_DISPOSITION_INFO,
+            (&raw const info).cast(),
+            size_of::<FileDispositionInfo>() as Dword,
+        )
+    };
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Removes a temporary output file using an extended-length path, clearing
+/// `FILE_ATTRIBUTE_READONLY` if needed. Does not unmap active views.
+pub fn remove_tmp_file(path: &Path) {
+    let long = to_long_path(path);
+    if std::fs::remove_file(&long).is_ok() {
+        return;
+    }
+    let wide = to_wide_nul(&long);
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
+        unsafe { SetFileAttributesW(wide.as_ptr(), attrs & !FILE_ATTRIBUTE_READONLY) };
+        let _ = std::fs::remove_file(&long);
+    }
 }
 
 pub fn map_file_copy(file: &File, len: usize) -> io::Result<FileMapping> {
@@ -424,7 +477,14 @@ unsafe impl Sync for DynamicLibrary {}
 impl DynamicLibrary {
     pub fn open(path: &Path) -> Result<Self, String> {
         let wide = to_wide_nul(path);
-        let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+        // Never search the working directory for dependencies; DLL_LOAD_DIR
+        // requires an absolute path on Windows.
+        let flags = if path.is_absolute() {
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+        } else {
+            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+        };
+        let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
         if handle.is_null() {
             return Err(io::Error::last_os_error().to_string());
         }
