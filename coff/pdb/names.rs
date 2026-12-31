@@ -4,8 +4,9 @@
 use std::path::PathBuf;
 
 use hashbrown::{HashMap, HashSet};
-use mold_common::endian::write_ul32;
+use mold_common::endian::{write_ul16, write_ul32};
 use mold_common::warn;
+use rayon::prelude::*;
 
 use super::symbols::ModuleData;
 use super::{INFO, LINK_INFO, NAMES, WriteBytes, hash_string_v1, jam_crc};
@@ -74,7 +75,12 @@ pub(super) fn set_guid(info: &mut [u8], guid: &[u8; 16]) {
 // references are offsets from the start of the string data, not ordinals.
 pub(super) struct Names<'a> {
     data: Vec<u8>,
-    offsets: HashMap<&'a [u8], u32>,
+    offsets: HashMap<&'a [u8], Offsets>,
+}
+
+struct Offsets {
+    names: u32,
+    dbi: Option<u32>,
 }
 
 impl<'a> Names<'a> {
@@ -82,16 +88,121 @@ impl<'a> Names<'a> {
         Self { data: vec![0], offsets: HashMap::new() }
     }
 
-    pub(super) fn insert(&mut self, name: &'a [u8]) -> u32 {
-        *self.offsets.entry(name).or_insert_with(|| {
+    fn entry(&mut self, name: &'a [u8]) -> &mut Offsets {
+        self.offsets.entry(name).or_insert_with(|| {
             let offset = self.data.len() as u32;
             self.data.cstring(name);
-            offset
+            Offsets { names: offset, dbi: None }
         })
+    }
+
+    pub(super) fn insert(&mut self, name: &'a [u8]) -> u32 {
+        self.entry(name).names
+    }
+
+    // Look up each path once. DBI has its own string table starting at
+    // zero and omits Natvis and S_FILESTATIC names. Allocate offsets in
+    // each table independently, in order of first use.
+    pub(super) fn file_info(&mut self, modules: &'a mut [ModuleData]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.u16(modules.len() as u16);
+        out.u16(0);
+        for i in 0..modules.len() {
+            out.u16(i as u16);
+        }
+        for m in &*modules {
+            out.u16(m.num_files as u16);
+        }
+
+        let mut files = Vec::new();
+        let mut count = 0u16;
+        let mut insert = |path: &'a [u8], is_file: bool| {
+            let entry = self.entry(path);
+            let dbi = is_file.then(|| {
+                *entry.dbi.get_or_insert_with(|| {
+                    let offset = files.len() as u32;
+                    files.cstring(path);
+                    count = count.saturating_add(1);
+                    offset
+                })
+            });
+            (entry.names, dbi)
+        };
+        let mut emit = |(name, dbi)| {
+            if let Some(offset) = dbi {
+                out.u32(offset);
+            }
+            name
+        };
+
+        // A second lookup only pays off for large numbers of references.
+        let batches = ModuleData::batches(modules, 131072, |m| m.num_files);
+        if batches.len() == 1 {
+            for m in batches.into_iter().flatten() {
+                m.fix_strings(|path, file| emit(insert(path, file)));
+            }
+        } else {
+            // Give repeated references a batch-local ID. A path may occur
+            // in S_FILESTATIC before it appears in the checksum table.
+            let batches: Vec<_> = batches
+                .into_par_iter()
+                .map(|batch| {
+                    let mut seen = HashMap::new();
+                    let mut paths = Vec::new();
+                    let mut local = |path, file| {
+                        *seen.entry((path, file)).or_insert_with(|| {
+                            let id = paths.len() as u32;
+                            paths.push((path, file));
+                            id
+                        })
+                    };
+                    let slots: Vec<_> =
+                        batch.iter_mut().map(|m| m.fix_strings(&mut local)).collect();
+                    (paths, slots)
+                })
+                .collect();
+            for (paths, slots) in batches {
+                let offsets: Vec<_> =
+                    paths.into_iter().map(|(path, file)| insert(path, file)).collect();
+                for (_, id) in slots.into_iter().flatten() {
+                    *id = emit(offsets[*id as usize]);
+                }
+            }
+        }
+        write_ul16(&mut out[2..], count);
+        out.extend_from_slice(&files);
+        out.align4();
+        out
     }
 
     fn into_table(self) -> StringTable {
         StringTable { data: self.data, count: self.offsets.len() }
+    }
+
+    pub(super) fn build(
+        self,
+        first_source: usize,
+        modules: &mut [ModuleData],
+        natvis: &[PathBuf],
+    ) -> Result<(NamedStreams, Vec<u8>), String> {
+        let mut named =
+            vec![(b"/LinkInfo".to_vec(), LINK_INFO.into()), (b"/names".to_vec(), NAMES.into())];
+        let normalized: Vec<_> = natvis
+            .iter()
+            .map(|p| {
+                p.as_os_str()
+                    .as_encoded_bytes()
+                    .iter()
+                    .map(|&b| if b == b'/' { b'\\' } else { b.to_ascii_lowercase() })
+                    .collect()
+            })
+            .collect();
+        let mut names = self;
+        let sources = sources(first_source, natvis, &normalized, &mut names, &mut named)?;
+        let files = names.file_info(modules);
+        let streams =
+            NamedStreams { info: info(&named), names: names.into_table(), first_source, sources };
+        Ok((streams, files))
     }
 
     // The small DBI table has only the PDB file name.
@@ -205,37 +316,6 @@ pub(super) struct NamedStreams {
     names: StringTable,
     first_source: usize,
     sources: Vec<Vec<u8>>,
-}
-
-pub(super) fn stripped_info(guid: &[u8; 16]) -> Vec<u8> {
-    let mut out = info(&[]);
-    set_guid(&mut out, guid);
-    out
-}
-
-pub(super) fn build(
-    first_source: usize,
-    modules: &mut [ModuleData],
-    natvis: &[PathBuf],
-) -> Result<NamedStreams, String> {
-    let mut named =
-        vec![(b"/LinkInfo".to_vec(), LINK_INFO.into()), (b"/names".to_vec(), NAMES.into())];
-    let normalized: Vec<_> = natvis
-        .iter()
-        .map(|p| {
-            p.as_os_str()
-                .as_encoded_bytes()
-                .iter()
-                .map(|&b| if b == b'/' { b'\\' } else { b.to_ascii_lowercase() })
-                .collect()
-        })
-        .collect();
-    let mut names = Names::new();
-    let sources = sources(first_source, natvis, &normalized, &mut names, &mut named)?;
-    for module in modules {
-        module.fix_strings(&mut names);
-    }
-    Ok(NamedStreams { info: info(&named), names: names.into_table(), first_source, sources })
 }
 
 impl NamedStreams {

@@ -58,6 +58,11 @@ if [ "$CPU" = power10 ]; then
   [ -z "$QEMU" ] || QEMU="$QEMU -cpu power10"
 fi
 
+# GCC for MIPS may still use the GOT with -fno-PIC. To test absolute
+# references, also request direct calls and disable small data.
+nonpic=-fno-PIC
+[[ $MACHINE = mips* ]] && nonpic="-fno-PIC -mno-abicalls -G0"
+
 testname=$(basename "$0" .sh)
 t=$TESTDIR/$testname
 mkdir -p $t
@@ -86,6 +91,10 @@ test_cflags() {
 
 test_cxxflags() {
   echo 'int main() {}' | $CXX -B. "$@" -o /dev/null -xc++ - >& /dev/null
+}
+
+is_ppc64v1() {
+  [ "$MACHINE" = ppc64 ] && $CC -dM -E -xc /dev/null | grep '^#define _CALL_ELF 1$' > /dev/null
 }
 
 is_musl() {

@@ -82,7 +82,7 @@ pub type Sh4Be = Sh4Target<false>;
 ///
 /// Although SH-4 uses RELA records, these relocation types keep their addends
 /// in place.
-fn addend_in_place(r_type: u32) -> bool {
+fn has_in_place_addend(r_type: u32) -> bool {
     matches!(
         r_type,
         R_SH_DIR32
@@ -118,6 +118,7 @@ impl<const LE: bool> Target for Sh4Target<LE> {
     type Phdr = Elf32Phdr<Self>;
     type Chdr = Elf32Chdr<Self>;
     type Rel = ElfRela<Self>;
+    type DynRel = ElfRela<Self>;
 
     type InputSectionExtra = ();
 
@@ -144,11 +145,11 @@ impl<const LE: bool> Target for Sh4Target<LE> {
     }
 
     fn get_addend(loc: &[u8], rel: &ElfRel<Self>) -> i64 {
-        if addend_in_place(rel.r_type()) { Self::read_u32(loc) as i32 as i64 } else { 0 }
+        if has_in_place_addend(rel.r_type()) { Self::read_u32(loc) as i32 as i64 } else { 0 }
     }
 
     fn write_addend(loc: &mut [u8], val: i64, rel: &ElfRel<Self>) {
-        if addend_in_place(rel.r_type()) {
+        if has_in_place_addend(rel.r_type()) {
             Self::write_u32(loc, val as u32);
         }
     }

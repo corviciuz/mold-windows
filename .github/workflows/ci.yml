@@ -74,8 +74,8 @@ jobs:
       run: rustup update --no-self-update stable && rustup default stable
     - uses: Swatinem/rust-cache@v2
     - run: cargo test --locked --lib
-    # The first lldb session in the simulator can take over a minute.
-    - run: cargo test --locked --test integration -- --timeout 120
+    # The first test to launch LLDB on the iOS simulator can exceed two minutes.
+    - run: cargo test --locked --test integration -- --timeout 180
     # The harness reports only which tests failed; each test's log
     # and its output directory are kept under the target directory.
     - name: Upload test logs
@@ -94,29 +94,47 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: i686-pc-windows-msvc
     - uses: rui314/setup-mold@staging
     - run: cargo test --locked --lib
-    - name: test COFF with MSVC
-      run: |
-        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-        Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
-        Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
-        $env:PATH = "$vs\VC\Tools\Llvm\x64\bin;$env:PATH"
-        Get-Command clang.exe, llvm-ar.exe -ErrorAction Stop | Out-Null
-        cargo test --locked --test integration -- --timeout 180
-    - name: check COFF i386 and arm64 feature builds
-      run: |
-        cargo check --locked -p mold --no-default-features --features coff-i386
-        cargo check --locked -p mold --no-default-features --features coff-arm64
-    - name: test COFF MinGW/multi-arch shell suite
-      run: |
-        $env:MOLD_COFF_SH_ONLY = '1'
-        cargo test --locked --test integration -- phase --timeout 180
+    - name: test COFF with MSVC (x64)
+      shell: pwsh -File .github/workflows/msvc.ps1 x64 "{0}"
+      run: cargo test --locked --test integration -- --timeout 180
+    - name: test COFF with MSVC (x86)
+      shell: pwsh -File .github/workflows/msvc.ps1 x86 "{0}"
+      run: cargo test --locked --test integration -- --timeout 180
+    - uses: msys2/setup-msys2@v2
+      with:
+        msystem: UCRT64
+        path-type: inherit
+        install: mingw-w64-ucrt-x86_64-gcc
+    - name: test COFF with MinGW
+      shell: msys2 {0}
+      run: cargo test --locked --test integration -- --triple x86_64-w64-mingw32 --timeout 180
     - name: archive COFF test results
       uses: actions/upload-artifact@v7
       if: failure()
       with:
         name: test-results-windows
+        path: target/debug/**/mold-test/out/test
+
+  test-coff-arm64:
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh -File .github/workflows/msvc.ps1 arm64 "{0}"
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - run: cargo test --locked --lib
+    - run: cargo test --locked --test integration -- --timeout 180
+    - name: archive COFF test results
+      uses: actions/upload-artifact@v7
+      if: failure()
+      with:
+        name: test-results-windows-arm64
         path: target/debug/**/mold-test/out/test
 
   test-sanitizers:

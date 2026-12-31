@@ -16,7 +16,7 @@ Invoke-Mold /lib /out:unused.lib unused.obj
 int trigger(void) { return 1; }
 '@ | New-TestObject trigger.c /Zl /GS-
 @'
-__declspec(dllimport) void ExitProcess(unsigned);
+__declspec(dllimport) void __stdcall ExitProcess(unsigned);
 void answer(void) { ExitProcess(42); }
 '@ | New-TestObject exact.c /Zl /GS-
 Invoke-Mold /lib /out:exact.lib exact.obj
@@ -28,7 +28,7 @@ int start(void) { answer(); return 0; }
 '@ | New-TestObject user.c /Zl /GS-
 
 foreach ($provider in 'overload.obj', 'unused.lib') {
-    $inputs = @('/include:trigger', $provider, 'trigger.lib', 'kernel32.lib')
+    $inputs = @("/machine:$machine", "/include:${prefix}trigger", $provider, 'trigger.lib', 'kernel32.lib')
     Invoke-Mold /entry:answer /subsystem:console /out:test.exe @inputs
     Test-ExitCode 42
 
@@ -38,4 +38,4 @@ foreach ($provider in 'overload.obj', 'unused.lib') {
 }
 
 # A direct reference must still select the member.
-Test-LinkError 'must-not-open.lib' /include:trigger '/include:?answer@@YAHXZ' unused.lib trigger.lib
+Test-LinkError 'must-not-open.lib' /machine:$machine /include:${prefix}trigger "/include:?answer@@YAHXZ" unused.lib trigger.lib

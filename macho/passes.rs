@@ -18,7 +18,6 @@ use sha2::Digest;
 
 use crate::arch::Target;
 use crate::chunks::init_offsets::InitFunc;
-use crate::chunks::output_section::append_tail;
 use crate::chunks::sectcreate::{InputPlace, SectCreateInput, SectCreateSection};
 use crate::chunks::{
     self, ChunkHeader, ChunkId, OutputSection, OutputSectionId, OutputSegment, Tail,
@@ -184,6 +183,9 @@ fn resolve_symbols_pass<E: Target>(ctx: &mut Context<E>, only_alive: bool, ranki
     // binding it to a dylib.
     if !ctx.args.relocatable {
         claim_dylib_exports(ctx, ranking, &refs.used, &best, &commons);
+        if only_alive {
+            ctx.common_symbols = commons.into_iter().map(|c| c.0).collect();
+        }
     }
 
     // Record the final usage set for downstream passes.
@@ -602,46 +604,75 @@ fn dylib_search_order(ranks: &[u64], first: usize) -> Vec<usize> {
 /// member for a tentative definition, which loses to it (mold's
 /// common_ref).
 fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    use crate::symbol::NONE;
+
     let _t = ctx.timer("mark_live_objects");
-    // Resolution runs in rounds (auto-linking, LTO), and a file live
-    // after one stays so, with the -why_load reason it was loaded for.
-    let mut queue: Vec<usize> = (0..ctx.objs.len()).filter(|&i| ctx.objs[i].is_reachable).collect();
+
+    // NONE means unvisited. Otherwise record the symbol that first
+    // reached this object. Roots are already live, so any non-NONE
+    // value will do for them.
+    let mut roots = Vec::new();
+    let mut live = Vec::with_capacity(ctx.objs.len());
+    for (i, obj) in ctx.objs.iter().enumerate() {
+        if obj.is_reachable {
+            roots.push(i);
+        }
+        live.push(AtomicU32::new(if obj.is_reachable { 0 } else { NONE }));
+    }
+
+    // The symbol owners are fixed for the duration of the walk. Only
+    // the worker that claims a member needs to visit it.
+    let load = |id: SymbolId, queue: &mut Vec<usize>| {
+        if let Some(FileId::Obj(i)) = ctx.symbols[id].file() {
+            let flag = &live[i as usize];
+            if flag.load(Relaxed) == NONE
+                && flag.compare_exchange(NONE, id, Relaxed, Relaxed).is_ok()
+            {
+                queue.push(i as usize);
+            }
+        }
+    };
 
     // The entry point, -u symbols and -alias bases can pull in members
     // even if no object refers to them by name.
-    let roots: Vec<_> = crate::dead_strip::initial_undefines(ctx).collect();
-    for id in roots {
-        load_owner(ctx, id, &mut queue);
+    for id in crate::dead_strip::initial_undefines(ctx) {
+        load(id, &mut roots);
     }
 
-    while let Some(obj_idx) = queue.pop() {
-        for i in ctx.objs[obj_idx].global_range() {
-            let msym = ctx.objs[obj_idx].mach_syms[i];
-            if !msym.is_undef() {
-                continue;
+    let walk = |queue: &mut Vec<usize>| {
+        while let Some(i) = queue.pop() {
+            let obj = &ctx.objs[i];
+            let r = obj.global_range();
+            for (msym, &id) in obj.mach_syms[r.clone()].iter().zip(&obj.symbols[r]) {
+                if msym.is_undef() && !(msym.is_common() && ctx.symbols[id].is_common()) {
+                    load(id, queue);
+                }
             }
-            let sym_id = ctx.objs[obj_idx].symbols[i];
-            if msym.is_common() && ctx.symbols[sym_id].is_common() {
-                continue;
+            for &(_, id) in &obj.aliases {
+                load(id, queue);
             }
-            load_owner(ctx, sym_id, &mut queue);
         }
-        for i in 0..ctx.objs[obj_idx].aliases.len() {
-            let target = ctx.objs[obj_idx].aliases[i].1;
-            load_owner(ctx, target, &mut queue);
-        }
-    }
-}
+    };
 
-/// Makes live the archive member that defines a symbol something live
-/// wants, if it is not yet.
-fn load_owner<E: Target>(ctx: &mut Context<E>, sym_id: SymbolId, queue: &mut Vec<usize>) {
-    if let Some(FileId::Obj(owner)) = ctx.symbols[sym_id].file() {
-        let owner = owner as usize;
-        if !ctx.objs[owner].is_reachable {
-            ctx.objs[owner].is_reachable = true;
-            ctx.why_load.insert(owner, ctx.symbols[sym_id].name());
-            queue.push(owner);
+    // -why_load reports the first reference in depth-first order.
+    if ctx.args.why_load {
+        walk(&mut roots);
+    } else {
+        roots.into_par_iter().for_each_init(Vec::new, |queue, i| {
+            queue.push(i);
+            walk(queue);
+        });
+    }
+
+    for (i, (obj, id)) in ctx.objs.iter_mut().zip(live).enumerate() {
+        let id = id.into_inner();
+        if !obj.is_reachable && id != NONE {
+            obj.is_reachable = true;
+            if ctx.args.why_load {
+                ctx.why_load.insert(i, ctx.symbols[id].name());
+            }
         }
     }
 }
@@ -941,15 +972,12 @@ fn retire_bitcode_placeholders<E: Target>(ctx: &mut Context<E>) {
 
 /// Hides the subsections of archive members that resolution left
 /// dead, so nothing of theirs reaches the output.
-pub fn remove_unreachable_files<E: Target>(ctx: &mut Context<E>) {
-    for isec in ctx.isecs.iter_mut() {
-        if !ctx.objs[isec.file as usize].is_reachable {
-            isec.kill();
+pub fn remove_unreachable_files<E: Target>(ctx: &Context<E>) {
+    ctx.objs.par_iter().filter(|obj| !obj.is_reachable).for_each(|obj| {
+        for &id in &obj.subsecs {
+            ctx.isecs[id].kill_atomic();
         }
-    }
-
-    // Unwind records and FDEs of dead files go too.
-    input_files::remove_dead_unwind_info(ctx);
+    });
 }
 
 /// -remove_swift_reflection_metadata_sections: drops the Swift
@@ -1130,29 +1158,17 @@ pub fn convert_init_offsets<E: Target>(ctx: &mut Context<E>) {
     }
 }
 
-/// The tentative definitions (common symbols) no definition replaced,
-/// in the order the objects' symbol tables first declare them.
-fn common_symbols_in_order<E: Target>(ctx: &Context<E>) -> Vec<SymbolId> {
-    let mut seen = hashbrown::HashSet::new();
-    let mut out = Vec::new();
-    for obj in ctx.objs.iter().filter(|obj| obj.is_reachable) {
-        let r = obj.global_range();
-        for (msym, &id) in obj.mach_syms[r.clone()].iter().zip(&obj.symbols[r]) {
-            let sym = &ctx.symbols[id];
-            if msym.is_common() && sym.is_common() && !sym.is_defined() && seen.insert(id) {
-                out.push(id);
-            }
-        }
-    }
-    out
-}
-
 /// Converts surviving tentative definitions (common symbols) into real
-/// definitions in a synthetic __DATA,__common zero-fill section.
+/// definitions in a synthetic __DATA,__common zero-fill section. The
+/// first declaration allocates storage and clears the common flag, so
+/// later declarations of the same symbol are skipped.
 pub fn convert_common_symbols<E: Target>(ctx: &mut Context<E>) {
     let internal = ctx.internal_obj.expect("internal object not created yet") as u32;
-    for i in common_symbols_in_order(ctx) {
+    for i in std::mem::take(&mut ctx.common_symbols) {
         let sym = &ctx.symbols[i];
+        if !sym.is_common() || sym.is_defined() {
+            continue;
+        }
         let size = sym.value;
         // An alignment the object gave (.comm's third operand) is kept;
         // without one, ld64 aligns the symbol to its size rounded up to
@@ -1987,21 +2003,9 @@ fn referenced_symbols<E: Target>(ctx: &Context<E>) -> Vec<std::sync::atomic::Ato
     // A personality is named by an unwind record or a CIE rather than by
     // a relocation of a subsection, and an undefined one is looked up at
     // run time under -undefined dynamic_lookup like any other import.
-    let alive = |isec: u32| ctx.isecs[isec as usize].is_alive();
-    let personalities = ctx
-        .unwind_records
-        .iter()
-        .filter(|rec| alive(rec.isec))
-        .filter_map(|rec| rec.personality())
-        .chain(
-            ctx.fdes
-                .iter()
-                .filter(|fde| alive(fde.isec))
-                .filter_map(|fde| ctx.cies[fde.cie as usize].personality),
-        );
-    for id in personalities {
+    input_files::unwind_personalities(ctx).for_each(|id| {
         referenced[id as usize].store(true, Ordering::Relaxed);
-    }
+    });
     for &func in &ctx.init_offsets.init_funcs {
         if let InitFunc::Imported(id) = func {
             referenced[id as usize].store(true, Ordering::Relaxed);
@@ -2508,7 +2512,7 @@ pub fn check_shared_cache_deps<E: Target>(ctx: &Context<E>) {
         .dylibs
         .iter()
         .filter(|d| !d.is_bundle_loader && !d.is_lazy)
-        .filter(|d| !crate::cmdline::in_shared_cache_path(&d.install_name, ctx.args.platform))
+        .filter(|d| !crate::cmdline::is_shared_cache_path(&d.install_name, ctx.args.platform))
         .min_by_key(|d| d.dylib_idx)
     {
         error!(
@@ -2621,10 +2625,8 @@ pub fn scan_relocations<E: Target>(ctx: &mut Context<E>) {
 
         // Personality functions are referenced from __unwind_info, and
         // from __eh_frame's CIEs, through the GOT.
-        let unwind = ctx_ref.unwind_records.par_iter().filter_map(|rec| rec.personality());
-        let cies =
-            ctx_ref.fdes.par_iter().filter_map(|fde| ctx_ref.cies[fde.cie as usize].personality);
-        unwind.chain(cies).for_each(|id| ctx_ref.symbols[id].add_flags(NEEDS_FUNCTION_GOT));
+        input_files::unwind_personalities(ctx_ref)
+            .for_each(|id| ctx_ref.symbols[id].add_flags(NEEDS_FUNCTION_GOT));
     }
     // Exit if a thread-local was referred to as regular data, or the
     // reverse.
@@ -2955,7 +2957,7 @@ impl SectionMap {
             const_interpose: interpose_is_const(ctx),
             const_selrefs: ctx.args.const_selrefs,
             shared_region: ctx.args.shared_region,
-            auth_segments: ctx.use_auth_segments(),
+            auth_segments: ctx.uses_auth_segments(),
             has_auth_reloc: false,
             relative_methods: ctx.args.objc_relative_method_lists,
             text_exec: ctx.args.text_exec,
@@ -3476,7 +3478,7 @@ fn first_member_flags<E: Target>(
     let mut input = input_section_flags(seg, sect, hdr.flags.get());
     // A kext with classic relocations treats pointer slots as data.
     if ctx.args.is_kext()
-        && !ctx.use_chained_fixups()
+        && !ctx.uses_chained_fixups()
         && input & SECTION_TYPE == S_NON_LAZY_SYMBOL_POINTERS
     {
         input &= !SECTION_TYPE;
@@ -3852,17 +3854,7 @@ fn report_order_file_statistics(entries: &[OrderEntry], found: &[bool]) {
     }
 }
 
-/// Computes each input section's offset within its output section, and
-/// the output sections' sizes. Code gets range-extension thunks later,
-/// once the order of the sections is known (see thunks.rs).
-pub fn compute_section_sizes<E: Target>(ctx: &mut Context<E>) {
-    ctx.output_sections.par_iter_mut().for_each(|osec| {
-        osec.hdr.size = chunks::output_section::layout(&ctx.isecs, &osec.members);
-    });
-}
-
-/// Creates the sections the linker synthesizes, now that the input
-/// sections are laid out in theirs: the stubs and the GOT, the
+/// Creates the sections the linker synthesizes: the stubs and the GOT, the
 /// initializer offsets, the Objective-C ones (some of which go in the
 /// tail of an input section's output section), those of -sectcreate,
 /// the unwind tables and the __LINKEDIT tables, in that order. `moves`
@@ -3937,7 +3929,7 @@ pub fn create_synthetic_sections<E: Target>(
         ctx.chain_starts.hdr.reserved1 = ctx.args.chain_starts_kind;
         ctx.chunks.push(ChunkId::ChainStarts);
     }
-    if ctx.args.unwind_info() && chunks::unwind_info::is_needed(ctx) {
+    if ctx.args.emits_unwind_info() && chunks::unwind_info::is_needed(ctx) {
         ctx.chunks.push(ChunkId::UnwindInfo);
     }
     chunks::eh_frame::construct(ctx);
@@ -3963,7 +3955,7 @@ pub fn create_synthetic_sections<E: Target>(
         ctx.chunks.push(ChunkId::WeakBindInfo);
         ctx.chunks.push(ChunkId::LazyBindInfo);
         ctx.chunks.push(ChunkId::ExportTrie);
-    } else if ctx.use_chained_fixups() {
+    } else if ctx.uses_chained_fixups() {
         if !ctx.args.fixup_chains_section {
             ctx.chunks.push(ChunkId::ChainedFixups);
         }
@@ -3989,7 +3981,7 @@ pub fn create_synthetic_sections<E: Target>(
         ctx.chunks.push(ChunkId::MergeableRecord);
     }
     ctx.chunks.push(ChunkId::Symtab);
-    if (ctx.args.is_kext() && !ctx.use_chained_fixups()) || ctx.args.legacy_linkedit {
+    if (ctx.args.is_kext() && !ctx.uses_chained_fixups()) || ctx.args.legacy_linkedit {
         ctx.chunks.push(ChunkId::ExternRelocs);
     }
     // (Sized once the sections are in order, see assign_indices.)
@@ -4006,9 +3998,7 @@ pub fn create_synthetic_sections<E: Target>(
 /// selector strings and reference slots to the sections of those names
 /// (as their tail): the Objective-C runtime uniques the selectors of
 /// one __objc_selrefs section per image, and a second one would leave
-/// every compiler-emitted @selector() unregistered. The input
-/// subsections are placed already, so the tail's offset and the
-/// section's final size are known here.
+/// every compiler-emitted @selector() unregistered.
 fn add_objc_stubs<E: Target>(ctx: &mut Context<E>) {
     if !ctx.objc_stubs.symbols.is_empty() {
         chunks::objc_stubs::update_shdr(ctx);
@@ -4023,16 +4013,18 @@ fn add_objc_stubs<E: Target>(ctx: &mut Context<E>) {
         let (name, _) =
             output_section_for(&ctx.args, map, b"__TEXT", b"__objc_methname", S_CSTRING_LITERALS)
                 .unwrap();
-        let tail = Tail::ObjcMethname;
-        let id = tail_section(ctx, name, S_CSTRING_LITERALS, 0, tail, methname_size);
+        let id = tail_section(ctx, name, S_CSTRING_LITERALS);
+        ctx.output_section_mut(id).tail = Tail::ObjcMethname(methname_size);
         ctx.objc_stubs.methname = Some(id);
     }
     if selrefs_size > 0 {
         let (name, _) =
             output_section_for(&ctx.args, map, b"__DATA", b"__objc_selrefs", S_LITERAL_POINTERS)
                 .unwrap();
-        let tail = Tail::ObjcSelrefs;
-        let id = tail_section(ctx, name, S_REGULAR, 3, tail, selrefs_size);
+        let id = tail_section(ctx, name, S_REGULAR);
+        let osec = ctx.output_section_mut(id);
+        osec.hdr.p2align = osec.hdr.p2align.max(3);
+        osec.tail = Tail::ObjcSelrefs(selrefs_size);
         ctx.objc_stubs.selrefs = Some(id);
     }
 }
@@ -4049,50 +4041,30 @@ fn place_tail_blobs<E: Target>(ctx: &mut Context<E>) {
     for sect in sects {
         let map = SectionMap::final_link(ctx);
         let ((seg, out), _) = output_section_for(&ctx.args, map, b"__DATA", sect, 0).unwrap();
-        // Each record at its own alignment (a pointer's, but for the
-        // lazy-load flag words), the tail at the first one's; laid out
-        // from where the tail will start, so that the offsets within
-        // the section are aligned.
-        let blobs: Vec<(u32, u64, u32)> = (ctx.data_blobs.iter())
+        let id = tail_section(ctx, (seg, out), S_REGULAR);
+        let mut blobs: Vec<_> = ctx
+            .data_blobs
+            .iter()
             .filter(|b| b.sect == sect && unplaced(ctx, b))
-            .map(|b| (b.isec, b.size(), ctx.isecs[b.isec as usize].p2align as u32))
+            .map(|b| b.isec)
             .collect();
-        let first = blobs[0].2;
-        let start = find_output_section(ctx, (seg, out))
-            .map_or(0, |id| align_to(ctx.output_section(id).hdr.size, 1 << first));
-        let mut end = start;
-        let mut offs = Vec::new();
-        for &(isec, size, p2align) in &blobs {
-            end = align_to(end, 1 << p2align);
-            offs.push((isec, end));
-            end += size;
+        let osec = &mut ctx.output_sections[id.index()];
+        for &isec in &blobs {
+            osec.hdr.p2align = osec.hdr.p2align.max(ctx.isecs[isec].p2align as u32);
+            ctx.isecs[isec].set_output_section(ChunkId::Output(id));
         }
-        let size = end - start;
-        let id = tail_section(ctx, (seg, out), S_REGULAR, first, Tail::DataBlobs, size);
-        let osec = ctx.output_section_mut(id);
-        osec.hdr.p2align = blobs.iter().map(|b| b.2).fold(osec.hdr.p2align, u32::max);
-        for (isec, off) in offs {
-            ctx.isecs[isec as usize].set_output_section(ChunkId::Output(id));
-            ctx.isecs[isec as usize].set_offset(off as u32);
+        osec.has_blobs = true;
+        if let Tail::DataBlobs(members) = &mut osec.tail {
+            members.append(&mut blobs);
+        } else {
+            osec.tail = Tail::DataBlobs(blobs);
         }
     }
 }
 
-/// The output section named `name` - created with `flags` if no input
-/// made one - with a synthesized `tail` of `tail_size` bytes appended
-/// after its input subsections, which are placed already.
-fn tail_section<E: Target>(
-    ctx: &mut Context<E>,
-    name: SectionName,
-    flags: u32,
-    p2align: u32,
-    tail: Tail,
-    tail_size: u64,
-) -> OutputSectionId {
-    let id = find_output_section(ctx, name)
-        .unwrap_or_else(|| add_output_section(ctx, name.0, name.1, flags));
-    append_tail(ctx.output_section_mut(id), p2align, tail, tail_size);
-    id
+/// Find or create the section to which we append synthesized records.
+fn tail_section<E: Target>(ctx: &mut Context<E>, name: SectionName, flags: u32) -> OutputSectionId {
+    find_output_section(ctx, name).unwrap_or_else(|| add_output_section(ctx, name.0, name.1, flags))
 }
 
 /// Applies -rename_section and -rename_segment to the sections the
@@ -4232,16 +4204,21 @@ fn section_rank<E: Target>(ctx: &Context<E>, id: ChunkId) -> u32 {
     let hdr = ctx.chunk_header(id);
     match id {
         ChunkId::MachHeader => return 0,
+        // Encode the unwind table after the functions and their LSDAs.
+        ChunkId::UnwindInfo => return 4,
         ChunkId::CodeSignature => return u32::MAX,
         _ => {}
     }
     if ctx.args.encryptable && hdr.segname == b"__TEXT" && hdr.sectname == b"__oslogstring" {
-        return 5;
+        return 6;
     }
     match hdr.flags & SECTION_TYPE {
         S_THREAD_LOCAL_ZEROFILL => 1,
-        _ if hdr.flags & S_ATTR_PURE_INSTRUCTIONS != 0 => 2,
-        S_THREAD_LOCAL_REGULAR => 4,
+        // Place __text last among code sections, so we know the
+        // addresses of stubs and other code when we lay it out.
+        _ if hdr.is_code() && hdr.sectname == b"__text" => 2,
+        _ if hdr.is_code() => 1,
+        S_THREAD_LOCAL_REGULAR => 5,
         _ => 3,
     }
 }
@@ -4270,7 +4247,9 @@ fn is_text_section(hdr: &ChunkHeader) -> bool {
 pub fn create_segments<E: Target>(ctx: &mut Context<E>) {
     let mut segments = Vec::new();
     if ctx.args.pagezero_size > 0 {
-        segments.push(OutputSegment::new(b"__PAGEZERO"));
+        let mut seg = OutputSegment::new(b"__PAGEZERO");
+        seg.cmd.vmsize.set(ctx.args.pagezero_size);
+        segments.push(seg);
     }
     let mut sect_idx = 1u8;
     for i in 0..ctx.chunks.len() {
@@ -4876,36 +4855,20 @@ fn mach_header_addr<E: Target>(ctx: &Context<E>) -> u64 {
     ctx.args.segaddr(header_segment(ctx)).unwrap_or(image_base(ctx))
 }
 
-/// Lays out the output: each segment's contents in file order, and the
-/// segments in the address space. Where ld-prime puts a segment can
-/// depend on the size of any other one (place_segments), so a segment
-/// is laid out where it would go after the ones before it first and
-/// moved once all are sized - all but the mach header's segment
-/// (__TEXT), whose address is known up front (mach_header_addr) and
-/// whose __unwind_info encodes the final addresses of its functions
-/// (and of the others once they are placed: see
-/// unwind_info::finish_unwind_info). __LINKEDIT comes last: its tables
-/// read every other address.
+/// Lay out segments and their sections in file order. __LINKEDIT comes
+/// last because its tables read every other address.
 pub fn set_osec_offsets<E: Target>(ctx: &mut Context<E>) {
-    let linkedit = ctx.segments.len() - 1;
-    debug_assert_eq!(ctx.segments[linkedit].name, b"__LINKEDIT");
+    let fileoff = loop {
+        let fileoff = lay_out_segments(ctx);
+        if chunks::unwind_info::finish_unwind_info(ctx)
+            && chunks::chain_starts::finish_chain_starts(ctx)
+        {
+            break fileoff;
+        }
+    };
 
-    // Range-extension thunks go in before the first placement, unless
-    // only the placement can tell whether a branch may be out of reach;
-    // the code is then placed again with them if it turns out so.
-    let need_thunks = crate::thunks::need_thunks(ctx);
-    if need_thunks == Some(true) {
-        crate::thunks::create_range_extension_thunks(ctx);
-    }
-    let mut fileoff = lay_out_segments_with_unwind_info(ctx);
-    if need_thunks.is_none() && crate::thunks::code_span(ctx) > E::BRANCH_RANGE / 2 {
-        crate::thunks::create_range_extension_thunks(ctx);
-        fileoff = lay_out_segments_with_unwind_info(ctx);
-    }
-
-    while !chunks::chain_starts::finish_chain_starts(ctx) {
-        fileoff = lay_out_segments(ctx);
-    }
+    check_segment_overlaps(ctx);
+    mold_common::error::checkpoint();
 
     // The thunk entries' addresses are recorded on their symbols now
     // that the sections are placed.
@@ -4934,8 +4897,7 @@ pub fn set_osec_offsets<E: Target>(ctx: &mut Context<E>) {
     }
     build_linkedit_tables(ctx);
     loop {
-        ctx.output_size = layout_segment(ctx, linkedit, fileoff, 0);
-        place_linkedit(ctx);
+        ctx.output_size = layout_linkedit(ctx, fileoff);
         if !fix_synthetic_symbols(ctx) || ctx.args.without_dyld() {
             break;
         }
@@ -5008,67 +4970,39 @@ pub fn report_text_relocs<E: Target>(ctx: &Context<E>) {
     }
 }
 
-/// Lays out every segment but __LINKEDIT and gives each its address.
-/// Returns the file offset past them.
+/// Lay out each segment at its address, advancing the file offset and
+/// address by its file and memory sizes respectively.
 fn lay_out_segments<E: Target>(ctx: &mut Context<E>) -> u64 {
-    let header_seg = in_place_segment(ctx);
-    let header_addr = mach_header_addr(ctx);
     let mut fileoff = 0;
-    // A -preload image's mach header and load commands fill the file's
-    // first pages, ahead of the segments, whose base stands for the
-    // image's address.
+    let mut addr = image_base(ctx);
     if ctx.args.preload {
-        ctx.mach_header.hdr.addr = image_base(ctx);
+        // A -preload image's header precedes every segment in the file.
+        ctx.mach_header.hdr.addr = addr;
         ctx.mach_header.hdr.size = mach_header_size(ctx);
         fileoff = align_to(ctx.mach_header.hdr.size, ctx.args.segment_align);
     }
-    // The other segments follow the header's (or the image base), each
-    // on its first section's alignment where that exceeds a page (only
-    // an image no dyld maps allows one); place_segments moves them where
-    // they go. The file skips as many bytes as memory does, unless a
-    // segment is pinned (ld-prime).
-    let mirror_gaps = ctx.args.segaddrs.is_empty();
-    let mut addr = image_base(ctx);
-    for seg_idx in 0..ctx.segments.len() - 1 {
-        let name = ctx.segments[seg_idx].name;
-        if name == b"__PAGEZERO" {
-            fileoff = layout_segment(ctx, seg_idx, fileoff, 0);
-            continue;
+
+    // __PAGEZERO already has its size. __LINKEDIT comes later.
+    let first = usize::from(ctx.args.pagezero_size != 0);
+    let segments = first..ctx.segments.len() - 1;
+    if !ctx.args.segaddrs.is_empty() {
+        let mut pins = Vec::new();
+        loop {
+            let n = pins.len();
+            let end = place_segments(ctx, segments.clone(), fileoff, &mut pins);
+            if pins.len() == n {
+                return end;
+            }
         }
-        let vmaddr = if Some(name) == header_seg {
-            fileoff = layout_segment(ctx, seg_idx, fileoff, header_addr);
-            header_addr
-        } else {
-            let vmaddr = align_to(addr, segment_start_align(ctx, seg_idx));
-            let gap = if mirror_gaps { vmaddr - addr } else { 0 };
-            fileoff = layout_segment(ctx, seg_idx, fileoff + gap, vmaddr);
-            vmaddr
-        };
-        addr = vmaddr + segment_span(ctx, &ctx.segments[seg_idx]);
     }
-    place_segments(ctx);
-    check_segment_overlaps(ctx);
-    mold_common::error::checkpoint();
+
+    for i in segments {
+        // Mirror any extra alignment padding in the file.
+        let start = align_to(addr, segment_start_align(ctx, i));
+        fileoff = layout_segment(ctx, i, fileoff + (start - addr), start);
+        addr = start + segment_span(ctx, &ctx.segments[i]);
+    }
     fileoff
-}
-
-/// Lays out every segment but __LINKEDIT as lay_out_segments does, and
-/// again until __unwind_info fits the room __TEXT leaves it (see
-/// unwind_info::finish_unwind_info). Returns the file offset past them.
-fn lay_out_segments_with_unwind_info<E: Target>(ctx: &mut Context<E>) -> u64 {
-    loop {
-        let fileoff = lay_out_segments(ctx);
-        if chunks::unwind_info::finish_unwind_info(ctx) {
-            return fileoff;
-        }
-    }
-}
-
-/// The segment holding the mach header, laid out in place at the image
-/// base or its -segaddr: none in a -preload image, whose header
-/// precedes every segment in the file.
-fn in_place_segment<E: Target>(ctx: &Context<E>) -> Option<&'static [u8]> {
-    (!ctx.args.preload).then(|| header_segment(ctx))
 }
 
 /// The room a segment takes from the segments after it: its size up to
@@ -5094,74 +5028,50 @@ fn layout_segment<E: Target>(
     fileoff: u64,
     vmaddr: u64,
 ) -> u64 {
-    if ctx.segments[seg_idx].name == b"__PAGEZERO" {
-        let seg = &mut ctx.segments[seg_idx];
-        seg.cmd.vmaddr.set(0);
-        seg.cmd.vmsize.set(ctx.args.pagezero_size);
-        return fileoff;
-    }
+    ctx.segments[seg_idx].cmd.vmaddr.set(vmaddr);
     // The kernel maps a static executable's stack from nothing in the
     // file.
     if ctx.segments[seg_idx].name == b"__UNIXSTACK" {
         let seg = &mut ctx.segments[seg_idx];
-        seg.cmd.vmaddr.set(vmaddr);
         seg.cmd.vmsize.set(ctx.args.stack_size);
         return fileoff;
     }
 
-    let mut cursor = fileoff;
-    let chunk_ids = ctx.segments[seg_idx].chunks.clone();
+    let mut vm_end = vmaddr;
+    let mut filesize = 0;
     let linkedit = ctx.segments[seg_idx].name == b"__LINKEDIT";
 
-    // The chunks with file contents, in file order. Aligned is the
-    // address; the file offset keeps its distance from it, which is no
-    // multiple of the alignment where a -preload image's header pages
-    // shift the file. __LINKEDIT's tables, which nothing addresses, are
-    // aligned in the file.
-    for &id in &chunk_ids {
-        if ctx.chunk_header(id).is_zerofill() {
-            continue;
-        }
-        let align = 1 << ctx.chunk_header(id).p2align;
+    // Assign each chunk its address before computing its size. Align
+    // __LINKEDIT tables in the file and all other sections in memory.
+    // Zero-fill sections come last and only advance the memory address.
+    for i in 0..ctx.segments[seg_idx].chunks.len() {
+        let id = ctx.segments[seg_idx].chunks[i];
+        let hdr = ctx.chunk_header_mut(id);
+        let align = 1 << hdr.p2align;
         let addr = if linkedit {
-            cursor = align_to(cursor, align);
-            vmaddr + (cursor - fileoff)
+            vmaddr + (align_to(fileoff + filesize, align) - fileoff)
         } else {
-            align_to(vmaddr + (cursor - fileoff), align)
+            align_to(vm_end, align)
         };
-        cursor = fileoff + (addr - vmaddr);
+        let offset = if hdr.is_zerofill() { 0 } else { fileoff + (addr - vmaddr) };
+        hdr.addr = addr;
+        hdr.fileoff = offset;
+
         let size = match id {
             ChunkId::MachHeader => mach_header_size(ctx),
-            // Encoded once its segment's addresses are known, as it
-            // embeds __TEXT offsets.
+            ChunkId::Output(id) => chunks::output_section::compute_size(ctx, id),
             ChunkId::UnwindInfo => {
                 chunks::unwind_info::compute_size(ctx).max(ctx.unwind_info.min_size)
             }
-            // It holds a hash of every page before it.
-            ChunkId::CodeSignature => chunks::code_signature::size(ctx, cursor),
+            ChunkId::CodeSignature => chunks::code_signature::size(ctx, offset),
             _ => ctx.chunk_header(id).size,
         };
         let hdr = ctx.chunk_header_mut(id);
-        hdr.fileoff = cursor;
-        hdr.addr = addr;
         hdr.size = size;
-        cursor += size;
-    }
-
-    let filesize = cursor - fileoff;
-    let mut vm_end = vmaddr + filesize;
-
-    // Zero-fill chunks occupy address space after the file-backed part
-    // of the segment.
-    for &id in &chunk_ids {
-        let hdr = ctx.chunk_header_mut(id);
+        vm_end = addr + size;
         if !hdr.is_zerofill() {
-            continue;
+            filesize = vm_end - vmaddr;
         }
-        vm_end = align_to(vm_end, 1 << hdr.p2align);
-        hdr.addr = vm_end;
-        hdr.fileoff = 0;
-        vm_end += hdr.size;
     }
 
     // __LINKEDIT's file contents end exactly at the code signature;
@@ -5171,7 +5081,6 @@ fn layout_segment<E: Target>(
     let page = ctx.args.segment_align;
     let seg_page = ctx.args.seg_page_size(ctx.segments[seg_idx].name);
     let seg = &mut ctx.segments[seg_idx];
-    seg.cmd.vmaddr.set(vmaddr);
     seg.cmd.fileoff.set(fileoff);
     if linkedit {
         seg.cmd.filesize.set(filesize);
@@ -5183,120 +5092,96 @@ fn layout_segment<E: Target>(
     fileoff + align_to(seg.cmd.filesize.get(), seg_page)
 }
 
-/// Gives every segment but __LINKEDIT its address, as ld-prime does:
-///
-/// - A segment -segaddr pins goes there.
-/// - With -segment_order, the segments listed after a pinned one
-///   follow it, one after another.
-/// - The others go from the image base, in segment order, each to the
-///   lowest address where it runs into no segment placed before it.
-///   The segments the two rules above place count as placed only from
-///   the first of them (the mach header's segment aside) on, so the
-///   segments ahead of it are simply laid out one after another - into
-///   a pinned one, if it is in their way. A pinned __LINKEDIT, not
-///   sized yet, counts from the start, as an empty segment.
-/// - Where a pinned __TEXT is no base the others float from (see
-///   below), every pinned segment counts as placed from the start, and
-///   a segment may follow one below the base.
-fn place_segments<E: Target>(ctx: &mut Context<E>) {
+/// With -segaddr, place pinned segments at the given addresses. The
+/// segments -segment_order lists after a pinned one follow it. Fit the
+/// others into the lowest available gap, as ld-prime does.
+fn place_segments<E: Target>(
+    ctx: &mut Context<E>,
+    segments: Range<usize>,
+    mut fileoff: u64,
+    pins: &mut Vec<Range<u64>>,
+) -> u64 {
     let base = image_base(ctx);
-    let header_seg = in_place_segment(ctx);
-    let segs = &ctx.segments[..ctx.segments.len() - 1];
-    let range = |i: usize, addr: u64| addr..addr + segment_span(ctx, &segs[i]);
-
-    // __PAGEZERO and the mach header's segment are laid out in place
-    // already.
-    let in_place: Vec<bool> =
-        segs.iter().map(|seg| seg.name == b"__PAGEZERO" || Some(seg.name) == header_seg).collect();
-    let mut addrs: Vec<Option<u64>> = (0..segs.len())
-        .map(|i| {
-            if in_place[i] {
-                Some(segs[i].cmd.vmaddr.get())
-            } else {
-                ctx.args.segaddr(segs[i].name)
-            }
-        })
-        .collect();
-    for i in 1..segs.len() {
-        if addrs[i].is_none()
-            && ctx.args.follows_pinned_segment(segs[i].name)
-            && let Some(prev) = addrs[i - 1]
-        {
-            let end = prev + segment_span(ctx, &segs[i - 1]);
-            addrs[i] = Some(align_to(end, segment_start_align(ctx, i)));
-        }
-    }
-
-    let fixed: Vec<usize> =
-        (0..segs.len()).filter(|&i| !in_place[i] && addrs[i].is_some()).collect();
-    // ld-prime takes the -segaddr of the mach header's segment for no
-    // base address the other segments float from: in an image dyld
-    // slides, unless it is a dylib's or a bundle's preferred address,
-    // which ld-prime honors without chained fixups (see
-    // cmdline::resolve_image_base; a PIE's it ignores).
-    let detached = header_seg.is_some_and(|seg| ctx.args.segaddr(seg).is_some())
+    let header = (!ctx.args.preload).then(|| header_segment(ctx));
+    // A PIE or a chained image can have its header pinned above the
+    // base its other segments start at (see resolve_image_base).
+    let detached = header.is_some_and(|seg| ctx.args.segaddr(seg).is_some())
         && ctx.args.dyld_slides()
         && (ctx.args.output_type == MH_EXECUTE || ctx.args.fixup_chains);
-    let first_pin = if detached { Some(0) } else { fixed.first().copied() };
     let floor = if detached { 0 } else { base };
-    let header = segs.iter().position(|seg| Some(seg.name) == header_seg);
-    let mut used: Vec<Range<u64>> =
-        header.map(|i| range(i, segs[i].cmd.vmaddr.get())).into_iter().collect();
+    let mut used = if detached { pins.clone() } else { Vec::new() };
     if let Some(addr) = ctx.args.segaddr(b"__LINKEDIT") {
         used.push(addr..addr);
     }
-    for i in 0..segs.len() {
-        if first_pin == Some(i) {
-            used.extend(fixed.iter().map(|&j| range(j, addrs[j].unwrap())));
-        }
-        if addrs[i].is_none() {
-            let size = segment_span(ctx, &segs[i]);
-            let align = segment_start_align(ctx, i);
-            let span = lowest_free_span(base, floor, size, align, &used);
-            addrs[i] = Some(span.end - size);
+
+    // Only after the first pin do floating segments have to account
+    // for later pins. A pin below them can also open a lower gap.
+    let mut reserve = detached;
+    let mut floating_end = 0;
+    let mut prev_end = base;
+    for i in segments {
+        let name = ctx.segments[i].name;
+        let fixed = if Some(name) == header {
+            Some(mach_header_addr(ctx))
+        } else if let Some(addr) = ctx.args.segaddr(name) {
+            Some(addr)
+        } else if ctx.args.follows_pinned_segment(name) {
+            Some(align_to(prev_end, segment_start_align(ctx, i)))
+        } else {
+            None
+        };
+
+        if let Some(addr) = fixed {
+            if !reserve && Some(name) != header {
+                used.extend_from_slice(pins);
+                reserve = true;
+            }
+            fileoff = layout_segment(ctx, i, fileoff, addr);
+            prev_end = addr + segment_span(ctx, &ctx.segments[i]);
+            let span = addr..prev_end;
+            if addr < floating_end && floor < prev_end && !pins.contains(&span) {
+                pins.push(span.clone());
+            }
             used.push(span);
+            continue;
         }
-    }
 
-    for (i, addr) in addrs.into_iter().enumerate() {
-        if !in_place[i] {
-            move_segment(ctx, i, addr.unwrap());
+        let (end, span) = layout_in_gap(ctx, i, fileoff, floor, &used);
+        if reserve {
+            floating_end = floating_end.max(span.end);
         }
+        fileoff = end;
+        prev_end = span.end;
+        used.push(span);
     }
+    fileoff
 }
 
-/// Where `size` bytes go at the lowest address where they run into none
-/// of the `used` ranges: `base` itself or the end of a used range above
-/// `floor`, rounded up to `align`. Returns the span from that address
-/// before rounding to the end, which the rounding's padding is part of.
-/// An empty segment is a point no other segment may straddle, and still
-/// needs an address no segment covers.
-fn lowest_free_span(
-    base: u64,
+/// Try the first free address. If the segment doesn't fit in the gap,
+/// lay it out at the next one large enough.
+fn layout_in_gap<E: Target>(
+    ctx: &mut Context<E>,
+    i: usize,
+    fileoff: u64,
     floor: u64,
-    size: u64,
-    align: u64,
     used: &[Range<u64>],
-) -> Range<u64> {
-    let is_free = |span: &Range<u64>| {
-        used.iter().all(|r| r.end <= span.start || span.end.max(span.start + 1) <= r.start)
-    };
-    std::iter::once(base)
-        .chain(used.iter().map(|r| r.end).filter(|&end| end > floor))
-        .map(|start| start..align_to(start, align) + size)
-        .filter(is_free)
-        .min_by_key(|span| span.start)
-        .unwrap()
-}
-
-/// Moves a laid-out segment to `addr`.
-fn move_segment<E: Target>(ctx: &mut Context<E>, seg_idx: usize, addr: u64) {
-    let delta = addr.wrapping_sub(ctx.segments[seg_idx].cmd.vmaddr.get());
-    ctx.segments[seg_idx].cmd.vmaddr.set(addr);
-    for i in 0..ctx.segments[seg_idx].chunks.len() {
-        let id = ctx.segments[seg_idx].chunks[i];
-        let hdr = ctx.chunk_header_mut(id);
-        hdr.addr = hdr.addr.wrapping_add(delta);
+) -> (u64, Range<u64>) {
+    let align = segment_start_align(ctx, i);
+    let mut start =
+        used.iter().map(|r| r.end).filter(|&end| end > floor).fold(image_base(ctx), u64::min);
+    loop {
+        // The gap starts before the alignment padding. Even an empty
+        // segment needs an address outside the occupied ranges.
+        let next = used.iter().filter(|r| r.end > start).min_by_key(|r| r.start);
+        let addr = align_to(start, align);
+        if next.is_none_or(|r| start < r.start && addr <= r.start) {
+            let end = layout_segment(ctx, i, fileoff, addr);
+            let limit = addr + segment_span(ctx, &ctx.segments[i]);
+            if next.is_none_or(|r| limit <= r.start) {
+                return (end, start..limit);
+            }
+        }
+        start = next.unwrap().end;
     }
 }
 
@@ -5401,8 +5286,9 @@ fn check_segments<E: Target>(ctx: &Context<E>) {
 /// where it was linked to the lowest address from the image base where
 /// it fits, as any other segment would - which, with no segment pinned,
 /// is above them too (a gap a segment's alignment left is no room).
-fn place_linkedit<E: Target>(ctx: &mut Context<E>) {
+fn layout_linkedit<E: Target>(ctx: &mut Context<E>, fileoff: u64) -> u64 {
     let linkedit = ctx.segments.len() - 1;
+    debug_assert_eq!(ctx.segments[linkedit].name, b"__LINKEDIT");
     let others = &ctx.segments[..linkedit];
     let addr = if let Some(addr) = ctx.args.segaddr(b"__LINKEDIT") {
         addr
@@ -5413,11 +5299,9 @@ fn place_linkedit<E: Target>(ctx: &mut Context<E>) {
             .iter()
             .map(|seg| seg.cmd.vmaddr.get()..seg.cmd.vmaddr.get() + segment_span(ctx, seg))
             .collect();
-        let size = ctx.segments[linkedit].cmd.vmsize;
-        let base = image_base(ctx);
-        lowest_free_span(base, base, size.get(), ctx.args.segment_align, &used).start
+        return layout_in_gap(ctx, linkedit, fileoff, image_base(ctx), &used).0;
     };
-    move_segment(ctx, linkedit, addr);
+    layout_segment(ctx, linkedit, fileoff, addr)
 }
 
 /// Builds the __LINKEDIT tables, once every other address is final
@@ -5545,7 +5429,7 @@ enum Fixups {
 /// every pointer suits them (see build_chained_fixups), else as the
 /// classic dyld opcodes.
 fn build_fixups<E: Target>(ctx: &Context<E>) -> Fixups {
-    if ctx.use_chained_fixups() {
+    if ctx.uses_chained_fixups() {
         let _t = ctx.timer("chained_fixups");
         if let Some(chained) = chunks::chained_fixups::build_chained_fixups(ctx) {
             return Fixups::Chained(chained);

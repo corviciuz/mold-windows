@@ -187,12 +187,6 @@ impl InputSection {
         self.output_section.store(addr.section, Relaxed);
     }
 
-    pub fn clear_addr(&self) {
-        if !self.icf_removed.load(Relaxed) {
-            self.output_section.store(0, Relaxed);
-        }
-    }
-
     pub fn is_live(&self) -> bool {
         self.live.load(Relaxed)
     }
@@ -205,18 +199,16 @@ impl InputSection {
         self.leader.is_global().then_some(self.leader)
     }
 
-    pub fn is_metadata(&self) -> bool {
+    fn is_dwarf(&self) -> bool {
+        self.name.starts_with(b".debug_")
+    }
+
+    fn is_linker_only(&self) -> bool {
         // All .debug$ subsections belong to CodeView, including those
-        // the PDB writer doesn't consume. For example, clang can supply
-        // a .debug$H hash for every type in .debug$T. Copying the hashes
-        // into the image can add megabytes to a single DLL.
-        //
-        // We don't emit DWARF. Its relocations into the program must
-        // not keep otherwise unreachable code alive.
+        // the PDB writer doesn't consume.
         self.flags & (IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_LNK_INFO) != 0
             || self.name == b".debug"
             || self.name.starts_with(b".debug$")
-            || self.name.starts_with(b".debug_")
             || matches!(
                 self.name,
                 b".drectve"
@@ -231,29 +223,35 @@ impl InputSection {
             )
     }
 
-    pub fn is_dwarf(&self) -> bool {
-        self.name.starts_with(b".debug_")
+    // MinGW can copy DWARF to the image, but its relocations must
+    // never keep code alive or cause imports.
+    pub fn is_metadata(&self) -> bool {
+        self.is_linker_only() || self.is_dwarf()
     }
 
-    pub fn is_output(&self) -> bool {
-        !self.is_metadata() && self.is_live() && !self.icf_removed.load(Relaxed)
+    fn is_output_candidate(&self) -> bool {
+        self.is_live() && !self.icf_removed.load(Relaxed) && !self.is_linker_only()
     }
 
-    pub fn is_output_or_dwarf(&self, include_dwarf: bool) -> bool {
-        self.is_output() || (include_dwarf && self.is_dwarf() && self.is_live())
+    pub fn is_live_code_or_data(&self) -> bool {
+        self.is_output_candidate() && !self.is_dwarf()
+    }
+
+    pub fn is_output(&self, args: &Args) -> bool {
+        self.is_output_candidate() && (!self.is_dwarf() || (args.dwarf && self.size != 0))
     }
 
     // The PE writer owns a disjoint part of the output buffer for this
     // section. Apply relocations immediately after copying its contents.
-    pub fn write_to<E: Target>(&self, ctx: &Context<E>, id: SectionId, buf: &mut [u8]) {
-        let data = self.data(&ctx.files[id.file.index()]);
+    pub fn write_to<E: Target>(&self, ctx: &Context<E>, file: FileId, buf: &mut [u8]) {
+        let data = self.data(&ctx.files[file.index()]);
         if !data.is_empty() {
             buf.copy_from_slice(data);
         }
-        self.apply_relocations(ctx, id.file, id.index, buf);
+        self.apply_relocations(ctx, file, buf);
     }
 
-    fn apply_relocations<E: Target>(&self, ctx: &Context<E>, file: FileId, sec_idx: u32, buf: &mut [u8]) {
+    fn apply_relocations<E: Target>(&self, ctx: &Context<E>, file: FileId, buf: &mut [u8]) {
         let base = self.assigned_addr().unwrap_or_default();
         for rel in self.relocs(&ctx.files[file.index()]) {
             if rel.ty.get() == 0 {
@@ -266,7 +264,7 @@ impl InputSection {
                     "relocation offset out of bounds",
                 );
             };
-            self.apply_relocation(ctx, file, sec_idx, base, rel, dest);
+            self.apply_relocation(ctx, file, base, rel, dest);
         }
     }
 
@@ -274,19 +272,13 @@ impl InputSection {
         &self,
         ctx: &Context<E>,
         file: FileId,
-        sec_idx: u32,
         base: Address,
         rel: &Reloc,
         dest: &mut [u8],
     ) {
         let fail = |msg| -> ! { self.bad_relocation(&ctx.files[file.index()], rel, msg) };
         let sym = rel.symbol.get();
-        let target = if let Some(&thunk_rva) = (E::RANGE_THUNK_SIZE > 0)
-            .then(|| ctx.range_thunk_map.get(&(SectionId { file, index: sec_idx }, rel.offset.get())))
-            .flatten()
-        {
-            Some(Address { rva: thunk_rva, section: base.section, offset: 0 })
-        } else if rel.ty.get() == E::SECTION_RELOCATION {
+        let target = if rel.ty.get() == E::SECTION_RELOCATION {
             ctx.symbol_section(file, sym).map(|section| Address { section, ..Address::default() })
         } else {
             ctx.address(file, sym)
@@ -294,19 +286,16 @@ impl InputSection {
         let target = match target {
             Some(a) => a,
             // A shared CodeView record may refer to a discarded section.
-            // Leave its segment unchanged so the PDB writer can drop it.
-            None if self.name == b".debug$S" => return,
-            None if self.name.starts_with(b".debug_") => Address::absolute(0),
-            None if ctx.args.force_unresolved
-                && ctx.files[file.index()].symbols.get(sym as usize).is_some_and(|s| {
-                    s.is_global() && ctx.symbols[ctx.canonical(*s)].origin == Origin::Undefined
-                }) =>
+            // Leave its segment or RVA zero so the PDB writer can drop it.
+            None if matches!(self.name, b".debug$S" | b".debug$F") => return,
+            // GCC leaves jump tables in .rdata with local references
+            // into discarded COMDAT functions. GNU ld clears the fields,
+            // including the addends, which are specific to the lost copy.
+            // DWARF may also describe functions removed by GC.
+            None if self.is_dwarf()
+                || ctx.args.mingw && ctx.files[file.index()].is_discarded_local(sym) =>
             {
-                if let Some(width) = E::reloc_width(rel.ty.get())
-                    && dest.len() >= width
-                {
-                    dest[..width].fill(0);
-                }
+                E::relocation_field(dest, rel.ty.get()).unwrap_or_else(|msg| fail(msg)).fill(0);
                 return;
             }
             None => fail("relocation to a discarded section"),
@@ -591,6 +580,15 @@ impl InputFile {
         })
     }
 
+    fn is_discarded_local(&self, raw: u32) -> bool {
+        if self.symbols[raw as usize] != SymbolId::LOCAL {
+            return false;
+        }
+        let sym = self.object().unwrap().symbols.get(raw as usize).unwrap();
+        let n = sym.section_number();
+        n > 0 && self.section_map.get(n as u32 - 1).is_none()
+    }
+
     /// Resolve the symbol as a file-local definition, for static symbols
     /// and for weak external fallbacks pointing at a static symbol.
     #[inline]
@@ -616,6 +614,25 @@ mod tests {
     use super::*;
     use crate::arch::X86_64;
     use crate::input_files::Input;
+
+    #[test]
+    fn dwarf_output() {
+        let args = Args { dwarf: true, ..Args::default() };
+        let sec = InputSection::new(b".debug_info", 8, 1, 0);
+        assert!(!sec.is_output(&args));
+
+        sec.live.store(true, Relaxed);
+        assert!(sec.is_metadata());
+        assert!(!sec.is_live_code_or_data());
+        assert!(sec.is_output(&args));
+        assert!(!sec.is_output(&Args::default()));
+
+        for (size, flags) in [(0, 0), (8, IMAGE_SCN_LNK_REMOVE), (8, IMAGE_SCN_LNK_INFO)] {
+            let sec = InputSection::new(b".debug_info", size, 1, flags);
+            sec.live.store(true, Relaxed);
+            assert!(!sec.is_output(&args));
+        }
+    }
 
     #[test]
     fn section_ranges() {

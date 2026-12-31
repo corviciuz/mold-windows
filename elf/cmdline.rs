@@ -244,8 +244,8 @@ Options:
     -z notext
     -z textoff
 
-mold: supported targets: elf32-i386 elf64-x86-64 elf32-littlearm elf64-littleaarch64 elf64-bigaarch64 elf32-littleriscv elf32-bigriscv elf64-littleriscv elf64-bigriscv elf32-powerpc elf64-powerpc elf64-powerpc elf64-powerpcle elf64-s390 elf64-sparc elf32-m68k elf32-sh-linux elf64-loongarch elf32-loongarch
-mold: supported emulations: elf_i386 elf_x86_64 armelf_linux_eabi aarch64elf aarch64linux aarch64elfb aarch64linuxb elf32lriscv elf32briscv elf64lriscv elf64briscv elf32ppc elf32ppclinux elf64ppc elf64lppc elf64_s390 elf64_sparc m68kelf shlelf_linux shelf_linux elf64loongarch elf32loongarch";
+mold: supported targets: elf32-i386 elf64-x86-64 elf32-littlearm elf64-littleaarch64 elf64-bigaarch64 elf32-littleriscv elf32-bigriscv elf64-littleriscv elf64-bigriscv elf32-powerpc elf64-powerpc elf64-powerpc elf64-powerpcle elf64-s390 elf64-sparc elf32-m68k elf32-tradbigmips elf32-tradlittlemips elf64-tradbigmips elf64-tradlittlemips elf32-sh-linux elf64-loongarch elf32-loongarch
+mold: supported emulations: elf_i386 elf_x86_64 armelf_linux_eabi aarch64elf aarch64linux aarch64elfb aarch64linuxb elf32lriscv elf32briscv elf64lriscv elf64briscv elf32ppc elf32ppclinux elf64ppc elf64lppc ppc64v2be elf64_s390 elf64_sparc m68kelf elf32btsmip elf32ltsmip elf64btsmip elf64ltsmip shlelf_linux shelf_linux elf64loongarch elf32loongarch";
 
 pub static VERSION: LazyLock<String> = LazyLock::new(|| {
     let version = env!("CARGO_PKG_VERSION");
@@ -530,6 +530,7 @@ pub struct Args {
     pub z_initfirst: bool,
     pub z_interpose: bool,
     pub z_keep_text_section_prefix: bool,
+    pub z_mark_plt: bool,
     pub z_nodefaultlib: bool,
     pub z_now: bool,
     pub z_origin: bool,
@@ -679,6 +680,7 @@ impl Default for Args {
             z_initfirst: false,
             z_interpose: false,
             z_keep_text_section_prefix: false,
+            z_mark_plt: false,
             z_nodefaultlib: false,
             z_now: false,
             z_origin: false,
@@ -1188,6 +1190,10 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
     // GNU ld does, we don't warn about one unless we are told to.
     a.warn_rwx_segments = target.family != Family::Sparc64;
 
+    if target.family == Family::Mips {
+        a.entry = b"__start".to_vec();
+    }
+
     let mut cursor = ArgCursor { args: raw_cmdline, index: 1 };
     let mut arg = "";
     let mut raw_arg = OsStr::new("");
@@ -1242,6 +1248,7 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
         }
 
         if cursor.read_flag("help") {
+            out!("mold ELF linker\n");
             out!("Usage: {} [options] file...\n{}", raw_cmdline[0].to_string_lossy(), HELP);
             std::process::exit(0);
         }
@@ -1262,8 +1269,9 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             out!(
                 "{}\n  Supported emulations:\n   elf_x86_64\n   elf_i386\n   aarch64elf\n   \
                  aarch64linux\n   aarch64elfb\n   aarch64linuxb\n   armelf_linux_eabi\n   elf64lriscv\n   \
-                 elf64briscv\n   elf32lriscv\n   elf32briscv\n   elf32ppc\n   elf64ppc\n   elf64lppc\n   \
-                 elf64_s390\n   elf64_sparc\n   m68kelf\n   shlelf_linux\n   shelf_linux\n   \
+                 elf64briscv\n   elf32lriscv\n   elf32briscv\n   elf32ppc\n   elf64ppc\n   elf64lppc\n   ppc64v2be\n   \
+                 elf64_s390\n   elf64_sparc\n   m68kelf\n   elf32btsmip\n   elf32ltsmip\n   \
+                 elf64btsmip\n   elf64ltsmip\n   shlelf_linux\n   shelf_linux\n   \
                  elf64loongarch\n   elf32loongarch",
                 *VERSION
             );
@@ -1703,6 +1711,12 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             a.z_rewrite_endbr = true;
         } else if cursor.read_z_flag("norewrite-endbr") {
             a.z_rewrite_endbr = false;
+        } else if let Some(value) = cursor.read_z_switch("mark-plt", "nomark-plt") {
+            // GNU ld's wording, which glibc's configure looks for
+            if value && target.family != Family::X86_64 {
+                warn!("-z mark-plt ignored");
+            }
+            a.z_mark_plt = value && target.family == Family::X86_64;
         } else if let Some(value) = cursor.read_switch("nmagic", "no-nmagic") {
             a.nmagic = value;
         } else if cursor.read_flag("n") {
@@ -1864,6 +1878,8 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             || cursor.read_flag("no-error-execstack")
             || cursor.read_flag("long-plt")
             || cursor.read_flag("secure-plt")
+            || cursor.read_flag("no-tls-optimize")
+            || cursor.read_flag("no-tls-get-addr-optimize")
             || read_arg!("rpath-link", true)
             || cursor.read_z_flag("combreloc")
             || cursor.read_z_flag("nocombreloc")
@@ -1872,6 +1888,30 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             || read_arg!("max-cache-size", true)
         {
             // Ignored for compatibility.
+        } else if matches!(
+            cursor.text(),
+            "-mips1"
+                | "-mips2"
+                | "-mips3"
+                | "-mips4"
+                | "-mips5"
+                | "-mips32"
+                | "-mips32r2"
+                | "-mips32r3"
+                | "-mips32r5"
+                | "-mips32r6"
+                | "-mips64"
+                | "-mips64r2"
+                | "-mips64r3"
+                | "-mips64r5"
+                | "-mips64r6"
+        ) {
+            // GCC passes the ISA level. Infer it from the input files.
+            cursor.index += 1;
+        } else if read_arg!("G") {
+            if arg != "0" {
+                fatal!("MIPS small data is not supported, use -G0");
+            }
         } else if read_arg!("m") {
             match emulation_to_target(arg) {
                 Some(name) => a.emulation = name,
@@ -2018,6 +2058,16 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
         });
     }
 
+    // The MIPS loader finds the global GOT entries by their positions
+    // in .dynsym. This ordering is incompatible with the GNU hash table.
+    // Bind eagerly so that calls through secondary GOTs work the same
+    // way as calls through the primary GOT.
+    if target.family == Family::Mips {
+        a.hash_style_sysv |= a.hash_style_gnu;
+        a.hash_style_gnu = false;
+        a.z_now = true;
+    }
+
     // --section-order implies `-z separate-loadable-segments`
     a.z_separate_code = z_separate_code.unwrap_or(if a.section_order.is_empty() {
         SeparateCodeKind::NoSeparateCode
@@ -2107,13 +2157,8 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
         a.detach = false;
     }
 
-    // Mark GC root symbols
+    // Keep the entry point alive.
     a.undefined.push(a.entry.clone());
-    for (_, value) in &a.defsyms {
-        if let DefsymValue::Symbol(sym) = value {
-            a.undefined.push(sym.clone());
-        }
-    }
 
     // --oformat=binary implies --strip-all because without a section
     // header, there's no way to identify the location of a symbol

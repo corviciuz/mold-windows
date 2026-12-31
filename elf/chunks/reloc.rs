@@ -73,24 +73,36 @@ pub fn output_symidx_addend<E: Target>(
             ctx.output_section(target.output_section?).hdr.shndx,
             addend() + target.offset() as i64 + sym.value as i64,
         ))
-    } else {
+    } else if sym.is_in_symtab(ctx) {
         Some((sym.output_sym_idx(ctx), addend()))
+    } else {
+        None
     }
 }
 
 // Translates an input relocation's symbol reference into the {r_sym, addend}
 // pair that is valid in the output file. The returned r_sym is either an output
 // section index (for section-relative relocs) or an output symbol table index.
+// Pass the rest of the relocation table so that MIPS O32 can find the LO16
+// needed to recompute a HI16 when the section offset changes.
 fn symidx_addend<'a, E: Target>(
     ctx: &'a Context<E>,
     isec: &InputSection<E>,
-    rel: &ElfRel<E>,
+    rels: &[ElfRel<E>],
     cache: &mut FragmentLookup<'a>,
 ) -> (u32, i64) {
+    let rel = &rels[0];
+    let addend = || {
+        if E::IS_MIPS {
+            crate::arch::mips::output_addend(ctx, isec, rels)
+        } else {
+            isec.rel_addend(rel)
+        }
+    };
     // A relocation without a symbol keeps its addend. For example,
     // R_RISCV_ALIGN's addend is the size of its NOP padding.
     if rel.r_sym() == 0 {
-        return (0, isec.rel_addend(rel));
+        return (0, addend());
     }
 
     let file = &ctx.objs[isec.file.index()];
@@ -103,23 +115,27 @@ fn symidx_addend<'a, E: Target>(
         return (msec.hdr.shndx, msec.fragments.get(frag.entry).offset() as i64 + addend);
     }
 
-    if sym.st_type() == STT_SECTION {
-        if let OriginValue::Fragment(frag) = sym.origin() {
-            let msec = &ctx.merged_sections[frag.section.index()];
-            return (
-                msec.hdr.shndx,
-                msec.fragments.get(frag.entry).offset() as i64
-                    + sym.value as i64
-                    + isec.rel_addend(rel),
-            );
-        }
-    } else if !sym.is_in_symtab(ctx)
-        && !sym.input_section_ref(ctx).is_some_and(|isec| isec.is_icf_removed())
+    if sym.st_type() == STT_SECTION
+        && let OriginValue::Fragment(frag) = sym.origin()
     {
-        return (0, 0);
+        let msec = &ctx.merged_sections[frag.section.index()];
+        return (
+            msec.hdr.shndx,
+            msec.fragments.get(frag.entry).offset() as i64 + sym.value as i64 + addend(),
+        );
     }
-    // A dead debug section can refer to a COMDAT-eliminated section.
-    output_symidx_addend(ctx, sym, || isec.rel_addend(rel)).unwrap_or((0, 0))
+
+    // A discarded local has no symbol in the output. Preserve its
+    // tombstone as the addend of a relocation against the null symbol.
+    output_symidx_addend(ctx, sym, addend).unwrap_or_else(|| {
+        if !isec.is_alloc()
+            && E::is_absrel(rel)
+            && let Some(value) = isec.tombstone_with_file(ctx, file, sym, None)
+        {
+            return (0, value as i64);
+        }
+        (0, 0)
+    })
 }
 
 /// Writes the relocations. With `-r` on a REL target, the addends are
@@ -139,8 +155,9 @@ pub fn copy_buf<E: Target>(
         let file = &ctx.objs[isec.file.index()];
         let base = sec.offsets[mi] as usize;
         let mut cache = FragmentLookup::default();
-        for (j, rel) in isec.rels(file).iter().enumerate() {
-            let (symidx, addend) = symidx_addend(ctx, isec, rel, &mut cache);
+        let rels = isec.rels(file);
+        for (j, rel) in rels.iter().enumerate() {
+            let (symidx, addend) = symidx_addend(ctx, isec, &rels[j..], &mut cache);
             let mut r_offset = osec.hdr.shdr.sh_addr.get() + isec.offset() + rel.r_offset();
             if E::IS_RISCV || E::IS_LOONGARCH {
                 // On RISC-V and LoongArch, relaxation may have deleted instructions,

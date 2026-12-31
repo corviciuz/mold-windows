@@ -1,6 +1,7 @@
 //! Input file classification.
 
 use mold_common::archive_file;
+use mold_common::bytes::cstr_at;
 use mold_common::mapped_file::MappedFile;
 
 use crate::arch::{self, Target};
@@ -25,48 +26,26 @@ fn is_text_file(data: &[u8]) -> bool {
     data.len() >= 4 && data[..4].iter().all(|&c| is_text(c))
 }
 
-/// Whether an ELF relocatable object is really an LTO object.
-fn is_lto_obj<E: Target>(data: &[u8], has_gcc_plugin: bool, llvm_fat: bool) -> bool {
-    let Some(ehdr) = data.get(..size_of::<ElfEhdr<E>>()).map(record_from_bytes::<ElfEhdr<E>>)
-    else {
-        return false;
-    };
-    let Ok(shoff) = usize::try_from(ehdr.e_shoff.get()) else {
-        return false;
-    };
+// Return the section headers and the index of the section name table.
+fn section_headers<E: Target>(data: &[u8]) -> Option<(&[ElfShdr<E>], usize)> {
+    let ehdr = record_from_bytes::<ElfEhdr<E>>(data.get(..size_of::<ElfEhdr<E>>())?);
+    let shoff = usize::try_from(ehdr.e_shoff.get()).ok()?;
     if shoff == 0 {
-        return false;
+        return None;
     }
-    let shdr_size = size_of::<ElfShdr<E>>();
-    let Some(first_end) = shoff.checked_add(shdr_size) else {
-        return false;
-    };
-    let Some(first_bytes) = data.get(shoff..first_end) else {
-        return false;
-    };
-    let first = record_from_bytes::<ElfShdr<E>>(first_bytes);
+    let size = size_of::<ElfShdr<E>>();
+    let table = data.get(shoff..)?;
+    let first = record_from_bytes::<ElfShdr<E>>(table.get(..size)?);
 
     // e_shnum is a 16-bit field. If an object file contains more than 65279
     // sections, e_shnum is zero and the actual number is stored in the first
     // section header's sh_size field.
     let num_sections = if ehdr.e_shnum.get() == 0 {
-        let Ok(num_sections) = usize::try_from(first.sh_size.get()) else {
-            return false;
-        };
-        num_sections
+        usize::try_from(first.sh_size.get()).ok()?
     } else {
         ehdr.e_shnum.get() as usize
     };
-    let Some(shdr_bytes_size) = num_sections.checked_mul(shdr_size) else {
-        return false;
-    };
-    let Some(shdr_end) = shoff.checked_add(shdr_bytes_size) else {
-        return false;
-    };
-    let Some(shdr_bytes) = data.get(shoff..shdr_end) else {
-        return false;
-    };
-    let shdrs = records_from_bytes::<ElfShdr<E>>(shdr_bytes);
+    let shdrs = records_from_bytes::<ElfShdr<E>>(table.get(..num_sections.checked_mul(size)?)?);
 
     // e_shstrndx is a 16-bit field. If .shstrtab's section index is too large,
     // the actual index is stored in the first section header's sh_link field.
@@ -75,8 +54,28 @@ fn is_lto_obj<E: Target>(data: &[u8], has_gcc_plugin: bool, llvm_fat: bool) -> b
     } else {
         ehdr.e_shstrndx.get() as usize
     };
-    let shstrtab_offset = if has_gcc_plugin || llvm_fat {
-        shdrs.get(shstrtab_idx).map(|shdr| shdr.sh_offset.get() as usize)
+    Some((shdrs, shstrtab_idx))
+}
+
+fn contents<'a, E: Target>(data: &'a [u8], shdr: &ElfShdr<E>) -> Option<&'a [u8]> {
+    let off = usize::try_from(shdr.sh_offset.get()).ok()?;
+    let size = usize::try_from(shdr.sh_size.get()).ok()?;
+    data.get(off..)?.get(..size)
+}
+
+fn symbols<'a, E: Target>(data: &'a [u8], shdr: &ElfShdr<E>) -> Option<&'a [ElfSym<E>]> {
+    let bytes = contents(data, shdr)?;
+    if !bytes.len().is_multiple_of(size_of::<ElfSym<E>>()) {
+        return None;
+    }
+    Some(records_from_bytes::<ElfSym<E>>(bytes))
+}
+
+/// Whether an ELF relocatable object is really an LTO object.
+fn is_lto_obj<E: Target>(data: &[u8], has_gcc_plugin: bool, llvm_fat: bool) -> bool {
+    let Some((shdrs, idx)) = section_headers::<E>(data) else { return false };
+    let shstrtab = if has_gcc_plugin || llvm_fat {
+        shdrs.get(idx).and_then(|s| contents(data, s))
     } else {
         None
     };
@@ -90,8 +89,8 @@ fn is_lto_obj<E: Target>(data: &[u8], has_gcc_plugin: bool, llvm_fat: bool) -> b
         //
         // LLVM FAT LTO objects are the same kind of file. Their bitcode is
         // in a `.llvm.lto` section.
-        if let Some(offset) = shstrtab_offset {
-            let name = mold_common::bytes::cstr_at(data, offset + shdr.sh_name.get() as usize);
+        if let Some(names) = shstrtab {
+            let name = cstr_at(names, shdr.sh_name.get() as usize);
             if has_gcc_plugin && name.starts_with(b".gnu.lto_.symtab.") {
                 return true;
             }
@@ -107,29 +106,16 @@ fn is_lto_obj<E: Target>(data: &[u8], has_gcc_plugin: bool, llvm_fat: bool) -> b
         // A GCC non-FAT LTO object contains only section symbols followed by
         // a common symbol whose name is `__gnu_lto_slim` (or `__gnu_lto_v1`
         // for older GCC releases).
-        let off = shdr.sh_offset.get() as usize;
-        let Some(bytes) = data.get(off..off + shdr.sh_size.get() as usize) else {
-            return false;
-        };
-        if !bytes.len().is_multiple_of(size_of::<ElfSym<E>>()) {
-            return false;
-        }
-        let syms = records_from_bytes::<ElfSym<E>>(bytes).iter();
+        let Some(syms) = symbols(data, shdr) else { return false };
         let skip = |ty: u32| ty == STT_NOTYPE || ty == STT_FILE || ty == STT_SECTION;
 
-        if let Some(sym) = syms.skip(1).find(|s| !skip(s.st_type()))
+        if let Some(sym) = syms.iter().skip(1).find(|s| !skip(s.st_type()))
             && sym.st_shndx() == SHN_COMMON
+            && let Some(strtab) = shdrs.get(shdr.sh_link.get() as usize)
+            && let Some(names) = contents(data, strtab)
+            && cstr_at(names, sym.st_name() as usize).starts_with(b"__gnu_lto_")
         {
-            let Some(strtab) = shdrs.get(shdr.sh_link.get() as usize) else {
-                return false;
-            };
-            let name = mold_common::bytes::cstr_at(
-                data,
-                strtab.sh_offset.get() as usize + sym.st_name() as usize,
-            );
-            if name.starts_with(b"__gnu_lto_") {
-                return true;
-            }
+            return true;
         }
         break;
     }
@@ -194,6 +180,29 @@ pub fn get_file_type(args: &Args, mf: &MappedFile) -> FileType {
     FileType::Unknown
 }
 
+// Big-endian PPC64 files with no ABI specified in e_flags may have
+// function descriptors (ELFv1) or local entry points (ELFv2). Assembly
+// files with neither can be used with either ABI.
+fn infer_ppc64_abi(data: &[u8]) -> &'static str {
+    let Some((shdrs, idx)) = section_headers::<arch::Ppc64V1>(data) else { return "ppc64be" };
+    if let Some(names) = shdrs.get(idx).and_then(|s| contents(data, s))
+        && shdrs
+            .iter()
+            .any(|s| s.sh_size.get() != 0 && cstr_at(names, s.sh_name.get() as usize) == b".opd")
+    {
+        return "ppc64v1be";
+    }
+    for shdr in shdrs {
+        if matches!(shdr.sh_type.get(), SHT_SYMTAB | SHT_DYNSYM)
+            && let Some(syms) = symbols(data, shdr)
+            && syms.iter().any(|sym| sym.ppc64_local_entry() != 0)
+        {
+            return "ppc64v2be";
+        }
+    }
+    "ppc64be"
+}
+
 /// Returns the target name of an ELF file, or `None` if its machine type
 /// is not one we recognize.
 pub fn get_elf_target(data: &[u8]) -> Option<&'static str> {
@@ -213,58 +222,61 @@ pub fn get_elf_target(data: &[u8]) -> Option<&'static str> {
     let e_machine = read_u16(18) as u32;
     // e_flags follows the three word-sized fields after e_version.
     let e_flags = read_u32(if is_64 { 48 } else { 36 });
+    let ppc64_abi = e_flags & EF_PPC64_ABI;
+    let mips_abi2 = e_flags & EF_MIPS_ABI2 != 0;
 
-    let name = match e_machine {
-        EM_386 => "i386",
-        EM_X86_64 => "x86_64",
-        EM_ARM if is_le => "arm32",
-        EM_ARM => "arm32be",
-        EM_AARCH64 if is_le => "arm64",
-        EM_AARCH64 => "arm64be",
-        EM_RISCV => match (is_le, is_64) {
-            (true, true) => "riscv64",
-            (true, false) => "riscv32",
-            (false, true) => "riscv64be",
-            (false, false) => "riscv32be",
-        },
-        EM_PPC => "ppc32",
-        EM_PPC64 => {
-            // ELFv1 is big-endian and ELFv2 is little-endian by convention, but
-            // the correspondence is not a rule; musl for example uses ELFv2 on
-            // big-endian too. We support only the usual combinations, so treat
-            // the others as unrecognizable rather than silently linking them
-            // against the wrong ABI.
-            let abi = e_flags & EF_PPC64_ABI;
-            if !is_le && (abi == 0 || abi == 1) {
-                "ppc64v1"
-            } else if is_le && (abi == 0 || abi == 2) {
-                "ppc64v2"
-            } else {
-                return None;
-            }
-        }
-        EM_S390X => "s390x",
-        EM_SPARC64 => "sparc64",
-        EM_68K => "m68k",
-        EM_SH if is_le => "sh4",
-        EM_SH => "sh4be",
-        EM_LOONGARCH if is_64 => "loongarch64",
-        EM_LOONGARCH => "loongarch32",
+    Some(match (e_machine, is_le, is_64) {
+        (EM_386, _, _) => "i386",
+        (EM_X86_64, _, _) => "x86_64",
+        (EM_ARM, true, _) => "arm32",
+        (EM_ARM, false, _) => "arm32be",
+        (EM_AARCH64, true, _) => "arm64",
+        (EM_AARCH64, false, _) => "arm64be",
+        (EM_RISCV, true, true) => "riscv64",
+        (EM_RISCV, true, false) => "riscv32",
+        (EM_RISCV, false, true) => "riscv64be",
+        (EM_RISCV, false, false) => "riscv32be",
+        (EM_PPC, _, _) => "ppc32",
+        (EM_PPC64, true, _) if ppc64_abi == 0 || ppc64_abi == 2 => "ppc64v2le",
+        (EM_PPC64, false, _) if ppc64_abi == 0 => infer_ppc64_abi(data),
+        (EM_PPC64, false, _) if ppc64_abi == 1 => "ppc64v1be",
+        (EM_PPC64, false, _) if ppc64_abi == 2 => "ppc64v2be",
+        (EM_S390X, _, _) => "s390x",
+        (EM_SPARC64, _, _) => "sparc64",
+        (EM_68K, _, _) => "m68k",
+        (EM_MIPS, true, false) if mips_abi2 => "mipsn32el",
+        (EM_MIPS, false, false) if mips_abi2 => "mipsn32",
+        (EM_MIPS, true, true) => "mips64el",
+        (EM_MIPS, true, false) => "mipsel",
+        (EM_MIPS, false, true) => "mips64",
+        (EM_MIPS, false, false) => "mips",
+        (EM_SH, true, _) => "sh4",
+        (EM_SH, false, _) => "sh4be",
+        (EM_LOONGARCH, _, true) => "loongarch64",
+        (EM_LOONGARCH, _, false) => "loongarch32",
         _ => return None,
-    };
-    Some(name)
+    })
 }
 
-// Reads the beginning of a given file and returns its target name
-// (e.g. "x86_64" or "i386").
-pub fn get_machine_type(args: &Args, mf: &'static MappedFile) -> Option<&'static str> {
-    match get_file_type(args, mf) {
+pub fn get_machine_type(
+    args: &Args,
+    mf: &'static MappedFile,
+    ty: FileType,
+) -> Option<&'static str> {
+    match ty {
         FileType::ElfObj | FileType::ElfDso | FileType::ElfLtoObj => get_elf_target(mf.data()),
-        FileType::Ar | FileType::ThinAr => archive_file::read_archive_members(&args.chroot, mf)
-            .find(|child| {
-                matches!(get_file_type(args, child), FileType::ElfObj | FileType::ElfLtoObj)
-            })
-            .and_then(|child| get_elf_target(child.data())),
+        FileType::Ar | FileType::ThinAr => {
+            let mut target = None;
+            for child in archive_file::read_archive_members(&args.chroot, mf) {
+                if matches!(get_file_type(args, child), FileType::ElfObj | FileType::ElfLtoObj) {
+                    target = get_elf_target(child.data());
+                    if target != Some("ppc64be") {
+                        break;
+                    }
+                }
+            }
+            target
+        }
         _ => None,
     }
 }

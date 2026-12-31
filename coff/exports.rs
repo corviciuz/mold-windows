@@ -2,26 +2,27 @@
 //! Both are made from the same set of exports. NONAME suppresses an entry in
 //! the image's name table, while PRIVATE suppresses the import library member.
 
+use std::io::{self, BufWriter, Write};
+use std::mem::offset_of;
 use std::path::Path;
 
+use mold_common::archive_file::member_header;
 use mold_common::bytes::write_cstr;
 use mold_common::endian::{write_ul16, write_ul32};
 use mold_common::output_file::OutputFile;
 use rayon::prelude::*;
 
 use crate::arch::Target;
-use crate::archive::Index;
 use crate::chunks::ChunkId;
 use crate::cmdline::Export;
 use crate::coff::*;
 use crate::context::Context;
 
-const DIRECTORY_SIZE: usize = 40;
+const DIRECTORY_SIZE: usize = size_of::<ExportDirectory>();
 
 #[derive(Default)]
 pub struct Exports {
     dll: Vec<u8>,
-    machine: u16,
     timestamp: u32,
     entries: Vec<Export>,
     // Keep user-specified ordinals in Export for the import library.
@@ -34,15 +35,6 @@ pub struct Exports {
 
 impl Exports {
     pub fn new(dll_name: &[u8], exports: &[Export], timestamp: u32) -> Result<Self, String> {
-        Self::new_for_machine(dll_name, exports, timestamp, IMAGE_FILE_MACHINE_AMD64)
-    }
-
-    pub fn new_for_machine(
-        dll_name: &[u8],
-        exports: &[Export],
-        timestamp: u32,
-        machine: u16,
-    ) -> Result<Self, String> {
         let dll = dll_name.rsplit(|c| matches!(c, b'/' | b'\\')).next().unwrap().to_vec();
         if dll.is_empty() {
             return Err("invalid DLL name".into());
@@ -106,7 +98,7 @@ impl Exports {
             u32::try_from(DIRECTORY_SIZE + 4 * num_addresses + 6 * num_names + strings)
                 .map_err(|_| "export table is too large")?
         };
-        Ok(Self { dll, machine, timestamp, entries, ordinals, base, num_addresses, num_names, size })
+        Ok(Self { dll, timestamp, entries, ordinals, base, num_addresses, num_names, size })
     }
 
     pub fn size(&self) -> u32 {
@@ -120,19 +112,22 @@ impl Exports {
         let ordinals = names + self.num_names * 4;
         let mut strings = ordinals + self.num_names * 2;
 
-        // IMAGE_EXPORT_DIRECTORY and its three parallel tables. The ordinal
-        // table maps name indices to zero-based slots in the address table.
-        buf[..strings].fill(0);
-        write_ul32(&mut buf[4..], self.timestamp);
-        write_ul32(&mut buf[12..], rva + strings as u32);
-        write_ul32(&mut buf[16..], self.base.into());
-        write_ul32(&mut buf[20..], self.num_addresses as u32);
-        write_ul32(&mut buf[24..], self.num_names as u32);
-        write_ul32(&mut buf[28..], rva + addresses as u32);
-        // Some PE readers map these RVAs even when the arrays are empty.
-        write_ul32(&mut buf[32..], rva + names as u32);
-        write_ul32(&mut buf[36..], rva + ordinals as u32);
+        ExportDirectory {
+            timestamp: U32::new(self.timestamp),
+            name: U32::new(rva + strings as u32),
+            base: U32::new(self.base.into()),
+            num_addresses: U32::new(self.num_addresses as u32),
+            num_names: U32::new(self.num_names as u32),
+            addresses: U32::new(rva + addresses as u32),
+            // Some PE readers map these RVAs even when the arrays are empty.
+            names: U32::new(rva + names as u32),
+            ordinals: U32::new(rva + ordinals as u32),
+            ..Default::default()
+        }
+        .write(buf);
 
+        // Explicit ordinals can leave holes in the address table.
+        buf[addresses..names].fill(0);
         strings += write_cstr(&mut buf[strings..], &self.dll);
         let mut name_idx = 0;
         for (e, &ordinal) in self.entries.iter().zip(&self.ordinals) {
@@ -164,8 +159,66 @@ impl Exports {
         Ok(())
     }
 
-    pub fn write_implib(&self, path: &Path) -> Result<(), String> {
-        let (index, data) = self.import_library().finish()?;
+    // Use the same sorted, deduplicated exports and assigned ordinals
+    // as the PE directory, including PRIVATE and ordinal-only exports.
+    pub fn write_def<E: Target>(&self, ctx: &Context<E>, path: &Path) -> io::Result<()> {
+        fn name(out: &mut impl Write, s: &str) -> io::Result<()> {
+            if s.contains(['"', '\r', '\n']) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid name in .def file",
+                ));
+            }
+            if s.contains([' ', '\t', ';', '=', ','])
+                || matches!(
+                    s,
+                    "LIBRARY" | "NAME" | "EXPORTS" | "VERSION" | "STACKSIZE" | "HEAPSIZE"
+                )
+            {
+                write!(out, "\"{s}\"")
+            } else {
+                out.write_all(s.as_bytes())
+            }
+        }
+
+        let mut out = BufWriter::new(std::fs::File::create(path)?);
+        if let Some(module) = &ctx.args.module_name {
+            let kind = if ctx.args.dll { "LIBRARY" } else { "NAME" };
+            writeln!(out, "{kind} \"{module}\" BASE={:#x}", ctx.image_base)?;
+        }
+        if !self.entries.is_empty() {
+            writeln!(out, "EXPORTS")?;
+        }
+        for (e, ordinal) in self.entries.iter().zip(&self.ordinals) {
+            out.write_all(b"    ")?;
+            name(&mut out, &e.name)?;
+            let target = if E::MACHINE == IMAGE_FILE_MACHINE_I386 && e.forward_to.is_none() {
+                e.target.strip_prefix('_').unwrap_or(&e.target)
+            } else {
+                &e.target
+            };
+            if e.name != target {
+                out.write_all(b" = ")?;
+                name(&mut out, target)?;
+            }
+            write!(out, " @{ordinal}")?;
+            for (set, attr) in [
+                (e.noname, "NONAME"),
+                (e.constant, "CONSTANT"),
+                (e.data, "DATA"),
+                (e.private, "PRIVATE"),
+            ] {
+                if set {
+                    write!(out, " {attr}")?;
+                }
+            }
+            writeln!(out)?;
+        }
+        out.flush()
+    }
+
+    pub fn write_implib<E: Target>(&self, path: &Path) -> Result<(), String> {
+        let (index, data) = self.import_library::<E>().finish()?;
         let size = index.len() as u64 + data.len() as u64;
         let mut file = OutputFile::open(path, size, 0o666, false, true);
         let (head, body) = file.buf().split_at_mut(index.len());
@@ -175,61 +228,26 @@ impl Exports {
         Ok(())
     }
 
-    pub fn write_output_def(&self, path: &Path) -> std::io::Result<()> {
-        use std::io::Write;
-        let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
-        writeln!(out, "EXPORTS")?;
-        for (e, &ord) in self.entries.iter().zip(&self.ordinals) {
-            write!(out, "    {}", e.name)?;
-            if e.target != e.name {
-                write!(out, " = {}", e.target)?;
-            }
-            write!(out, " @{ord}")?;
-            if e.noname {
-                write!(out, " NONAME")?;
-            }
-            if e.data {
-                write!(out, " DATA")?;
-            }
-            if e.private {
-                write!(out, " PRIVATE")?;
-            }
-            writeln!(out)?;
-        }
-        out.flush()
-    }
-
-    fn import_library(&self) -> Archive<'_> {
-        let count = 3 + self.entries.iter().filter(|e| !e.private).count();
-        let mut lib = Archive {
-            dll: &self.dll,
-            machine: self.machine,
-            index: Index::new(false, count),
-            data: Vec::new(),
-        };
-        lib.add_descriptors();
+    fn import_library<E: Target>(&self) -> Archive<'_> {
+        let mut lib = Archive::new(&self.dll);
+        lib.add_descriptors::<E>();
 
         // A named import's hint is its index in the PE name table. PRIVATE
         // exports occupy a slot there even though they have no member here.
         let mut name_idx = 0;
         for e in &self.entries {
-            // On i386, undecorated C exports need a leading '_' in the import
-            // library so callers find `_fn` / `__imp__data`.
-            let i386_prefixed = (self.machine == IMAGE_FILE_MACHINE_I386
-                && e.import_symbol.is_none()
-                && !e.name.starts_with('_')
-                && !e.undecorate)
-                .then(|| format!("_{}", e.name));
             // An explicit ordinal requests import by ordinal even when
             // the DLL also exports the symbol by name.
             let (name_type, hint) = if let Some(ordinal) = e.ordinal {
                 (IMPORT_ORDINAL, ordinal)
             } else if e.undecorate {
                 (IMPORT_NAME_UNDECORATE, name_idx)
+            } else if E::MACHINE == IMAGE_FILE_MACHINE_I386
+                && e.import_symbol.as_deref().and_then(|s| s.strip_prefix('_')) == Some(&e.name)
+            {
+                (IMPORT_NAME_NOPREFIX, name_idx)
             } else if e.import_symbol.is_some() {
                 (IMPORT_NAME_EXPORTAS, name_idx)
-            } else if i386_prefixed.is_some() {
-                (IMPORT_NAME_NOPREFIX, name_idx)
             } else {
                 (IMPORT_NAME, name_idx)
             };
@@ -242,12 +260,7 @@ impl Exports {
 
             // EXPORTAS adds the name to look up in the DLL as a third
             // string when it differs from the one seen by the caller.
-            let name = e
-                .import_symbol
-                .as_deref()
-                .or(i386_prefixed.as_deref())
-                .unwrap_or(&e.name)
-                .as_bytes();
+            let name = e.import_symbol.as_deref().unwrap_or(&e.name).as_bytes();
             let (alias, nul) = if name_type == IMPORT_NAME_EXPORTAS {
                 (e.name.as_bytes(), b"\0".as_slice())
             } else {
@@ -262,16 +275,16 @@ impl Exports {
             };
             let header = ImportHeader {
                 sig2: U16::new(0xffff),
-                machine: U16::new(self.machine),
+                machine: U16::new(E::MACHINE),
                 size: U32::new((name.len() + self.dll.len() + 2 + alias.len() + nul.len()) as u32),
                 hint: U16::new(hint),
                 type_info: U16::new(name_type << 2 | ty),
                 ..Default::default()
             };
             lib.add(&[header.as_bytes(), name, b"\0", &self.dll, b"\0", alias, nul]);
-            lib.index.symbol(b"__imp_", name);
+            lib.symbol(b"__imp_", name);
             if ty != IMPORT_DATA {
-                lib.index.symbol(b"", name);
+                lib.symbol(b"", name);
             }
         }
         lib
@@ -279,17 +292,35 @@ impl Exports {
 }
 
 // All import library members have the same name.
+#[derive(Default)]
 struct Archive<'a> {
     dll: &'a [u8],
-    machine: u16,
-    index: Index<'a>,
+    name: Vec<u8>,
     data: Vec<u8>,
+    offsets: Vec<usize>,
+    // Pack the names of all symbols into the first index's string table.
+    // sym_members[i] is the member defining the i-th symbol there.
+    sym_members: Vec<usize>,
+    strings: Vec<u8>,
 }
 
-impl Archive<'_> {
+impl<'a> Archive<'a> {
+    fn new(dll: &'a [u8]) -> Self {
+        let name = if dll.len() >= 16 { b"/0".to_vec() } else { [dll, b"/"].concat() };
+        Self { dll, name, ..Default::default() }
+    }
+
+    fn symbol(&mut self, prefix: &[u8], name: &[u8]) {
+        self.sym_members.push(self.offsets.len() - 1);
+        self.strings.extend_from_slice(prefix);
+        self.strings.extend_from_slice(name);
+        self.strings.push(0);
+    }
+
     fn add(&mut self, parts: &[&[u8]]) {
+        self.offsets.push(self.data.len());
         let size = parts.iter().map(|s| s.len()).sum();
-        self.data.extend_from_slice(&self.index.add(self.dll, size));
+        self.data.extend_from_slice(&member_header(&self.name, size));
         for part in parts {
             self.data.extend_from_slice(part);
         }
@@ -302,28 +333,28 @@ impl Archive<'_> {
     // imports. The first defines the DLL's descriptor, referencing the
     // start of its import lookup table, DLL name, and import address table.
     // It also pulls in the other two objects to terminate these tables.
-    fn add_descriptors(&mut self) {
+    fn add_descriptors<E: Target>(&mut self) {
         let stem = dll_stem(self.dll);
         let descriptor = [b"__IMPORT_DESCRIPTOR_".as_slice(), stem].concat();
         let null_descriptor = b"__NULL_IMPORT_DESCRIPTOR";
         let null_thunk = [b"\x7f".as_slice(), stem, b"_NULL_THUNK_DATA"].concat();
         let dll = [self.dll, b"\0"].concat();
 
-        let (reloc_ty, ptr_size, ptr_align) = match self.machine {
-            IMAGE_FILE_MACHINE_I386 => (IMAGE_REL_I386_DIR32NB, 4usize, IMAGE_SCN_ALIGN_4BYTES),
-            IMAGE_FILE_MACHINE_ARM64 => (IMAGE_REL_ARM64_ADDR32NB, 8usize, IMAGE_SCN_ALIGN_8BYTES),
-            _ => (IMAGE_REL_AMD64_ADDR32NB, 8usize, IMAGE_SCN_ALIGN_8BYTES),
-        };
-        let reloc = |offset, symbol| Reloc {
-            offset: U32::new(offset),
+        let reloc = |offset: usize, symbol| Reloc {
+            offset: U32::new(offset as u32),
             symbol: U32::new(symbol),
-            ty: U16::new(reloc_ty),
+            ty: U16::new(E::ADDR32NB_RELOCATION),
         };
-        let relocs = [reloc(0, 3), reloc(12, 2), reloc(16, 4)];
+        let relocs = [
+            reloc(offset_of!(ImportDescriptor, lookup), 3),
+            reloc(offset_of!(ImportDescriptor, name), 2),
+            reloc(offset_of!(ImportDescriptor, iat), 4),
+        ];
+        let empty = ImportDescriptor::default();
         let object = descriptor_object(
-            self.machine,
+            E::MACHINE,
             &[
-                (*b".idata$2", IMAGE_SCN_ALIGN_4BYTES, &[0; 20], &relocs),
+                (*b".idata$2", IMAGE_SCN_ALIGN_4BYTES, empty.as_bytes(), &relocs),
                 (*b".idata$6", IMAGE_SCN_ALIGN_2BYTES, &dll, &[]),
             ],
             &[
@@ -337,31 +368,96 @@ impl Archive<'_> {
             ],
         );
         self.add(&[&object]);
-        self.index.symbol(b"", &descriptor);
+        self.symbol(b"", &descriptor);
 
         let object = descriptor_object(
-            self.machine,
-            &[(*b".idata$3", IMAGE_SCN_ALIGN_4BYTES, &[0; 20], &[])],
+            E::MACHINE,
+            &[(*b".idata$3", IMAGE_SCN_ALIGN_4BYTES, empty.as_bytes(), &[])],
             &[(null_descriptor, 1, IMAGE_SYM_CLASS_EXTERNAL)],
         );
         self.add(&[&object]);
-        self.index.symbol(b"", null_descriptor);
+        self.symbol(b"", null_descriptor);
 
-        let null_slot = &[0; 8][..ptr_size];
+        let align = if E::IS_64 { IMAGE_SCN_ALIGN_8BYTES } else { IMAGE_SCN_ALIGN_4BYTES };
+        let zero = &[0; 8][..E::WORD_SIZE as usize];
         let object = descriptor_object(
-            self.machine,
-            &[
-                (*b".idata$5", ptr_align, null_slot, &[]),
-                (*b".idata$4", ptr_align, null_slot, &[]),
-            ],
+            E::MACHINE,
+            &[(*b".idata$5", align, zero, &[]), (*b".idata$4", align, zero, &[])],
             &[(&null_thunk, 1, IMAGE_SYM_CLASS_EXTERNAL)],
         );
         self.add(&[&object]);
-        self.index.symbol(b"", &null_thunk);
+        self.symbol(b"", &null_thunk);
     }
 
+    // The first linker member lists archive offsets and symbol names in
+    // member order, in big endian. The second uses little-endian indices
+    // into an offset array, in lexicographic order for binary search.
     fn finish(self) -> Result<(Vec<u8>, Vec<u8>), String> {
-        Ok((self.index.finish()?, self.data))
+        let n = self.sym_members.len();
+        let m = self.offsets.len();
+        let strings = self.strings.len();
+        let first = (4 + n * 4 + strings).next_multiple_of(2);
+        let second = (8 + m * 4 + n * 2 + strings).next_multiple_of(2);
+        // At the PE export limit, 16-bit indices can overflow. Retain
+        // the first (32-bit) index alone as in a GNU archive in that case.
+        let two_indices = m < u16::MAX as usize;
+        let terminator: &[u8] = if two_indices { b"\0" } else { b"/\n" };
+        let mut size = 8 + 60 + first;
+        if two_indices {
+            size += 60 + second;
+        }
+        if self.dll.len() >= 16 {
+            size += 60 + (self.dll.len() + terminator.len()).next_multiple_of(2);
+        }
+        if size as u64 + self.data.len() as u64 > u32::MAX as u64 {
+            return Err("import library is too large".into());
+        }
+
+        let offset = |i: usize| (size + self.offsets[i]) as u32;
+        let mut buf = Vec::with_capacity(size);
+        buf.extend_from_slice(b"!<arch>\n");
+        buf.extend_from_slice(&member_header(b"/", first));
+        buf.extend_from_slice(&(n as u32).to_be_bytes());
+        for &i in &self.sym_members {
+            buf.extend_from_slice(&offset(i).to_be_bytes());
+        }
+        buf.extend_from_slice(&self.strings);
+        if !buf.len().is_multiple_of(2) {
+            buf.push(0);
+        }
+
+        if two_indices {
+            let mut symbols: Vec<_> =
+                self.strings.split(|&c| c == 0).zip(self.sym_members).collect();
+            symbols.par_sort_unstable();
+            buf.extend_from_slice(&member_header(b"/", second));
+            buf.extend_from_slice(&(m as u32).to_le_bytes());
+            for i in 0..m {
+                buf.extend_from_slice(&offset(i).to_le_bytes());
+            }
+            buf.extend_from_slice(&(n as u32).to_le_bytes());
+            for &(_, i) in &symbols {
+                buf.extend_from_slice(&((i + 1) as u16).to_le_bytes());
+            }
+            for (name, _) in symbols {
+                buf.extend_from_slice(name);
+                buf.push(0);
+            }
+            if !buf.len().is_multiple_of(2) {
+                buf.push(0);
+            }
+        }
+        if self.dll.len() >= 16 {
+            let len = (self.dll.len() + terminator.len()).next_multiple_of(2);
+            buf.extend_from_slice(&member_header(b"//", len));
+            buf.extend_from_slice(self.dll);
+            buf.extend_from_slice(terminator);
+            if !buf.len().is_multiple_of(2) {
+                buf.push(b'\n');
+            }
+        }
+        debug_assert_eq!(buf.len(), size);
+        Ok((buf, self.data))
     }
 }
 
@@ -472,7 +568,9 @@ mod tests {
 
         let word = |i| read_ul32(&buf[i..]);
         let offset = |i| (word(i) - rva) as usize;
+        assert_eq!(word(0), 0);
         assert_eq!(word(4), 123);
+        assert_eq!(word(8), 0);
         assert_eq!(cstr_at(&buf, offset(12)), b"foo.dll");
         assert_eq!(word(16), 9);
         assert_eq!(word(20), 6);
@@ -510,7 +608,7 @@ mod tests {
     #[test]
     fn undecorated_alias() {
         let mut alias = Export { target: "answer".into(), ..export("renamed") };
-        alias.set_mangled(b"?answer@ns@@YAHH@Z");
+        alias.set_mangled::<X86_64>(b"?answer@ns@@YAHH@Z");
         assert_eq!(alias.target, "?answer@ns@@YAHH@Z");
         assert_eq!(alias.import_symbol.as_deref(), Some("?renamed@ns@@YAHH@Z"));
         assert!(alias.undecorate);
@@ -546,6 +644,12 @@ mod tests {
 
     #[test]
     fn import_library() {
+        check_import_library::<crate::arch::I386>();
+        check_import_library::<X86_64>();
+        check_import_library::<crate::arch::Arm64>();
+    }
+
+    fn check_import_library<E: Target>() {
         let dll = b"test-with-a-long-name.dll";
         let entries = [
             Export { private: true, ..export("A") },
@@ -555,7 +659,7 @@ mod tests {
             Export { import_symbol: Some("sym".into()), ..export("E") },
         ];
         let exports = Exports::new(dll, &entries, 0).unwrap();
-        let (index, objects) = exports.import_library().finish().unwrap();
+        let (index, objects) = exports.import_library::<E>().finish().unwrap();
         let buf = [index, objects].concat();
         assert_eq!(&buf[..8], b"!<arch>\n");
         let first = member(&buf, 8);
@@ -583,13 +687,17 @@ mod tests {
         }
 
         let obj = CoffObject::parse(member(&buf, off(0))).unwrap();
+        assert_eq!(obj.machine, E::MACHINE);
         assert_eq!(obj.section_name(&obj.sections[0]).unwrap(), b".idata$2");
-        assert_eq!(obj.relocations(&obj.sections[0]).unwrap().len(), 3);
+        let relocs = obj.relocations(&obj.sections[0]).unwrap();
+        assert!(relocs.iter().map(|r| r.offset.get()).eq([0, 12, 16]));
+        assert!(relocs.iter().all(|r| r.ty.get() == E::ADDR32NB_RELOCATION));
         assert_eq!(cstr_at(obj.section_data(&obj.sections[1]).unwrap(), 0), dll);
         for i in [1, 2] {
-            CoffObject::parse(member(&buf, off(i))).unwrap();
+            assert_eq!(CoffObject::parse(member(&buf, off(i))).unwrap().machine, E::MACHINE);
         }
         let import = |i| ImportObject::parse(member(&buf, off(i))).unwrap();
+        assert_eq!(import(3).machine, E::MACHINE);
         assert_eq!(import(3).ty, IMPORT_DATA);
         assert_eq!(import(3).name, b"B");
         assert_eq!(import(3).hint, 1);
@@ -602,32 +710,5 @@ mod tests {
         assert_eq!(import(6).name, b"sym");
         assert_eq!(import(6).import_name, b"E");
         assert_eq!(import(6).dll, dll);
-    }
-
-    #[test]
-    fn import_library_i386_and_arm64_descriptors() {
-        for (machine, expected_reloc, expected_slot) in [
-            (IMAGE_FILE_MACHINE_I386, IMAGE_REL_I386_DIR32NB, 4u32),
-            (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR32NB, 8u32),
-        ] {
-            let exports = Exports::new_for_machine(b"foo.dll", &[export("fn1")], 0, machine).unwrap();
-            let (index, objects) = exports.import_library().finish().unwrap();
-            let buf = [index, objects].concat();
-            let first = member(&buf, 8);
-            let second = member(&buf, 68 + first.len());
-            let off = |i: usize| read_ul32(&second[4 + i * 4..]) as usize;
-
-            let desc = CoffObject::parse(member(&buf, off(0))).unwrap();
-            assert_eq!(desc.machine, machine);
-            for rel in desc.relocations(&desc.sections[0]).unwrap() {
-                assert_eq!(rel.ty.get(), expected_reloc);
-            }
-            let null_desc = CoffObject::parse(member(&buf, off(1))).unwrap();
-            assert_eq!(null_desc.machine, machine);
-            let null_thunk = CoffObject::parse(member(&buf, off(2))).unwrap();
-            assert_eq!(null_thunk.machine, machine);
-            assert_eq!(null_thunk.sections[0].size.get(), expected_slot);
-            assert_eq!(null_thunk.sections[1].size.get(), expected_slot);
-        }
     }
 }

@@ -1,13 +1,13 @@
 //! Runs mold's shell tests in parallel for Cargo's test harness.
 //!
-//! The tests are shell scripts in elf/, macho/ and coff/. They exercise
+//! The tests are shell scripts in elf/, macho/, coff/ and mingw/. They exercise
 //! mold with the real compilers, binutils and loaders of each target. The
 //! runner owns test discovery, target selection, scheduling, timeouts and
 //! reporting. The ELF tests run for the host and, under QEMU, for each
 //! cross target whose toolchain is installed (see elf.rs). The Mach-O
 //! tests, which drive Apple's toolchain, run on macOS for the host, for
 //! x86_64 under Rosetta and on simulator devices (see macho.rs). The
-//! COFF tests are PowerShell scripts run on Windows with MSVC.
+//! Windows tests use PowerShell with MSVC and Bash with MinGW.
 
 #[cfg(windows)]
 pub mod coff;
@@ -129,7 +129,8 @@ fn usage() -> ! {
          installed, and the Mach-O tests for macOS (arm64, and x86_64 under Rosetta) and the \
          arm64 iOS simulator; --all adds the other simulators. --native runs the targets the \
          host runs directly, --triple one cross or simulator target (e.g. aarch64-linux-gnu \
-         or arm64-apple-tvos-simulator). Windows runs the COFF tests."
+         or arm64-apple-tvos-simulator). Windows runs the MSVC tests by default \
+         and the MinGW tests with --triple x86_64-w64-mingw32."
     );
     std::process::exit(2);
 }
@@ -209,19 +210,15 @@ fn matches_patterns(name: &str, patterns: &[String]) -> bool {
 }
 
 /// The scripts in `dir` that the patterns select, by name.
-fn selected_scripts(dir: &Path, patterns: &[String]) -> io::Result<Vec<(String, PathBuf)>> {
-    selected_scripts_ext(dir, patterns, &[if cfg!(windows) { "ps1" } else { "sh" }])
-}
-
-fn selected_scripts_ext(
+fn selected_scripts(
     dir: &Path,
+    ext: &str,
     patterns: &[String],
-    exts: &[&str],
 ) -> io::Result<Vec<(String, PathBuf)>> {
     let mut scripts = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if !path.extension().and_then(OsStr::to_str).is_some_and(|e| exts.contains(&e)) {
+        if path.extension() != Some(OsStr::new(ext)) {
             continue;
         }
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -274,9 +271,9 @@ fn replace_file_link(source: &Path, destination: &Path) -> io::Result<()> {
 /// with ./mold and the compiler's -B. option (upstream LLVM defaults to
 /// ld.lld on FreeBSD, so overriding only ld is not enough), and
 /// ld64.mold, the name under which mold acts as the Mach-O linker.
-/// Windows tests invoke the COFF driver as mold-link.exe.
+/// Windows tests use mold-link.exe with MSVC and ld.mold.exe with GCC.
 fn prepare_work_dir(mold: &Path) -> io::Result<PathBuf> {
-    let mold = std::path::absolute(mold)?;
+    let mold = mold.canonicalize()?;
     let profile_dir = mold.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -285,23 +282,11 @@ fn prepare_work_dir(mold: &Path) -> io::Result<PathBuf> {
     })?;
     let work_dir = profile_dir.join("mold-test");
     fs::create_dir_all(&work_dir)?;
-    #[cfg(windows)]
-    const LINKER_NAMES: &[&str] = &[
-        "mold.exe",
-        "ld.exe",
-        "ld.lld.exe",
-        "ld64.mold.exe",
-        "lld-link.exe",
-        "mold-link.exe",
-        "mold-lib.exe",
-        "mold-ar.exe",
-        "link.exe",
-        "lib.exe",
-    ];
-    #[cfg(not(windows))]
-    const LINKER_NAMES: &[&str] =
-        &["mold", "ld", "ld.lld", "ld64.mold", "lld-link", "mold-link", "mold-lib", "mold-ar"];
-    for name in LINKER_NAMES {
+    #[cfg(unix)]
+    let names = ["mold", "ld", "ld.lld", "ld64.mold"];
+    #[cfg(not(unix))]
+    let names = ["mold-link.exe", "ld.mold.exe"];
+    for name in names {
         replace_file_link(&mold, &work_dir.join(name))?;
     }
     Ok(work_dir)
@@ -344,26 +329,6 @@ fn log_says_skipped(path: &Path) -> bool {
     })
 }
 
-#[cfg(windows)]
-fn find_windows_bash() -> PathBuf {
-    if let Some(bash) = env::var_os("MOLD_TEST_BASH").filter(|s| !s.is_empty()) {
-        return PathBuf::from(bash);
-    }
-    if let Some(paths) = env::var_os("PATH") {
-        for dir in env::split_paths(&paths) {
-            let dir_lower = dir.to_string_lossy().to_ascii_lowercase();
-            if dir_lower.contains("system32") || dir_lower.contains("windowsapps") {
-                continue;
-            }
-            let p = dir.join("bash.exe");
-            if p.is_file() {
-                return p;
-            }
-        }
-    }
-    PathBuf::from("bash.exe")
-}
-
 fn run_process(root: &Path, job: &TestJob, timeout: Duration) -> Result<Outcome, String> {
     let log = File::create(&job.log)
         .map_err(|err| format!("cannot create {}: {err}", job.log.display()))?;
@@ -372,23 +337,7 @@ fn run_process(root: &Path, job: &TestJob, timeout: Duration) -> Result<Outcome,
     #[cfg(not(windows))]
     let mut command = Command::new(&job.script);
     #[cfg(windows)]
-    let mut command = if job.script.extension() == Some(OsStr::new("sh")) {
-        let bash = find_windows_bash();
-        let mut cmd = Command::new(&bash);
-        cmd.arg(job.script.to_string_lossy().replace('\\', "/"));
-        cmd.env("MSYS2_ARG_CONV_EXCL", "*");
-        if let Some(bash_dir) = bash.parent() {
-            let mut path = std::ffi::OsString::from(bash_dir);
-            if let Some(existing) = env::var_os("PATH") {
-                path.push(";");
-                path.push(existing);
-            }
-            cmd.env("PATH", path);
-        }
-        cmd
-    } else {
-        coff::powershell(&job.script)
-    };
+    let mut command = coff::command(&job.script);
     command.current_dir(root).stdout(Stdio::from(log)).stderr(Stdio::from(stderr));
     for (name, value) in &job.target.env {
         match value {

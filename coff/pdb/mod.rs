@@ -27,15 +27,18 @@
 //! ready. We assign all externally visible numbers and offsets in input
 //! order, regardless of which worker finishes first.
 
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use mold_common::bytes::display;
 use mold_common::endian::{read_ul16, read_ul32};
-use mold_common::output_file::OutputFile;
 use mold_common::perf::Timer;
 use rayon::prelude::*;
 
-use crate::coff::{Reloc, SectionHeader, records_from_bytes};
+use crate::coff::{
+    FileRecord, FpoData, FrameData, IMAGE_FILE_MACHINE_I386, Reloc, SectionHeader,
+    records_from_bytes,
+};
 use crate::input_sections::SectionId;
 
 pub use symbols::DebugSection;
@@ -53,7 +56,7 @@ mod types;
 // MSF stream zero is reserved. PDB assigns fixed numbers only to streams
 // 1 through 4. The remaining streams are found by name or through fields
 // in the fixed streams. Module streams start at MODULES and are followed
-// by any embedded source files supplied with /natvis.
+// by any embedded source files supplied with /natvis and x86 frame data.
 const INFO: usize = 1;
 const TPI: usize = 2;
 const DBI: usize = 3;
@@ -70,6 +73,7 @@ const MODULES: u16 = 13;
 
 pub struct Input<'a> {
     pub machine: u16,
+    pub cpu: u16,
     pub page_size: Option<u32>,
     pub source_path: Option<&'a Path>,
     pub section_headers: &'a [u8],
@@ -91,18 +95,23 @@ pub struct Module<'a> {
     pub archive: Option<&'a [u8]>,
     /// .debug$T (or .debug$P for a precompiled header).
     pub types: Option<&'a [u8]>,
+    /// Clang's precomputed global type hashes (.debug$H).
+    pub hashes: Option<&'a [u8]>,
     pub symbols: Vec<DebugSection<'a>>,
-    pub contributions: Vec<Contribution>,
+    pub old_fpo: Vec<FpoData>,
+    pub first_contribution: Option<Contribution>,
 }
 
 /// A live input section's range in a PE section. The debugger uses these
 /// ranges to decide which module has the line records for a given address.
 #[derive(Clone, Copy)]
 pub struct Contribution {
+    /// Zero-based module number.
+    pub module: u16,
     /// One-based output section number.
     pub section: u16,
     pub offset: u32,
-    pub size: u32,
+    pub size: NonZeroU32,
     pub characteristics: u32,
 }
 
@@ -130,6 +139,17 @@ impl WriteBytes for Vec<u8> {
     fn align4(&mut self) {
         self.resize(self.len().next_multiple_of(4), 0);
     }
+}
+
+// Replace each size with its starting offset and return the total size.
+fn assign_offsets(sizes: &mut [u64]) -> u64 {
+    let mut total = 0;
+    for size in sizes {
+        let len = *size;
+        *size = total;
+        total += len;
+    }
+    total
 }
 
 // Name hash used in CodeView, GSI and the PDB string and type tables.
@@ -208,59 +228,6 @@ pub(super) fn append_path(out: &mut Vec<u8>, name: &[u8], source_path: Option<&P
     }
 }
 
-pub fn write_stripped(
-    path: &Path,
-    machine: u16,
-    guid: [u8; 16],
-    page_size: Option<u32>,
-    section_headers: &[u8],
-    publics: Vec<Public<'_>>,
-) -> Result<OutputFile, String> {
-    let sections = records_from_bytes::<SectionHeader>(section_headers);
-    let (psi, pubs) = gsi::publics(publics)?;
-    let (gsi, records) = gsi::globals(&mut [], pubs)?;
-    let dbi = dbi::build_stripped(machine, sections)?;
-    let info = names::stripped_info(&guid);
-    let empty_type = || {
-        let mut h = vec![0u8; 56];
-        mold_common::endian::write_ul32(&mut h[..4], 20040203); // TPI v80
-        mold_common::endian::write_ul32(&mut h[4..8], 56);
-        mold_common::endian::write_ul32(&mut h[8..12], 0x1000);
-        mold_common::endian::write_ul32(&mut h[12..16], 0x1000);
-        h[20..22].copy_from_slice(&u16::MAX.to_le_bytes()); // no hash stream
-        h[22..24].copy_from_slice(&u16::MAX.to_le_bytes()); // no aux hash stream
-        mold_common::endian::write_ul32(&mut h[24..28], 4); // HashKeySize
-        mold_common::endian::write_ul32(&mut h[28..32], 0x3ffff); // NumHashBuckets (required by LLVM reader)
-        h
-    };
-    let tpi_hdr = empty_type();
-    let ipi_hdr = empty_type();
-    let mut lengths = vec![0usize; MODULES as usize];
-    lengths[INFO] = info.len();
-    lengths[TPI] = tpi_hdr.len();
-    lengths[DBI] = dbi.size();
-    lengths[IPI] = ipi_hdr.len();
-    lengths[GLOBALS as usize] = gsi.size();
-    lengths[PUBLICS as usize] = psi.size();
-    lengths[SYMBOLS as usize] = records.size();
-    lengths[SECTIONS as usize] = section_headers.len();
-
-    let layout = msf::layout(&lengths, page_size)?;
-    let mut output = OutputFile::open(path, layout.file_size(), 0o666, false, true);
-    let out = output.buf();
-    let mut buffers = layout.streams(out);
-    buffers[INFO].copy_from_slice(&info);
-    buffers[TPI].copy_from_slice(&tpi_hdr);
-    buffers[IPI].copy_from_slice(&ipi_hdr);
-    dbi.write(buffers[DBI]);
-    gsi.write(buffers[GLOBALS as usize]);
-    psi.write(buffers[PUBLICS as usize]);
-    records.write(&[], buffers[SYMBOLS as usize]);
-    buffers[SECTIONS as usize].copy_from_slice(section_headers);
-    layout.finish(out);
-    Ok(output)
-}
-
 /// Plan a complete PDB. Collect symbols and section contributions
 /// after type merging has released its per-record digests and hash
 /// table. The relocation callback applies one relocation to the field
@@ -268,7 +235,7 @@ pub fn write_stripped(
 pub fn build<'a>(
     path: &Path,
     mut pdb: Input<'a>,
-    collect: impl FnOnce(&mut [Module<'a>]) -> Vec<Public<'a>>,
+    collect: impl FnOnce(&mut [Module<'a>]) -> (Vec<Public<'a>>, Vec<Contribution>),
     relocate: &'a Relocate<'a>,
     timer: &Timer,
 ) -> Result<Output<'a>, String> {
@@ -282,7 +249,7 @@ pub fn build<'a>(
 
     let (types, maps) = types::merge(&pdb.modules, path, &timer.child("pdb_types"))?;
     let t = timer.child("pdb_symbols");
-    let publics = collect(&mut pdb.modules);
+    let (publics, contributions) = collect(&mut pdb.modules);
     drop(t);
 
     let t = timer.child("pdb_publics");
@@ -307,25 +274,28 @@ pub fn build<'a>(
     drop(t);
 
     let pdb_path = absolute_path(path.as_os_str().as_encoded_bytes(), root);
-    data.push(dbi::linker(pdb.machine, &pdb_path, sections, root));
+    data.push(dbi::linker(pdb.cpu, &pdb_path, sections, root));
     let count = MODULES as usize + data.iter().filter(|d| dbi::has_stream(d)).count();
     if count > u16::MAX as usize {
         return Err("too many PDB module streams".into());
     }
 
     // All output indices use input order, independent of worker count.
-    // Release the GSI's temporary hash tables before building the DBI
-    // stream, which includes all section contributions.
     let t = timer.child("pdb_globals");
     let (gsi, records) = gsi::globals(&mut data, publics)?;
     drop(t);
 
-    let t = timer.child("pdb_dbi");
-    let dbi = dbi::build(&pdb_path, pdb.machine, root, sections, &pdb.modules, &data)?;
+    let t = timer.child("pdb_names");
+    let mut names = names::Names::new();
+    let (old_fpo, new_fpo) = collect_frames(&mut pdb, &mut data, &mut names);
+    let (names, files) = names.build(count, &mut data, pdb.natvis)?;
     drop(t);
 
-    let _t = timer.child("pdb_names");
-    let names = names::build(count, &mut data, pdb.natvis)?;
+    let t = timer.child("pdb_dbi");
+    let dbi = dbi::build(&pdb_path, &pdb, root, sections, &data, files, contributions)?;
+    drop(t);
+
+    let _t = timer.child("pdb_layout");
     let mut lengths = vec![0; count];
     names.add_sizes(&mut lengths);
     lengths[SECTIONS as usize] = pdb.section_headers.len();
@@ -339,6 +309,8 @@ pub fn build<'a>(
     {
         *len = module.size();
     }
+    let old_fpo = FrameStream::build(old_fpo, &mut lengths, |f| f.rva.get())?;
+    let new_fpo = FrameStream::build(new_fpo, &mut lengths, |f| f.rva.get())?;
     let layout = msf::layout(&lengths, pdb.page_size)?;
     let inputs = pdb
         .modules
@@ -352,6 +324,8 @@ pub fn build<'a>(
         section_headers: pdb.section_headers,
         types,
         dbi,
+        old_fpo,
+        new_fpo,
         gsi,
         psi,
         records,
@@ -359,6 +333,63 @@ pub fn build<'a>(
         inputs,
         relocate,
     })
+}
+
+// Old FPO records come from .debug$F. New ones come from .debug$S
+// and refer to unwind programs in the object's CodeView string table.
+// Intern those strings in /names in the same order as the input files.
+fn collect_frames<'a>(
+    pdb: &mut Input,
+    data: &mut [symbols::ModuleData<'a>],
+    names: &mut names::Names<'a>,
+) -> (Vec<FpoData>, Vec<FrameData>) {
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    if pdb.machine == IMAGE_FILE_MACHINE_I386 {
+        for (module, data) in pdb.modules.iter_mut().zip(data) {
+            old.append(&mut module.old_fpo);
+            for (mut frame, program) in std::mem::take(&mut data.frames) {
+                frame.frame_func.set(names.insert(program));
+                new.push(frame);
+            }
+        }
+    }
+    (old, new)
+}
+
+// x86 debuggers look up a stack frame by its PC in either of two
+// optional, RVA-sorted streams. ICF may give several copies the same RVA.
+struct FrameStream<T> {
+    index: u16,
+    records: Vec<T>,
+}
+
+impl<T: FileRecord> FrameStream<T> {
+    fn build(
+        mut records: Vec<T>,
+        lengths: &mut Vec<usize>,
+        rva: fn(&T) -> u32,
+    ) -> Result<Self, String> {
+        records.retain(|r| rva(r) != 0);
+        records.par_sort_by_key(rva);
+        records.dedup_by_key(|r| rva(r));
+        let mut index = u16::MAX;
+        if !records.is_empty() {
+            if lengths.len() >= u16::MAX as usize {
+                return Err("too many PDB streams".into());
+            }
+            index = lengths.len() as u16;
+            lengths.push(records.len() * size_of::<T>());
+        }
+        Ok(Self { index, records })
+    }
+
+    fn write(self, buffers: &mut [&mut [u8]]) -> u16 {
+        if self.index != u16::MAX {
+            T::write_all(&self.records, buffers[self.index as usize]);
+        }
+        self.index
+    }
 }
 
 // The DBI has consumed each module's section contributions. Only its
@@ -378,6 +409,8 @@ pub struct Output<'a> {
     section_headers: &'a [u8],
     types: types::Types<'a>,
     dbi: dbi::Dbi,
+    old_fpo: FrameStream<FpoData>,
+    new_fpo: FrameStream<FrameData>,
     gsi: gsi::Gsi,
     psi: gsi::Psi,
     records: gsi::Records<'a>,
@@ -391,13 +424,21 @@ impl Output<'_> {
         self.layout.file_size()
     }
 
-    pub fn write(self, out: &mut [u8], image: &[u8], timer: &Timer) -> Result<[u8; 16], String> {
+    pub fn write(
+        self,
+        out: &mut [u8],
+        image: &[u8],
+        guid: Option<[u8; 16]>,
+        timer: &Timer,
+    ) -> Result<[u8; 16], String> {
         let Self {
             layout,
             names,
             section_headers,
             types,
             dbi,
+            old_fpo,
+            new_fpo,
             gsi,
             psi,
             records,
@@ -412,12 +453,11 @@ impl Output<'_> {
         drop(t);
 
         let t = timer.child("write_indices");
-        let [globals, publics, debug] =
-            buffers.get_disjoint_mut([GLOBALS as usize, PUBLICS as usize, DBI]).unwrap();
-        rayon::join(
-            || dbi.write(debug),
-            || rayon::join(|| gsi.write(globals), || psi.write(publics)),
-        );
+        let old = old_fpo.write(&mut buffers);
+        let new = new_fpo.write(&mut buffers);
+        dbi.write(buffers[DBI], old, new);
+        gsi.write(buffers[GLOBALS as usize]);
+        psi.write(buffers[PUBLICS as usize]);
         drop(t);
 
         let t = timer.child("write_symbols");
@@ -443,7 +483,7 @@ impl Output<'_> {
                 .write(&input.sections, &input.types, dst, relocate)
                 .map_err(|e| format!("{}: malformed .debug$S: {e}", display(input.name)))
         })?;
-        drop(inputs);
+        inputs.into_par_iter().with_min_len(128).for_each(drop);
         drop(t);
 
         let t = timer.child("write_names");
@@ -452,7 +492,8 @@ impl Output<'_> {
         drop(t);
 
         let t = timer.child("pdb_guid");
-        let guid = set_guid(image, &mut buffers, layout.page_size);
+        let guid = guid.unwrap_or_else(|| compute_guid(image, &buffers, layout.page_size));
+        names::set_guid(buffers[INFO], &guid);
         drop(t);
         let _t = timer.child("finish_msf");
         layout.finish(out);
@@ -460,23 +501,12 @@ impl Output<'_> {
     }
 }
 
-/// Deterministic parallel 32-byte BLAKE3 hash of the PE image bytes.
-pub fn image_hash(image: &[u8]) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    hash.update(&(image.len() as u64).to_le_bytes());
-    let chunks: Vec<&[u8]> = image.chunks(4 << 20).collect();
-    let hashes: Vec<_> =
-        chunks.into_par_iter().with_max_len(1).map(|data| *blake3::hash(data).as_bytes()).collect();
-    hash.update(hashes.as_flattened());
-    *hash.finalize().as_bytes()
-}
-
 /// A debugger uses the GUID and age to decide whether it can reuse a
 /// cached PDB. The image alone does not identify a PDB. Changing just
 /// the line numbers, the compiler PDB or a NatVis file can leave the
 /// code and data unchanged. Use the finished streams so we include
 /// exactly the debug data we will write, even for external inputs.
-fn set_guid(image: &[u8], streams: &mut [&mut [u8]], page_size: usize) -> [u8; 16] {
+pub(crate) fn compute_guid(image: &[u8], streams: &[&mut [u8]], page_size: usize) -> [u8; 16] {
     // The page size, stream lengths and contents determine the entire
     // MSF file, including the directory and padding. Hash fixed-size
     // chunks in parallel like the ELF build ID, combining them in file
@@ -495,9 +525,7 @@ fn set_guid(image: &[u8], streams: &mut [&mut [u8]], page_size: usize) -> [u8; 1
     let hashes: Vec<_> =
         chunks.into_par_iter().with_max_len(1).map(|data| *blake3::hash(data).as_bytes()).collect();
     hash.update(hashes.as_flattened());
-    let guid = hash.finalize().as_bytes()[..16].try_into().unwrap();
-    names::set_guid(streams[INFO], &guid);
-    guid
+    hash.finalize().as_bytes()[..16].try_into().unwrap()
 }
 
 #[cfg(test)]
@@ -516,32 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn stripped_pdb_has_empty_type_headers_without_dangling_hash_stream() {
-        let dir = std::env::temp_dir().join(format!("mold-stripped-pdb-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("out.pdb");
-        let guid = [0x11u8; 16];
-        let out = write_stripped(&path, crate::coff::IMAGE_FILE_MACHINE_AMD64, guid, None, &[], vec![])
-            .unwrap();
-        out.close();
-        let data = std::fs::read(&path).unwrap();
-        let tpi = msf::read_stream(&data, TPI as u32).unwrap();
-        let ipi = msf::read_stream(&data, IPI as u32).unwrap();
-        assert_eq!(read_ul16(&tpi[20..22]), u16::MAX);
-        assert_eq!(read_ul16(&ipi[20..22]), u16::MAX);
-        assert_eq!(read_ul32(&tpi[28..32]), 0x3ffff);
-        assert_eq!(read_ul32(&ipi[28..32]), 0x3ffff);
-        let dbi = msf::read_stream(&data, DBI as u32).unwrap();
-        assert_eq!(read_ul16(&dbi[56..58]), 0x0002);
-        assert_eq!(read_ul16(&dbi[58..60]), crate::coff::IMAGE_FILE_MACHINE_AMD64);
-        assert_eq!(image_hash(b"hello"), image_hash(b"hello"));
-        assert_ne!(image_hash(b"hello"), image_hash(b"world"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn dbi_orders_contributions_by_address() {
+    fn dbi_preserves_contribution_order() {
         use crate::coff::{FileRecord, IMAGE_FILE_MACHINE_AMD64, U32};
 
         let header = SectionHeader {
@@ -555,11 +558,14 @@ mod tests {
             name,
             archive: None,
             types: None,
+            hashes: None,
             symbols: vec![],
-            contributions: vec![],
+            old_fpo: vec![],
+            first_contribution: None,
         };
         let pdb = Input {
             machine: IMAGE_FILE_MACHINE_AMD64,
+            cpu: 0xd0,
             page_size: None,
             source_path: Some(Path::new(r"C:\src")),
             section_headers: header.as_bytes(),
@@ -567,21 +573,24 @@ mod tests {
             modules: vec![module(b"b.obj"), module(b"empty.obj"), module(b"a.obj")],
         };
         let collect = |modules: &mut [Module<'_>]| {
-            for (m, (offset, size)) in modules.iter_mut().zip([(16, 32), (0, 0), (0, 16)]) {
-                m.contributions.push(Contribution {
+            let records = [(2, 0, 16), (0, 16, 32)].map(|(module, offset, size)| {
+                let c = Contribution {
+                    module,
                     section: 1,
                     offset,
-                    size,
+                    size: NonZeroU32::new(size).unwrap(),
                     characteristics: 0x60000020,
-                });
-            }
-            vec![]
+                };
+                modules[module as usize].first_contribution = Some(c);
+                c
+            });
+            (vec![], records.into())
         };
         let timer = mold_common::perf::Timers::disabled().start("prepare_pdb");
         let output =
             build(Path::new("test.pdb"), pdb, collect, &|_, _, _| unreachable!(), &timer).unwrap();
         let mut bytes = vec![0; output.file_size() as usize];
-        let guid = output.write(&mut bytes, b"image", &timer).unwrap();
+        let guid = output.write(&mut bytes, b"image", None, &timer).unwrap();
         let stream = |n| msf::read_stream(&bytes, n).unwrap();
         // Only the synthetic linker module has its own symbol stream.
         assert!(!stream(MODULES.into()).is_empty());

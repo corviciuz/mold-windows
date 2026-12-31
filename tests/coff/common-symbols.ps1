@@ -5,18 +5,18 @@ Skip-IfToolMissing clang.exe
 # Use assembly to specify both the order and size of the common symbols.
 # The larger definition of array wins and the initialized definition of
 # value overrides the common symbol.
-@'
-.comm zebra,4,2
-.comm apple,4,2
-.comm array,4,2
-.comm value,4,2
-'@ | Set-Content -Encoding ASCII a.s
-@'
-.comm later,4,2
-.comm array,32,5
-'@ | Set-Content -Encoding ASCII b.s
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c a.s -o a.obj
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c b.s -o b.obj
+@"
+.comm ${prefix}zebra,4,2
+.comm ${prefix}apple,4,2
+.comm ${prefix}array,4,2
+.comm ${prefix}value,4,2
+"@ | Set-Content -Encoding ASCII a.s
+@"
+.comm ${prefix}later,4,2
+.comm ${prefix}array,32,5
+"@ | Set-Content -Encoding ASCII b.s
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c a.s -o a.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c b.s -o b.obj
 
 @'
 #include <stdint.h>

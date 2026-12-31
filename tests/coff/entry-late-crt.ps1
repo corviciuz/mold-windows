@@ -11,7 +11,7 @@ void mainCRTStartup(void) {}
 int trigger(void) { return 1; }
 '@ | New-TestObject trigger.c /Zl /GS-
 @'
-__declspec(dllimport) void ExitProcess(unsigned);
+__declspec(dllimport) void __stdcall ExitProcess(unsigned);
 int WinMain(void) { return 1; }
 void WinMainCRTStartup(void) { ExitProcess(42); }
 '@ | New-TestObject gui.c /Zl /GS-
@@ -19,5 +19,5 @@ void WinMainCRTStartup(void) { ExitProcess(42); }
 foreach ($name in 'console', 'trigger', 'gui') {
     Invoke-Mold /lib "/out:$name.lib" "$name.obj"
 }
-Invoke-Mold /include:trigger /out:test.exe console.lib trigger.lib kernel32.lib
+Invoke-Mold /machine:$machine /include:${prefix}trigger /out:test.exe console.lib trigger.lib kernel32.lib
 Test-ExitCode 42

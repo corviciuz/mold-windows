@@ -12,6 +12,7 @@ pub mod arm64;
 pub mod i386;
 pub mod loongarch;
 pub mod m68k;
+pub mod mips;
 pub mod ppc32;
 pub mod ppc64v1;
 pub mod ppc64v2;
@@ -26,9 +27,10 @@ pub use arm64::{Arm64, Arm64Be};
 pub use i386::I386;
 pub use loongarch::{LoongArch32, LoongArch64};
 pub use m68k::M68k;
+pub use mips::{Mips, Mips64, Mips64el, Mipsel};
 pub use ppc32::Ppc32;
 pub use ppc64v1::Ppc64V1;
-pub use ppc64v2::Ppc64V2;
+pub use ppc64v2::{Ppc64V2, Ppc64V2Be};
 pub use riscv::{Riscv32, Riscv32Be, Riscv64, Riscv64Be};
 pub use s390x::S390x;
 pub use sh4::{Sh4, Sh4Be};
@@ -60,6 +62,7 @@ pub enum Family {
     S390x,
     Sparc64,
     M68k,
+    Mips,
     Sh4,
     LoongArch,
 }
@@ -110,6 +113,9 @@ pub trait Target: Copy + Default + fmt::Debug + Send + Sync + 'static {
     type Phdr: PhdrRecord;
     type Chdr: ChdrRecord;
     type Rel: RelRecord;
+    // Some targets use different relocation formats in object files and
+    // in the dynamic relocation tables (e.g. RELA and REL on MIPS64).
+    type DynRel: RelRecord;
     const IS_64: bool = size_of::<Self::Word>() == 8;
     const IS_RELA: bool = <Self::Rel as RelRecord>::IS_RELA;
     const WORD_SIZE: usize = std::mem::size_of::<Self::Word>();
@@ -132,6 +138,7 @@ pub trait Target: Copy + Default + fmt::Debug + Send + Sync + 'static {
     const R_GLOB_DAT: u32;
     const R_JUMP_SLOT: u32;
     const R_ABS: u32;
+    const R_DYN_ABS: u32 = Self::R_ABS;
     const R_RELATIVE: u32;
     const R_DTPOFF: u32;
     const R_TPOFF: u32;
@@ -151,6 +158,7 @@ pub trait Target: Copy + Default + fmt::Debug + Send + Sync + 'static {
     const IS_X86: bool = matches!(Self::FAMILY, Family::X86_64 | Family::I386);
     const IS_ARM: bool = matches!(Self::FAMILY, Family::Arm64 | Family::Arm32);
     const IS_PPC64: bool = matches!(Self::FAMILY, Family::Ppc64V1 | Family::Ppc64V2);
+    const IS_MIPS: bool = matches!(Self::FAMILY, Family::Mips);
     const IS_SPARC: bool = matches!(Self::FAMILY, Family::Sparc64);
     const IS_RISCV: bool = matches!(Self::FAMILY, Family::RiscV);
     const IS_LOONGARCH: bool = matches!(Self::FAMILY, Family::LoongArch);
@@ -356,11 +364,18 @@ pub fn emulation_to_target(emulation: &str) -> Option<&'static str> {
         "elf32lriscv" => "riscv32",
         "elf32briscv" => "riscv32be",
         "elf32ppc" | "elf32ppclinux" => "ppc32",
-        "elf64ppc" => "ppc64v1",
-        "elf64lppc" => "ppc64v2",
+        "elf64ppc" => "ppc64be",
+        "elf64lppc" => "ppc64v2le",
+        "ppc64v2be" => "ppc64v2be",
         "elf64_s390" => "s390x",
         "elf64_sparc" => "sparc64",
         "m68kelf" => "m68k",
+        "elf32btsmip" => "mips",
+        "elf32ltsmip" => "mipsel",
+        "elf32btsmipn32" => "mipsn32",
+        "elf32ltsmipn32" => "mipsn32el",
+        "elf64btsmip" => "mips64",
+        "elf64ltsmip" => "mips64el",
         "shlelf" | "shlelf_linux" => "sh4",
         "shelf" | "shelf_linux" => "sh4be",
         "elf64loongarch" => "loongarch64",

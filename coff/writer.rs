@@ -10,8 +10,8 @@
 //! ordinary input sections, assign RVAs to all the pieces, then write
 //! and relocate each piece directly in its final position in the image.
 //! The base relocation table is an exception. It groups relocations by
-//! page, so we can only compute its size once we know their RVAs. Put
-//! .reloc last so adding it cannot move any other section.
+//! page, so we can only compute its size once we know their RVAs. Only
+//! DWARF sections, which need no base relocations, follow .reloc.
 
 use std::io::{BufWriter, Write};
 
@@ -21,15 +21,14 @@ use mold_common::{error, fatal};
 use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
-use crate::chunks::ChunkId;
 use crate::chunks::guard::GuardTables;
 use crate::chunks::imports::Imports;
+use crate::chunks::resources::Resources;
 use crate::chunks::{debug, headers};
 use crate::cmdline::Args;
 use crate::coff::IMAGE_SCN_CNT_CODE;
 use crate::context::Context;
 use crate::exports::Exports;
-use crate::input_files::FileKind;
 use crate::symbol::Origin;
 
 pub fn exports(args: &Args) -> Exports {
@@ -39,180 +38,47 @@ pub fn exports(args: &Args) -> Exports {
     if !dll.contains('.') {
         dll.push_str(if args.dll { ".dll" } else { ".exe" });
     }
-    let machine = match args.machine {
-        Some("i386") => crate::coff::IMAGE_FILE_MACHINE_I386,
-        Some("arm64") => crate::coff::IMAGE_FILE_MACHINE_ARM64,
-        _ => crate::coff::IMAGE_FILE_MACHINE_AMD64,
-    };
-    Exports::new_for_machine(dll.as_bytes(), &args.directives.exports, args.timestamp, machine)
+    Exports::new(dll.as_bytes(), &args.directives.exports, args.timestamp)
         .unwrap_or_else(|e| fatal!("{e}"))
 }
 
-fn write_import_library(args: &Args, exports: &Exports) {
-    if let Some(def_path) = &args.output_def {
-        exports
-            .write_output_def(def_path)
-            .unwrap_or_else(|e| fatal!("{}: {e}", def_path.display()));
-    }
+fn write_import_library<E: Target>(args: &Args, exports: &Exports) {
     if args.no_implib || !args.dll && exports.size() == 0 {
         return;
     }
     let path = args.implib.clone().unwrap_or_else(|| args.output.with_extension("lib"));
-    exports.write_implib(&path).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
-}
-
-fn collect_safeseh<E: Target>(ctx: &mut Context<E>) {
-    if ctx.args.safeseh == Some(true) {
-        for &fid in &ctx.object_ids {
-            let file = &ctx.files[fid.index()];
-            if file.features & 1 == 0 {
-                fatal!("{}: /SAFESEH: image is not compatible with SafeSEH", file.input);
-            }
-        }
-    }
-    if ctx.args.safeseh == Some(false) {
-        ctx.safeseh_syms.clear();
-        return;
-    }
-    let mut syms = Vec::new();
-    for &fid in &ctx.object_ids {
-        let file = &ctx.files[fid.index()];
-        for sec in &file.sections {
-            if sec.name != b".sxdata" {
-                continue;
-            }
-            for chunk in sec.data(file).as_chunks::<4>().0 {
-                let idx = mold_common::endian::read_ul32(chunk) as usize;
-                let Some(&sym_id) = file.symbols.get(idx) else { continue };
-                if sym_id.is_global() {
-                    syms.push(crate::context::SafesehSym::Global(sym_id));
-                } else if matches!(file.local_origin(fid, idx as u32), Origin::Section(..)) {
-                    syms.push(crate::context::SafesehSym::Local(fid, idx as u32));
-                }
-            }
-        }
-    }
-    syms.sort_unstable();
-    syms.dedup();
-    ctx.safeseh_syms = syms;
-}
-
-fn collect_pseudo_relocs<E: Target>(ctx: &mut Context<E>) {
-    use crate::coff::*;
-    use crate::input_sections::SectionId;
-    use std::sync::atomic::Ordering::Relaxed;
-
-    let set: hashbrown::HashSet<_> = ctx.auto_import_syms.iter().copied().collect();
-    let out: Vec<_> = ctx
-        .object_ids
-        .par_iter()
-        .flat_map_iter(|&fid| {
-            let file = &ctx.files[fid.index()];
-            let mut local = Vec::new();
-            for (si, sec) in file.sections.iter().enumerate() {
-                if !sec.is_live() || !sec.is_output() {
-                    continue;
-                }
-                for rel in sec.relocs(file) {
-                    let Some(&sym_id) = file.symbols.get(rel.symbol.get() as usize) else {
-                        continue;
-                    };
-                    if !set.contains(&sym_id) {
-                        continue;
-                    }
-                    let Origin::Alias(imp_sym) = ctx.symbols[sym_id].origin else { continue };
-                    let bits = match (E::MACHINE, rel.ty.get()) {
-                        (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR64) => 64,
-                        (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR64) => 64,
-                        (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32 | IMAGE_REL_AMD64_ADDR32NB | IMAGE_REL_AMD64_REL32..=IMAGE_REL_AMD64_REL32_5) => 32,
-                        (IMAGE_FILE_MACHINE_I386, IMAGE_REL_I386_DIR32 | IMAGE_REL_I386_DIR32NB | IMAGE_REL_I386_REL32) => 32,
-                        (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR32 | IMAGE_REL_ARM64_ADDR32NB | IMAGE_REL_ARM64_REL32) => 32,
-                        _ => continue,
-                    };
-                    ctx.symbols[imp_sym].referenced.store(true, Relaxed);
-                    local.push((imp_sym, SectionId::new(fid, si), rel.offset.get(), bits));
-                }
-            }
-            local
-        })
-        .collect();
-    ctx.pseudo_relocs = out;
+    exports.write_implib::<E>(&path).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
 }
 
 pub fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("create_synthetic_sections");
-    if ctx.args.mingw && ctx.args.runtime_pseudo_reloc && !ctx.auto_import_syms.is_empty() {
-        collect_pseudo_relocs(ctx);
-    }
-    if !E::IS_64 {
-        collect_safeseh(ctx);
-    }
     (ctx.imports, ctx.delay_imports) = Imports::collect(ctx);
+    if ctx.args.auto_import {
+        ctx.pseudo_relocs = crate::mingw::collect_pseudo_relocs(ctx);
+    }
     ctx.guard = GuardTables::collect(ctx);
     ctx.exports = exports(&ctx.args);
-
-    let args = &ctx.args;
-    let resources = &mut ctx.resources;
-    for file in ctx.files.iter().filter(|f| f.alive) {
-        let result = match file.kind {
-            FileKind::Resource => resources.parse(file.input.data, &file.input.to_string()),
-            FileKind::ResourceObject(obj) => resources.parse_coff(&obj, &file.input.to_string()),
-            _ => continue,
-        };
-        result.unwrap_or_else(|e| fatal!("{}: {e}", file.input));
-    }
-    resources
-        .add_manifest(args, &args.directives.manifest_dependencies)
-        .unwrap_or_else(|e| fatal!("{e}"));
+    ctx.resources = Resources::collect(ctx);
 }
 
 pub fn assign_symbol_addresses<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("symbol_addresses");
     let files = &ctx.files;
+    let chunks = &ctx.chunk_locations;
     ctx.symbols.update(|sym| {
         sym.addr = match sym.origin {
             Origin::Section(id, off) => id.addr(files).map(|a| a.plus(off)),
             Origin::Absolute(v) => Some(Address::absolute(v)),
+            Origin::Chunk(id) => Some(chunks[id as usize].addr),
+            Origin::ChunkEnd(id) => {
+                let loc = chunks[id as usize];
+                Some(loc.addr.plus(loc.size))
+            }
             // The image base is relocatable, but outside the sections.
             Origin::ImageBase => Some(Address { rva: 0, offset: 0, section: u16::MAX }),
-            _ => None,
+            _ => return,
         }
     });
-    let local_iat = ctx.chunk_location(ChunkId::LocalIat).addr;
-    for (i, &(id, _)) in ctx.local_imports.iter().enumerate() {
-        ctx.symbols[id].addr = Some(local_iat.plus(i as u32 * E::POINTER_SIZE));
-    }
-    let idata = ctx.chunk_location(ChunkId::Imports).addr;
-    let thunks = ctx.chunk_location(ChunkId::Thunks).addr;
-    ctx.imports.assign_addresses::<E>(&mut ctx.symbols, idata, thunks);
-    let iat = ctx.chunk_location(ChunkId::DelayIat).addr;
-    let thunks = ctx.chunk_location(ChunkId::DelayThunks).addr;
-    ctx.delay_imports.assign_addresses::<E>(&mut ctx.symbols, iat, thunks);
-    if ctx.args.mingw {
-        ctx.symbols[ctx.syms.ctor_list].addr = Some(ctx.chunk_location(ChunkId::MinGwCtorHead).addr);
-        ctx.symbols[ctx.syms.dtor_list].addr = Some(ctx.chunk_location(ChunkId::MinGwDtorHead).addr);
-        if ctx.pseudo_relocs.is_empty() {
-            let base = ctx.output_sections.first().map_or(Address { rva: 0, section: u16::MAX, offset: 0 }, |s| {
-                Address { rva: s.hdr.virtual_address.get(), section: 1, offset: 0 }
-            });
-            ctx.symbols[ctx.syms.pseudo_reloc_start].addr = Some(base);
-            ctx.symbols[ctx.syms.pseudo_reloc_end].addr = Some(base);
-        } else {
-            let pseudo = ctx.chunk_location(ChunkId::MinGwPseudoRelocs).addr;
-            let pseudo_size = 12 + (ctx.pseudo_relocs.len() as u32) * 12;
-            ctx.symbols[ctx.syms.pseudo_reloc_start].addr = Some(pseudo);
-            ctx.symbols[ctx.syms.pseudo_reloc_end].addr = Some(pseudo.plus(pseudo_size));
-        }
-    }
-    if !E::IS_64 {
-        if !ctx.safeseh_syms.is_empty() {
-            ctx.symbols[ctx.syms.safeseh_table].addr =
-                Some(ctx.chunk_location(ChunkId::SafeSeh).addr);
-        }
-        ctx.symbols[ctx.syms.safeseh_count].addr =
-            Some(Address::absolute(ctx.safeseh_syms.len() as u32));
-    }
-    GuardTables::finalize(ctx);
 }
 
 fn write_sections<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
@@ -278,41 +144,51 @@ fn write_map<E: Target>(ctx: &Context<E>) -> std::io::Result<()> {
     out.flush()
 }
 
-pub fn write<E: Target>(ctx: &mut Context<E>) {
+pub struct Image {
+    file: OutputFile,
+    pdb: Option<OutputFile>,
+}
+
+pub fn write<E: Target>(ctx: &mut Context<E>) -> Image {
     let t_open = ctx.timer("open_file");
-    let mut file = OutputFile::open(&ctx.args.output, u64::from(ctx.file_size), 0o777, false, true);
+    let names = headers::string_table(ctx);
+    let size = u64::from(ctx.file_size) + names.len() as u64;
+    let mut file = OutputFile::open(&ctx.args.output, size, 0o777, false, true);
     drop(t_open);
 
     let t_copy = ctx.timer("copy");
     let bytes = file.buf();
     write_sections(ctx, bytes);
-    headers::write(ctx, bytes);
+    headers::write(ctx, bytes, &names);
     error::checkpoint();
     drop(t_copy);
 
-    // Only the section headers are needed for the PDB and map file.
-    for section in &mut ctx.output_sections {
-        section.members = Vec::new();
-    }
-
-    let pdb = debug::write_pdb(ctx, bytes);
+    let pdb = debug::write_build_id(ctx, bytes);
     // /WX can turn a PDB warning into an error. Check before replacing
     // either the image or its matching PDB.
     error::checkpoint();
-    debug::write_repro_hash(ctx, bytes);
     if ctx.args.checksum {
         let _t = ctx.timer("checksum");
         headers::write_checksum(bytes);
     }
 
-    let t_close = ctx.timer("close_file");
-    file.close();
-    drop(t_close);
-
-    write_import_library(&ctx.args, &ctx.exports);
-    if let Some(pdb) = pdb {
-        let _t = ctx.timer("close_pdb");
-        pdb.close();
-    }
     write_map(ctx).unwrap_or_else(|e| fatal!("cannot write map file: {e}"));
+    Image { file, pdb }
+}
+
+impl Image {
+    pub fn close<E: Target>(self, ctx: &Context<E>) {
+        let t_close = ctx.timer("close_file");
+        self.file.close();
+        drop(t_close);
+
+        write_import_library::<E>(&ctx.args, &ctx.exports);
+        if let Some(path) = &ctx.args.output_def {
+            ctx.exports.write_def(ctx, path).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
+        }
+        if let Some(pdb) = self.pdb {
+            let _t = ctx.timer("close_pdb");
+            pdb.close();
+        }
+    }
 }

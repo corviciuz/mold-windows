@@ -221,6 +221,7 @@ triple=${TARGET//-/_}
 export "CC_$triple=/build/gcc"
 export "AR_$triple=/build/ar"
 export "CARGO_TARGET_${triple^^}_LINKER=/build/gcc"
+export "CARGO_TARGET_${triple^^}_RUNNER=chroot /target"
 
 cargo build --release --locked --package mold --target "$TARGET"
 out=$CARGO_TARGET_DIR/$TARGET
@@ -228,15 +229,19 @@ out=$CARGO_TARGET_DIR/$TARGET
 # Link mold with itself to enable ICF. rustc may pass -fuse-ld=lld and
 # put its bundled ld.lld first in the gcc search path. Ask gcc for ld.bfd
 # instead and supply the newly built mold under that name.
-cp "$out/release/mold" /build/stage1/ld.bfd
+ln "$out/release/mold" /build/stage1/ld.bfd
 cargo rustc --release --frozen --package mold --bin mold --target "$TARGET" \
   -- -Clink-arg=-B/build/stage1/ -Clink-arg=-fuse-ld=bfd -Clink-arg=-Wl,--icf=all
 
 CARGO_TARGET_DIR=$out DESTDIR=/build PREFIX=/$DEST ./install-mold.sh
+chroot /target strip --strip-unneeded "/build/$DEST/bin/mold"
+
+cp "/build/$DEST/bin/mold" /build/stage1/ld.bfd
+cargo test --release --frozen --target "$TARGET" --lib
+cargo test --release --frozen --target "$TARGET" --test integration -- --timeout 180
 
 chroot /target bash -eo pipefail <<'EOF'
 cd /build
-strip --strip-unneeded "$DEST/bin/mold"
 find "$DEST" -print | xargs touch --no-dereference --date="@$SOURCE_DATE_EPOCH"
 find "$DEST" -print | sort | tar -cf - --no-recursion --files-from=- | gzip -9nc > "$DEST.tar.gz"
 EOF

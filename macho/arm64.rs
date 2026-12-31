@@ -6,7 +6,6 @@ use mold_common::bits::{bits, sign_extend};
 use mold_common::bytes::display;
 use mold_common::endian::{read_ul32, write_ul32, write_ul64};
 use mold_common::{error, fatal};
-use rayon::prelude::*;
 
 use crate::arch::{SplitRef, Target, has_reloc_form, reloc_form};
 use crate::chunks::delay_init::{DelayCode, DelayTarget, DelayUse};
@@ -139,7 +138,7 @@ fn dtrace_site_insn(ctx: &Context<impl Target>, file: &ObjectFile, r: &Reloc) ->
 
 /// Whether `to` is in reach of an adr or a literal load at `from`:
 /// within 1 MiB either way.
-fn within_1mb(from: u64, to: u64) -> bool {
+fn is_within_1mib(from: u64, to: u64) -> bool {
     let delta = to.wrapping_sub(from) as i64;
     -(1 << 20) < delta && delta < 1 << 20
 }
@@ -401,7 +400,7 @@ fn loh_adrp_ldr(h: &mut Hint) {
         return;
     }
     let target = adrp_page(a, h.addr(0)) + ld.offset;
-    if ld.has_literal_form() && target.is_multiple_of(4) && within_1mb(h.addr(1), target) {
+    if ld.has_literal_form() && target.is_multiple_of(4) && is_within_1mib(h.addr(1), target) {
         h.set(0, NOP);
         h.set(1, ld.to_literal(target, h.addr(1)));
     }
@@ -415,7 +414,7 @@ fn loh_adrp_add(h: &mut Hint) {
         return;
     }
     let target = adrp_page(a, h.addr(0)) + add.imm;
-    if within_1mb(h.addr(0), target) {
+    if is_within_1mib(h.addr(0), target) {
         h.set(0, adr(add.rd, target, h.addr(0)));
         h.set(1, NOP);
     }
@@ -438,11 +437,11 @@ fn adrp_add_ldst(h: &Hint) -> Option<(u64, Add, LoadStore)> {
 fn loh_adrp_add_ldr(h: &mut Hint) {
     let Some((addr, add, ld)) = adrp_add_ldst(h) else { return };
     let target = addr + ld.offset;
-    if ld.has_literal_form() && target.is_multiple_of(4) && within_1mb(h.addr(2), target) {
+    if ld.has_literal_form() && target.is_multiple_of(4) && is_within_1mib(h.addr(2), target) {
         h.set(0, NOP);
         h.set(1, NOP);
         h.set(2, ld.to_literal(target, h.addr(2)));
-    } else if within_1mb(h.addr(0), target) {
+    } else if is_within_1mib(h.addr(0), target) {
         h.set(0, adr(ld.base, target, h.addr(0)));
         h.set(1, NOP);
         h.set(2, ld.with_base(ld.base, 0));
@@ -460,7 +459,7 @@ fn loh_adrp_add_str(h: &mut Hint) {
         return;
     }
     let target = addr + st.offset;
-    if within_1mb(h.addr(0), target) {
+    if is_within_1mib(h.addr(0), target) {
         h.set(0, adr(st.base, target, h.addr(0)));
         h.set(1, NOP);
         h.set(2, st.with_base(st.base, 0));
@@ -498,11 +497,11 @@ fn got_load(h: &Hint) -> Option<GotLoad> {
 /// computed by an adr.
 fn loh_adrp_ldr_got(h: &mut Hint) {
     match got_load(h) {
-        Some(GotLoad::Slot(slot, got)) if within_1mb(h.addr(1), slot) => {
+        Some(GotLoad::Slot(slot, got)) if is_within_1mib(h.addr(1), slot) => {
             h.set(0, NOP);
             h.set(1, got.to_literal(slot, h.addr(1)));
         }
-        Some(GotLoad::Relaxed(target, add)) if within_1mb(h.addr(0), target) => {
+        Some(GotLoad::Relaxed(target, add)) if is_within_1mib(h.addr(0), target) => {
             h.set(0, adr(add.rd, target, h.addr(0)));
             h.set(1, NOP);
         }
@@ -518,8 +517,8 @@ fn got_literal(h: &mut Hint, slot: u64, got: &LoadStore, ls: &LoadStore) {
     let end = slot + ls.offset;
     if ls.base == got.reg
         && end.is_multiple_of(4)
-        && within_1mb(h.addr(1), end)
-        && within_1mb(h.addr(1), slot)
+        && is_within_1mib(h.addr(1), end)
+        && is_within_1mib(h.addr(1), slot)
     {
         h.set(0, NOP);
         h.set(1, got.to_literal(slot, h.addr(1)));
@@ -538,12 +537,12 @@ fn loh_adrp_ldr_got_ldr(h: &mut Hint) {
         Some(GotLoad::Relaxed(target, add)) if add.rd == ld.base => {
             if ld.has_literal_form()
                 && target.is_multiple_of(4)
-                && within_1mb(h.addr(2), target + ld.offset)
+                && is_within_1mib(h.addr(2), target + ld.offset)
             {
                 h.set(0, NOP);
                 h.set(1, NOP);
                 h.set(2, ld.to_literal(target + ld.offset, h.addr(2)));
-            } else if within_1mb(h.addr(0), target) {
+            } else if is_within_1mib(h.addr(0), target) {
                 h.set(0, adr(ld.base, target, h.addr(0)));
                 h.set(1, NOP);
             } else if target.is_multiple_of(ld.size) && add.imm + ld.offset < 4096 {
@@ -563,7 +562,7 @@ fn loh_adrp_ldr_got_str(h: &mut Hint) {
     match got_load(h) {
         Some(GotLoad::Slot(slot, got)) => got_literal(h, slot, &got, &st),
         Some(GotLoad::Relaxed(target, add)) if add.rd == st.base => {
-            if within_1mb(h.addr(0), target) {
+            if is_within_1mib(h.addr(0), target) {
                 h.set(0, adr(st.base, target, h.addr(0)));
                 h.set(1, NOP);
             } else if target.is_multiple_of(st.size) && st.offset == 0 {
@@ -575,78 +574,49 @@ fn loh_adrp_ldr_got_str(h: &mut Hint) {
     }
 }
 
-/// Finds a hint's instructions (see ObjectFile::hint_subsec) in a
-/// subsection that made it to the output. Returns the subsection's
-/// range in the output file with the instructions. A copy folded into
-/// another subsection has its hints dropped with it.
-fn hint_insns<'a>(
-    ctx: &'a Context<impl Target>,
+/// Apply hints while we still have the relocated subsection's bytes
+/// and relocations. The compiler may name the same instruction in
+/// several hints. Preserve their order, with AdrpAdrp pairs last.
+fn apply_hints(
     obj: &ObjectFile,
-    addrs: &[u64],
-) -> Option<(std::ops::Range<usize>, [HintInsn<'a>; 3])> {
-    let id = obj.hint_subsec(&ctx.isecs, addrs)?;
-    let isec = &ctx.isecs[id];
-    let offset = isec.offset();
-    if !isec.is_emitted() || offset == u32::MAX {
-        return None;
-    }
-
-    let hdr = ctx.chunk_header(isec.output_section()?);
-    let rels = isec.rels(&ctx.objs[isec.file as usize]);
-    let mut insns = [HintInsn::default(); 3];
-    for (insn, &addr) in insns.iter_mut().zip(addrs) {
-        let off = addr - isec.input_addr as u64;
-        let i = rels.partition_point(|r| (r.offset as u64) < off);
-        *insn = HintInsn {
-            off: off as usize,
-            addr: hdr.addr + offset as u64 + off,
-            rel: rels.get(i).filter(|r| r.offset as u64 == off),
-        };
-    }
-    let start = (hdr.fileoff + offset as u64) as usize;
-    Some((start..start + isec.size as usize, insns))
-}
-
-fn apply_hints(ctx: &Context<impl Target>, buf: &mut [u8]) {
-    struct BufPtr(*mut u8);
-    unsafe impl Sync for BufPtr {}
-    let bufp = BufPtr(buf.as_mut_ptr());
-    let bufp = &bufp;
-
-    ctx.objs.par_iter().filter(|obj| obj.is_reachable).for_each(|obj| {
-        let apply = |addrs: &[u64], f: fn(&mut Hint)| {
-            let Some((range, insns)) = hint_insns(ctx, obj, addrs) else {
-                return;
+    id: usize,
+    isec: &InputSection,
+    rels: &[Reloc],
+    base: u64,
+    buf: &mut [u8],
+) {
+    let mut apply = |addrs: &[u64], f: fn(&mut Hint)| {
+        let mut insns = [HintInsn::default(); 3];
+        for (insn, &addr) in insns.iter_mut().zip(addrs) {
+            let off = addr - isec.input_addr as u64;
+            let i = rels.partition_point(|r| (r.offset as u64) < off);
+            *insn = HintInsn {
+                off: off as usize,
+                addr: base + off,
+                rel: rels.get(i).filter(|r| r.offset as u64 == off),
             };
-
-            // SAFETY: a hint rewrites only its own subsection, one
-            // no other object's hints name.
-            let buf =
-                unsafe { std::slice::from_raw_parts_mut(bufp.0.add(range.start), range.len()) };
-            f(&mut Hint { obj, buf, insns, n: addrs.len() });
-        };
-
-        // AdrpAdrp goes last (see loh_adrp_adrp). Save just those
-        // pairs so we only decode the object's hints once.
-        let mut pairs = Vec::new();
-        for hint in obj.optimization_hints() {
-            let addrs = hint.addrs();
-            match (hint.kind, addrs.len()) {
-                (LOH_ARM64_ADRP_ADRP, 2) => pairs.push([addrs[0], addrs[1]]),
-                (LOH_ARM64_ADRP_LDR, 2) => apply(addrs, loh_adrp_ldr),
-                (LOH_ARM64_ADRP_ADD_LDR, 3) => apply(addrs, loh_adrp_add_ldr),
-                (LOH_ARM64_ADRP_LDR_GOT_LDR, 3) => apply(addrs, loh_adrp_ldr_got_ldr),
-                (LOH_ARM64_ADRP_ADD_STR, 3) => apply(addrs, loh_adrp_add_str),
-                (LOH_ARM64_ADRP_LDR_GOT_STR, 3) => apply(addrs, loh_adrp_ldr_got_str),
-                (LOH_ARM64_ADRP_ADD, 2) => apply(addrs, loh_adrp_add),
-                (LOH_ARM64_ADRP_LDR_GOT, 2) => apply(addrs, loh_adrp_ldr_got),
-                _ => {}
-            }
         }
-        for pair in pairs {
-            apply(&pair, loh_adrp_adrp);
+        f(&mut Hint { obj, buf, insns, n: addrs.len() });
+    };
+
+    let mut pairs = Vec::new();
+    for hint in obj.optimization_hints(id) {
+        let addrs = hint.addrs();
+        match (hint.kind, addrs.len()) {
+            (LOH_ARM64_ADRP_ADRP, 2) => pairs.push([addrs[0], addrs[1]]),
+            (LOH_ARM64_ADRP_LDR, 2) => apply(addrs, loh_adrp_ldr),
+            (LOH_ARM64_ADRP_ADD_LDR, 3) => apply(addrs, loh_adrp_add_ldr),
+            (LOH_ARM64_ADRP_LDR_GOT_LDR, 3) => apply(addrs, loh_adrp_ldr_got_ldr),
+            (LOH_ARM64_ADRP_ADD_STR, 3) => apply(addrs, loh_adrp_add_str),
+            (LOH_ARM64_ADRP_LDR_GOT_STR, 3) => apply(addrs, loh_adrp_ldr_got_str),
+            (LOH_ARM64_ADRP_ADD, 2) => apply(addrs, loh_adrp_add),
+            (LOH_ARM64_ADRP_LDR_GOT, 2) => apply(addrs, loh_adrp_ldr_got),
+            _ => {}
         }
-    });
+    }
+    for pair in pairs {
+        apply(&pair, loh_adrp_adrp);
+    }
 }
 
 /// Encodes the instructions of a lazy or delay-init helper or stub at
@@ -839,17 +809,6 @@ impl<const AUTH: bool> Target for Arm64<AUTH> {
             ty,
             ARM64_RELOC_UNSIGNED | ARM64_RELOC_SUBTRACTOR | ARM64_RELOC_AUTHENTICATED_POINTER
         )
-    }
-
-    // No hints are applied to an image bound for the dyld shared cache
-    // (resolve_shared_region sets -ignore_optimization_hints): on arm64
-    // such an image records split-seg info v2, which lets the cache
-    // builder move segments apart, out of the 1 MiB reach a rewrite
-    // relies on.
-    fn apply_optimization_hints(ctx: &Context<Self>, buf: &mut [u8]) {
-        if !ctx.args.ignore_optimization_hints {
-            apply_hints(ctx, buf);
-        }
     }
 
     fn split_ref(ty: u8) -> SplitRef {
@@ -1547,6 +1506,10 @@ impl<const AUTH: bool> Target for Arm64<AUTH> {
                 _ => fatal!("unsupported relocation type: {}", r.ty),
             }
             i += 1;
+        }
+
+        if !file.loh.is_empty() && !rels.is_empty() {
+            apply_hints(file, isec_id, isec, rels, base, buf);
         }
     }
 }

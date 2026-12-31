@@ -63,7 +63,7 @@ fn native_arch() -> &'static str {
 }
 
 /// Whether x86_64 binaries run on this arm64 host.
-fn rosetta_available() -> bool {
+fn is_rosetta_available() -> bool {
     Command::new("arch")
         .args(["-x86_64", "/usr/bin/true"])
         .stdout(Stdio::null())
@@ -80,7 +80,7 @@ fn selected_targets(options: &Options, linker: &Path) -> (Vec<Config>, Vec<Strin
     let mut unavailable = Vec::new();
     match &options.mode {
         Mode::Native | Mode::Default | Mode::All => {
-            let rosetta = native == "arm64" && rosetta_available();
+            let rosetta = native == "arm64" && is_rosetta_available();
             if rosetta {
                 targets.push(host("x86_64", linker));
             }
@@ -140,7 +140,8 @@ pub fn run(cases_dir: &Path, mold: &Path) -> ExitCode {
     let work_dir = prepare_work_dir(mold).unwrap_or_else(|err| fail(err));
     let linker = work_dir.join("ld64.mold");
     let (configs, unavailable) = selected_targets(&options, &linker);
-    let scripts = selected_scripts(cases_dir, &options.patterns).unwrap_or_else(|err| fail(err));
+    let scripts =
+        selected_scripts(cases_dir, "sh", &options.patterns).unwrap_or_else(|err| fail(err));
     if options.list {
         let targets = configs.into_iter().map(|config| config.target).collect();
         return print_inventory(&scripts, &work_dir, targets, &unavailable);

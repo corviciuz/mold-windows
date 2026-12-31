@@ -81,6 +81,147 @@ pub struct FileHeader {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct OptionalHeader<Word, BaseOfData> {
+    pub magic: U16,
+    pub linker_version: [u8; 2],
+    pub code_size: U32,
+    pub initialized_size: U32,
+    pub uninitialized_size: U32,
+    pub entry: U32,
+    pub code_base: U32,
+    // PE32+ omits BaseOfData and widens ImageBase to 64 bits.
+    pub data_base: BaseOfData,
+    pub image_base: Word,
+    pub section_align: U32,
+    pub file_align: U32,
+    pub os_version: [U16; 2],
+    pub image_version: [U16; 2],
+    pub subsystem_version: [U16; 2],
+    pub win32_version: U32,
+    pub image_size: U32,
+    pub headers_size: U32,
+    pub checksum: U32,
+    pub subsystem: U16,
+    pub dll_characteristics: U16,
+    pub stack_reserve: Word,
+    pub stack_commit: Word,
+    pub heap_reserve: Word,
+    pub heap_commit: Word,
+    pub loader_flags: U32,
+    pub num_directories: U32,
+    pub directories: [[U32; 2]; 16],
+}
+
+pub type OptionalHeader32 = OptionalHeader<U32, U32>;
+pub type OptionalHeader64 = OptionalHeader<U64, ()>;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExportDirectory {
+    pub characteristics: U32,
+    pub timestamp: U32,
+    pub version: [U16; 2],
+    pub name: U32,
+    pub base: U32,
+    pub num_addresses: U32,
+    pub num_names: U32,
+    // RVAs of the three tables. The ordinal table maps name indices
+    // to zero-based slots in the address table.
+    pub addresses: U32,
+    pub names: U32,
+    pub ordinals: U32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ImportDescriptor {
+    pub lookup: U32,
+    pub timestamp: U32,
+    pub forwarder_chain: U32,
+    pub name: U32,
+    pub iat: U32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DelayImportDescriptor {
+    pub attributes: U32,
+    pub name: U32,
+    pub module_handle: U32,
+    pub iat: U32,
+    pub lookup: U32,
+    pub bound_iat: U32,
+    pub unload_iat: U32,
+    pub timestamp: U32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResourceDirectory {
+    pub characteristics: U32,
+    pub timestamp: U32,
+    pub version: [U16; 2],
+    pub num_names: U16,
+    pub num_ids: U16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResourceDirectoryEntry {
+    // The high bit distinguishes a string from an ID in name, and
+    // a subdirectory from a data entry in offset.
+    pub name: U32,
+    pub offset: U32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResourceDataEntry {
+    pub rva: U32,
+    pub size: U32,
+    pub codepage: U32,
+    pub reserved: U32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DebugDirectory {
+    pub characteristics: U32,
+    pub timestamp: U32,
+    pub version: [U16; 2],
+    pub ty: U32,
+    pub size: U32,
+    pub rva: U32,
+    pub file_offset: U32,
+}
+
+// x86 frame pointer omission records in .debug$F and DEBUG_S_FRAMEDATA.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FpoData {
+    pub rva: U32,
+    pub code_size: U32,
+    pub locals: U32,
+    pub params: U16,
+    pub attributes: U16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameData {
+    pub rva: U32,
+    pub code_size: U32,
+    pub local_size: U32,
+    pub params_size: U32,
+    pub max_stack: U32,
+    pub frame_func: U32,
+    pub prolog_size: U16,
+    pub saved_regs_size: U16,
+    pub flags: U32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BigObjHeader {
     pub sig1: U16,
@@ -172,6 +313,17 @@ macro_rules! file_record {
 }
 
 file_record!(FileHeader, 20);
+file_record!(OptionalHeader32, 224);
+file_record!(OptionalHeader64, 240);
+file_record!(ExportDirectory, 40);
+file_record!(ImportDescriptor, 20);
+file_record!(DelayImportDescriptor, 32);
+file_record!(ResourceDirectory, 16);
+file_record!(ResourceDirectoryEntry, 8);
+file_record!(ResourceDataEntry, 16);
+file_record!(DebugDirectory, 28);
+file_record!(FpoData, 16);
+file_record!(FrameData, 32);
 file_record!(BigObjHeader, 56);
 file_record!(SectionHeader, 40);
 file_record!(Reloc, 10);
@@ -268,8 +420,8 @@ impl<'a> CoffObject<'a> {
         Ok(obj)
     }
 
-    // The linker and librarian already walk the symbol table. Let them
-    // check auxiliary records during that pass instead of scanning twice.
+    // Check auxiliary records while the linker walks the symbol table
+    // to avoid scanning it twice.
     pub(crate) fn parse_headers(data: &'a [u8]) -> Result<Self, String> {
         let big = data.starts_with(ANON_OBJECT);
         let (machine, timestamp, off, nsec, symoff, nsyms) = if big {
@@ -357,12 +509,12 @@ impl<'a> CoffObject<'a> {
     }
 }
 
-fn header<T: FileRecord>(data: &[u8]) -> Option<(&T, &[u8])> {
+pub(crate) fn header<T: FileRecord>(data: &[u8]) -> Option<(&T, &[u8])> {
     let (bytes, rest) = data.split_at_checked(size_of::<T>())?;
     Some((record_from_bytes(bytes), rest))
 }
 
-fn table<'a, T: FileRecord>(
+pub(crate) fn table<'a, T: FileRecord>(
     data: &'a [u8],
     off: usize,
     n: u32,
@@ -393,7 +545,7 @@ fn base64_offset(digits: &[u8]) -> Option<u32> {
 
 #[inline]
 fn string_at(strings: &[u8], offset: u32) -> Result<&[u8], String> {
-    if offset < 4 || offset as usize >= strings.len() {
+    if offset < 4 || strings.len() <= offset as usize {
         return Err(format!("invalid COFF string table offset {offset:#x}"));
     }
     Ok(cstr_at(strings, offset as usize))

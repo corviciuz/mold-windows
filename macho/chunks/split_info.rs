@@ -242,10 +242,8 @@ impl<'a, E: Target> Places<'a, E> {
 
     /// Where a subsection lies, if it is laid out.
     pub(crate) fn isec(&self, id: usize) -> Option<Place> {
-        let isec = &self.ctx.isecs[self.ctx.isecs.resolve(id)];
-        let chunk = isec.output_section()?;
-        let offset = isec.offset();
-        (offset != u32::MAX).then(|| self.chunk(chunk, offset as u64))
+        let (chunk, offset) = self.ctx.isecs[id].output_location(self.ctx)?;
+        Some(self.chunk(chunk, offset))
     }
 
     /// Where a symbol's address lies, as Symbol::addr resolves it
@@ -501,7 +499,8 @@ impl<'a, E: Target> Places<'a, E> {
                 push(out, from, DYLD_CACHE_ADJ_V2_DELTA_32, Some(self.function_got_slot(id)));
             }
         }
-        for fde in &ctx.fdes {
+        for &i in &ctx.eh_frame.fde_indices {
+            let fde = &ctx.fdes[i];
             let off = fde.output_offset as u64;
             let cie = &ctx.cies[fde.cie as usize];
             let func = self.isec(fde.isec as usize).map(|(n, o)| (n, o + fde.func_offset as u64));

@@ -1,7 +1,6 @@
 //! The linker driver: runs the passes in order.
 
 use std::ffi::OsString;
-use std::ops::Range;
 
 use rayon::prelude::*;
 
@@ -123,7 +122,7 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
 
     // Now that we know which object files are to be included to the
     // final output, we can remove unnecessary files.
-    timed!("remove_unreachable_files", passes::remove_unreachable_files(&mut ctx));
+    timed!("remove_unreachable_files", passes::remove_unreachable_files(&ctx));
     passes::remove_swift_reflection_metadata(&mut ctx);
 
     // Handle -r. Since the linker's behavior is quite different from the
@@ -152,7 +151,6 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
         timed!("create_output_sections", passes::create_output_sections(&mut ctx, &moves));
         passes::set_section_alignments(&mut ctx);
         timed!("sort_section_members", passes::sort_section_members(&mut ctx));
-        timed!("compute_section_sizes", passes::compute_section_sizes(&mut ctx));
         timed!("create_synthetic_sections", passes::create_synthetic_sections(&mut ctx, &moves));
         passes::rename_synthetic_sections(&mut ctx);
         passes::add_boundary_sections(&mut ctx);
@@ -263,10 +261,6 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     // code last.
     timed!("sort_section_members", passes::sort_section_members(&mut ctx));
 
-    // Compute sizes of output sections while assigning offsets within
-    // an output section to input sections.
-    timed!("compute_section_sizes", passes::compute_section_sizes(&mut ctx));
-
     // Create linker-synthesized sections such as __stubs or __got, and
     // give them their final names.
     timed!("create_synthetic_sections", passes::create_synthetic_sections(&mut ctx, &moves));
@@ -306,30 +300,19 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     let mut buf = vec![0; output_file::buffer_len(&ctx.args.output, ctx.output_size)];
     let out = output_file::OutputFile::open(&ctx.args.output, 0o777, buf.len());
 
-    // Copy input sections to the output file and apply relocations.
-    copy_chunks(&ctx, &mut buf);
+    let chains = copy_chunks(&ctx, &mut buf);
 
-    // Relocations that failed to apply fail the link before the fixups
-    // are written.
+    // Report relocation errors before any error encoding the relocated
+    // pointers, whose values may be invalid if relocation failed.
     passes::report_text_relocs(&ctx);
     mold_common::error::checkpoint();
-
-    // The fixups, the symbol table (which also fills the string table),
-    // the mach header, the UUID and the code signature follow serially,
-    // in that order, since each depends on the bytes before it.
-    if ctx.use_chained_fixups() {
-        timed!("write_fixup_chains", chunks::chained_fixups::write_fixup_chains(&ctx, &mut buf));
+    if let Err(msg) = chains {
+        mold_common::fatal!("{msg}");
     }
+
     if ctx.chunks.contains(&ChunkId::LocalRelocs) {
         chunks::local_relocs::write(&ctx, &mut buf);
     }
-    if ctx.chunks.contains(&ChunkId::ExternRelocs) {
-        chunks::extern_relocs::write(&ctx, &mut buf);
-    }
-    timed!("apply_optimization_hints", E::apply_optimization_hints(&ctx, &mut buf));
-
-    timed!("copy_symtab", chunks::symtab::copy_symtab(&ctx, &mut buf));
-    chunks::write_mach_header(&ctx, &mut buf);
 
     let sig_start = if ctx.chunks.contains(&ChunkId::CodeSignature) {
         ctx.code_signature.hdr.fileoff as usize
@@ -362,31 +345,56 @@ fn finish<E: Target>(ctx: &Context<E>) {
     mold_common::jobs::release_global_lock();
 }
 
-/// Copies all chunks to the output buffer and applies relocations, in
-/// parallel: the buffer is carved into disjoint per-chunk slices, and
-/// every chunk writes only within its own.
-pub(crate) fn copy_chunks<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
-    let jobs: Vec<(ChunkId, Range<u64>)> = ctx
-        .chunks
-        .iter()
-        .map(|&id| (id, ctx.chunk_header(id)))
-        .filter(|(id, hdr)| {
-            !matches!(
-                id,
-                ChunkId::MachHeader | ChunkId::Symtab | ChunkId::Strtab | ChunkId::CodeSignature
-            ) && !hdr.is_zerofill()
-                // An empty section (every subsection of a coverage
-                // section dead, say) shares its file offset with its
-                // neighbor; it has nothing to copy, and its range would
-                // start inside the neighbor's.
-                && hdr.size != 0
-        })
-        .map(|(id, hdr)| (id, hdr.fileoff..hdr.fileoff + hdr.size))
-        .collect();
-    let ranges: Vec<Range<u64>> = jobs.iter().map(|(_, range)| range.clone()).collect();
-    let slices = output_file::split_ranges(buf, &ranges);
+/// Copy and relocate each chunk and encode its chained pointers while
+/// the worker still owns the chunk's slice of the output.
+fn copy_chunks<E: Target>(ctx: &Context<E>, buf: &mut [u8]) -> Result<(), String> {
+    // The header has no chained pointers and in a -preload image
+    // belongs to no segment.
+    let mut jobs = vec![(ChunkId::MachHeader, None)];
+    for seg in &ctx.segments {
+        let fixup_seg = ctx.uses_chained_fixups().then_some(seg);
+        for &id in &seg.chunks {
+            match id {
+                ChunkId::MachHeader | ChunkId::Symtab | ChunkId::Strtab => continue,
+                // Local relocations read the relocated pointers, and
+                // the signature covers the completed image.
+                ChunkId::LocalRelocs | ChunkId::CodeSignature => continue,
+                _ => {}
+            }
+            let hdr = ctx.chunk_header(id);
+            // An empty section may share its file offset with its neighbor.
+            if hdr.is_zerofill() || hdr.size == 0 {
+                continue;
+            }
+            jobs.push((id, fixup_seg));
+        }
+    }
 
-    let t = ctx.timer("copy_chunks");
-    jobs.par_iter().zip(slices).for_each(|(&(id, _), slice)| chunks::copy_buf(ctx, id, slice));
-    drop(t);
+    // The symbol table writes its strings too. Give it both slices,
+    // even when there are no symbols.
+    let mut ranges = vec![ctx.symtab.hdr.file_range(), ctx.strtab.hdr.file_range()];
+    ranges.extend(jobs.iter().map(|&(id, _)| ctx.chunk_header(id).file_range()));
+    let mut slices = output_file::split_ranges(buf, &ranges);
+    let [syms, strs, slices @ ..] = slices.as_mut_slice() else { unreachable!() };
+
+    let copy = || {
+        let _t = ctx.timer("copy_chunks");
+        jobs.into_par_iter()
+            .zip(slices)
+            .map(|((id, fixup_seg), slice)| {
+                chunks::copy_buf(ctx, id, slice);
+                if let Some(seg) = fixup_seg {
+                    let hdr = ctx.chunk_header(id);
+                    chunks::chained_fixups::write_fixup_chains(ctx, seg, hdr, slice)?;
+                }
+                Ok(())
+            })
+            // Finish every chunk so we get all the relocation diagnostics.
+            .reduce(|| Ok(()), Result::and)
+    };
+    let copy_symtab = || {
+        let _t = ctx.timer("copy_symtab");
+        chunks::symtab::copy_buf(ctx, &ctx.symtab, syms, strs);
+    };
+    rayon::join(copy, copy_symtab).0
 }

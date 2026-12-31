@@ -209,6 +209,22 @@ impl OptimizationHint {
     }
 }
 
+/// A run of hints for one subsection. Keep the ULEB128 records in
+/// the object file: Chromium has over eleven million of them.
+#[derive(Debug)]
+pub struct HintRange {
+    pub isec: u32,
+    start: usize,
+    size: u32,
+}
+
+impl HintRange {
+    pub fn hints(&self, file: &ObjectFile) -> impl Iterator<Item = OptimizationHint> {
+        let mut data = &file.mf.data()[self.start..][..self.size as usize];
+        std::iter::from_fn(move || OptimizationHint::read(&mut data))
+    }
+}
+
 /// A relocatable object file.
 #[derive(Debug)]
 pub struct ObjectFile {
@@ -267,8 +283,8 @@ pub struct ObjectFile {
     /// LC_DATA_IN_CODE entries: (file offset in the object, length,
     /// kind).
     pub dice: Vec<(u32, u16, u16)>,
-    /// The LC_LINKER_OPTIMIZATION_HINT payloads, still ULEB128-encoded.
-    pub loh: Vec<&'static [u8]>,
+    /// LC_LINKER_OPTIMIZATION_HINT runs in subsection order.
+    pub loh: Vec<HintRange>,
 }
 
 impl ObjectFile {
@@ -321,43 +337,10 @@ impl ObjectFile {
         self.origin == ObjectOrigin::LtoInput
     }
 
-    /// Decode hints as we apply them or copy them to a -r output.
-    /// Keeping them all decoded would cost hundreds of megabytes on
-    /// large links such as Chromium.
-    pub fn optimization_hints(&self) -> impl Iterator<Item = OptimizationHint> {
-        self.loh
-            .iter()
-            .copied()
-            .flat_map(|mut data| std::iter::from_fn(move || OptimizationHint::read(&mut data)))
-    }
-
-    /// The subsection holding a linker optimization hint's instructions,
-    /// if the hint is one to apply: one to three instructions, 4-byte
-    /// aligned, in one subsection of code and within 64 KiB of each
-    /// other, and not across a symbol even in a section without
-    /// MH_SUBSECTIONS_VIA_SYMBOLS, which is one subsection here. ld64
-    /// applies no other hint either.
-    pub fn hint_subsec(&self, isecs: &[InputSection], addrs: &[u64]) -> Option<usize> {
-        let lo = *addrs.iter().min()?;
-        let hi = *addrs.iter().max()?;
-        let (id, _) = self.find_subsec(isecs, lo)?;
-        let isec = &isecs[id];
-        let is_code = isec.hdr(self).flags.get() & S_ATTR_PURE_INSTRUCTIONS != 0;
-        let spans_symbol = || {
-            self.mach_syms.iter().any(|msym| {
-                !msym.is_stab()
-                    && msym.ty() == N_SECT
-                    && msym.sect as u32 == isec.shndx + 1
-                    && lo < msym.value.get()
-                    && msym.value.get() <= hi
-            })
-        };
-        (is_code
-            && addrs.iter().all(|a| a.is_multiple_of(4))
-            && hi - lo <= 0xffff
-            && hi + 4 <= isec.input_addr as u64 + isec.size as u64
-            && (self.subsections_via_symbols || !isec.has_offset_label() || !spans_symbol()))
-        .then_some(id)
+    /// Decode just this subsection's hints as we relocate it.
+    pub fn optimization_hints(&self, id: usize) -> impl Iterator<Item = OptimizationHint> {
+        let i = self.loh.partition_point(|r| (r.isec as usize) < id);
+        self.loh[i..].iter().take_while(move |r| r.isec as usize == id).flat_map(|r| r.hints(self))
     }
 
     /// The object's local symbols the output's symbol table lists, in
@@ -1325,7 +1308,7 @@ pub struct StagedObject {
     /// LC_DATA_IN_CODE entries: (file offset in the object, length,
     /// kind).
     pub dice: Vec<(u32, u16, u16)>,
-    pub loh: Vec<&'static [u8]>,
+    pub loh: Vec<HintRange>,
 }
 
 /// The MachSym index ranges of an object's local (with stab) and external
@@ -1424,7 +1407,7 @@ struct LoadCommands {
     linker_options: Vec<Vec<Vec<u8>>>,
     platform_versions: Vec<PlatformVersion>,
     dice: Vec<(u32, u16, u16)>,
-    loh: Vec<&'static [u8]>,
+    loh: Vec<LinkEditDataCommand>,
 }
 
 impl LoadCommands {
@@ -1480,9 +1463,7 @@ impl LoadCommands {
                     }
                 }
                 LC_LINKER_OPTIMIZATION_HINT => {
-                    let cmd = LinkEditDataCommand::parse(bytes);
-                    let off = cmd.dataoff.get() as usize;
-                    cmds.loh.push(&data[off..off + cmd.datasize.get() as usize]);
+                    cmds.loh.push(LinkEditDataCommand::parse(bytes));
                 }
                 _ => {}
             }
@@ -1603,7 +1584,7 @@ pub fn stage_object<E: Target>(
         objc_image_info,
         has_debug_info,
         dice: cmds.dice,
-        loh: cmds.loh,
+        loh: Vec::new(),
     };
 
     let bare = bare_sections(sect_hdrs, &obj.mach_syms, strtab, obj.subsections_via_symbols);
@@ -1614,6 +1595,12 @@ pub fn stage_object<E: Target>(
     obj.check_init_pointers();
     obj.parse_unwind_info::<E>(kept_fdes);
     obj.find_symbol_subsecs(&sect_isecs);
+    // A -r link passes hints through to the next link. Final images
+    // bound for the dyld shared cache ignore them because moving their
+    // segments apart can put an optimized reference out of range.
+    if relocatable || (E::CPUTYPE == CPU_TYPE_ARM64 && !args.ignore_optimization_hints) {
+        obj.read_optimization_hints(&cmds.loh);
+    }
     obj
 }
 
@@ -1934,6 +1921,71 @@ impl StagedObject {
             self.mach_syms.iter().map(|s| find(s).unwrap_or(crate::symbol::NONE)).collect();
     }
 
+    /// The subsection holding a linker optimization hint's instructions,
+    /// if the hint is one to apply: one to three instructions, 4-byte
+    /// aligned, in one subsection of code and within 64 KiB of each
+    /// other, and not across a symbol even in a section without
+    /// MH_SUBSECTIONS_VIA_SYMBOLS, which is one subsection here. ld64
+    /// applies no other hint either.
+    fn hint_subsec(&self, addrs: &[u64]) -> Option<usize> {
+        let lo = *addrs.iter().min()?;
+        let hi = *addrs.iter().max()?;
+        // Clang emits a function's hints together. Usually the previous
+        // hint already found this subsection.
+        let prev = self.loh.last().map(|r| r.isec as usize);
+        let id = prev
+            .filter(|&id| {
+                let isec = &self.isecs[id];
+                lo.wrapping_sub(isec.input_addr as u64) < isec.size as u64
+            })
+            .or_else(|| self.find_subsec(&self.isecs, lo).map(|(id, _)| id))?;
+        let isec = &self.isecs[id];
+        let is_code =
+            self.sect_hdrs[isec.shndx as usize].flags.get() & S_ATTR_PURE_INSTRUCTIONS != 0;
+        let spans_symbol = || {
+            self.mach_syms.iter().any(|msym| {
+                !msym.is_stab()
+                    && msym.ty() == N_SECT
+                    && msym.sect as u32 == isec.shndx + 1
+                    && lo < msym.value.get()
+                    && msym.value.get() <= hi
+            })
+        };
+        (is_code
+            && addrs.iter().all(|a| a.is_multiple_of(4))
+            && hi - lo <= 0xffff
+            && hi + 4 <= isec.input_addr as u64 + isec.size as u64
+            && (self.subsections_via_symbols || !isec.has_offset_label() || !spans_symbol()))
+        .then_some(id)
+    }
+
+    /// Index runs of hints by subsection. Assembly can interleave
+    /// different functions' hints, so keep the runs for each subsection
+    /// in input order.
+    fn read_optimization_hints(&mut self, cmds: &[LinkEditDataCommand]) {
+        for cmd in cmds {
+            let start = cmd.dataoff.get() as usize;
+            let end = start + cmd.datasize.get() as usize;
+            let mut data = &self.mf.data()[start..end];
+            while !data.is_empty() {
+                let off = end - data.len();
+                let Some(hint) = OptimizationHint::read(&mut data) else { break };
+                let Some(id) = self.hint_subsec(hint.addrs()) else { continue };
+                let size = (end - data.len() - off) as u32;
+                if let Some(r) = self.loh.last_mut()
+                    && r.isec == id as u32
+                    && off != start
+                    && r.start + r.size as usize == off
+                {
+                    r.size += size;
+                } else {
+                    self.loh.push(HintRange { isec: id as u32, start: off, size });
+                }
+            }
+        }
+        self.loh.sort_by_key(|r| r.isec);
+    }
+
     /// Record global names in the index. Read the local names when
     /// initializing their symbols, once the file has a range of IDs.
     pub fn register_global_symbols<'a>(&'a mut self, bins: &mut Bins<&'a mut SymbolId>) -> usize {
@@ -1960,8 +2012,6 @@ impl StagedObject {
     /// archive members the link doesn't use included: it drops each
     /// __LD section it doesn't know, and aligns the constants of a
     /// __DATA,__cfstring to a pointer whatever the section says.
-    /// Staging runs in parallel, so reader::load_objects asks each
-    /// object for the diagnostics after it, in input order.
     pub fn warn_about_sections(&self) {
         for (i, hdr) in self.sect_hdrs.iter().enumerate() {
             if is_unknown_ld_section(hdr) {
@@ -2120,6 +2170,9 @@ impl StagedObject {
                 rel.set_target(RelocTarget::Section(isec_base as u32 + local));
             }
         }
+        for range in &mut self.loh {
+            range.isec += isec_base as u32;
+        }
         for sub in &mut self.subsecs {
             *sub += isec_base as u32;
         }
@@ -2212,51 +2265,21 @@ impl StagedObject {
     }
 }
 
-/// Rebuilds each subsection's compact-unwind record range after the
-/// records vector was compacted; the records stay grouped by
-/// subsection, so one walk over runs restores every range.
-pub fn refresh_unwind_ranges<E: Target>(ctx: &mut Context<E>) {
-    let mut i = 0;
-    while i < ctx.unwind_records.len() {
-        let isec = ctx.unwind_records[i].isec;
-        let start = i;
-        while i < ctx.unwind_records.len() && ctx.unwind_records[i].isec == isec {
-            i += 1;
-        }
-        ctx.isecs[isec as usize].unwind_offset = start as u32;
-        ctx.isecs[isec as usize].nunwind = (i - start) as u32;
-    }
-}
-
-/// Drops the unwind records and FDEs of the subsections that are no
-/// longer alive, and refreshes the ranges of the records that stay.
-pub fn remove_dead_unwind_info<E: Target>(ctx: &mut Context<E>) {
-    // Remap the record-to-FDE links around the dropped FDEs.
-    let mut fde_map = vec![usize::MAX; ctx.fdes.len()];
-    let mut kept_fdes = Vec::new();
-    let fdes = std::mem::take(&mut ctx.fdes);
-    for (i, fde) in fdes.into_iter().enumerate() {
-        if ctx.isecs[fde.isec as usize].is_alive() {
-            fde_map[i] = kept_fdes.len();
-            kept_fdes.push(fde);
-        }
-    }
-    ctx.fdes = kept_fdes;
-    let isecs = &ctx.isecs;
-    let map = &fde_map;
-    ctx.unwind_records.retain_mut(|rec| {
-        if !isecs[rec.isec as usize].is_alive() {
-            return false;
-        }
-        if rec.fde_idx != UNWIND_NONE {
-            // usize::MAX (a dropped FDE) narrows to UNWIND_NONE.
-            rec.fde_idx = map[rec.fde_idx as usize] as u32;
-        }
-        true
+/// The personality functions referenced by live unwind records. Keep
+/// the input records in place so that removing an archive member or
+/// dead-stripping a function leaves all other ranges and FDE indices
+/// intact. Only records naming a personality need a liveness check.
+pub(crate) fn unwind_personalities<E: Target>(
+    ctx: &Context<E>,
+) -> impl ParallelIterator<Item = SymbolId> + '_ {
+    let records = ctx
+        .unwind_records
+        .par_iter()
+        .filter_map(|rec| rec.personality().filter(|_| ctx.isecs[rec.isec].is_alive()));
+    let fdes = ctx.fdes.par_iter().filter_map(|fde| {
+        ctx.cies[fde.cie as usize].personality.filter(|_| ctx.isecs[fde.isec].is_alive())
     });
-
-    // The compaction moved the surviving records; refresh the ranges.
-    refresh_unwind_ranges(ctx);
+    records.chain(fdes)
 }
 
 /// Points every symbol defined in a merged-away subsection at the
@@ -3029,11 +3052,11 @@ pub fn trace_file<E: Target>(ctx: &mut Context<E>, name: &[u8]) {
     }
 }
 
-/// Notes the file of a library loaded as another's re-export for the
-/// -dependency_info file, which names it.
-fn note_reexport_file<E: Target>(ctx: &mut Context<E>, path: &Path) {
+/// Record input paths cheaply in command line order. The dependency
+/// file writer sorts and deduplicates the paths after the link.
+pub fn note_dependency<E: Target>(ctx: &mut Context<E>, path: &'static Path) {
     if ctx.args.dependency_info.is_some() {
-        ctx.reexport_files.push(path.to_path_buf());
+        ctx.dependency_files.push(path);
     }
 }
 
@@ -3179,7 +3202,7 @@ impl ReexportWalk<'_> {
         if ctx.args.trace || ctx.args.dependency_info.is_some() {
             let found = resolve_dylib_ref(ctx, &r.name, &r.loader, &r.loader_rpaths, true);
             if let Some(mf) = found {
-                note_reexport_file(ctx, &mf.name);
+                note_dependency(ctx, &mf.name);
             }
             let found = found.map(|mf| mold_common::path::path_bytes(&mf.name).to_vec());
             trace_file(ctx, found.as_deref().unwrap_or(&r.name));
@@ -3215,7 +3238,7 @@ impl ReexportWalk<'_> {
             return;
         }
         trace_file(ctx, mold_common::path::path_bytes(&dep.name));
-        note_reexport_file(ctx, &dep.name);
+        note_dependency(ctx, &dep.name);
 
         if ty == FileType::Tapi {
             let Some(stub) = load_tbd(ctx, dep) else { return };

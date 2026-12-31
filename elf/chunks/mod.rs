@@ -26,6 +26,11 @@ pub mod gotplt;
 pub mod hash;
 pub mod interp;
 pub mod merged;
+pub mod mips_abiflags;
+pub mod mips_got;
+pub mod mips_la25;
+pub mod mips_reginfo;
+pub mod mips_rld_map;
 pub mod note_package;
 pub mod note_property;
 pub mod opd;
@@ -118,6 +123,11 @@ pub enum ChunkId {
     GnuAttributes,
     RiscvAttributes,
     ArmExidx,
+    MipsAbiFlags,
+    MipsGot,
+    MipsLa25,
+    MipsReginfo,
+    MipsRldMap,
     Ppc64SaveRestore,
     Ppc64Opd,
     GdbIndex,
@@ -272,6 +282,9 @@ fn write_ehdr<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     ehdr.e_ident[EI_CLASS as usize] = if E::IS_64 { ELFCLASS64 } else { ELFCLASS32 } as u8;
     ehdr.e_ident[EI_DATA as usize] = if E::IS_LITTLE { ELFDATA2LSB } else { ELFDATA2MSB } as u8;
     ehdr.e_ident[EI_VERSION as usize] = EV_CURRENT as u8;
+    if E::IS_MIPS && !ctx.plt.symbols.is_empty() {
+        ehdr.e_ident[EI_ABIVERSION as usize] = 1;
+    }
     ehdr.e_machine.set(E::E_MACHINE as u16);
     ehdr.e_version.set(EV_CURRENT);
     ehdr.e_entry.set(entry_addr(ctx));
@@ -436,6 +449,14 @@ fn create_phdr<E: Target>(ctx: &Context<E>) -> Vec<ElfPhdr<E>> {
     // Create a PT_INTERP.
     if let Some(osec) = &ctx.interp {
         define(&mut vec, PT_INTERP, PF_R, &osec.shdr);
+    }
+
+    if let Some(sec) = &ctx.mips_abiflags {
+        define(&mut vec, PT_MIPS_ABIFLAGS, PF_R, &sec.hdr.shdr);
+    }
+    if let Some(sec) = &ctx.mips_reginfo {
+        let ty = if E::IS_64 { PT_MIPS_OPTIONS } else { PT_MIPS_REGINFO };
+        define(&mut vec, ty, PF_R, &sec.hdr.shdr);
     }
 
     // Readers use p_align to find the next note, so notes with
@@ -686,6 +707,7 @@ pub fn compute_section_size<E: Target>(ctx: &mut Context<E>, id: ChunkId) {
         ChunkId::Output(id) => output_section::compute_section_size(ctx, id),
         ChunkId::Merged(id) => merged::compute_section_size(ctx, id),
         ChunkId::ArmExidx => arm_exidx::compute_section_size(ctx),
+        ChunkId::MipsGot => mips_got::compute_section_size(ctx),
         _ => {}
     }
 }
@@ -695,6 +717,7 @@ pub fn num_dynrels<E: Target>(ctx: &Context<E>, id: ChunkId) -> u64 {
     match id {
         ChunkId::Output(id) => output_section::num_dynrels(ctx, id),
         ChunkId::Got => got::num_dynrels(ctx),
+        ChunkId::MipsGot => mips_got::num_dynrels(ctx),
         ChunkId::Copyrel => ctx.copyrel.symbols.len() as u64,
         ChunkId::CopyrelRelro => ctx.copyrel_relro.symbols.len() as u64,
         ChunkId::Ppc64Opd => opd::num_dynrels(ctx),
@@ -708,16 +731,18 @@ pub fn relr_offsets<E: Target>(ctx: &mut Context<E>, id: ChunkId) -> Vec<u64> {
     match id {
         ChunkId::Output(id) => output_section::relr_offsets(ctx, id),
         ChunkId::Got => got::relr_offsets(ctx),
+        ChunkId::MipsGot => mips_got::relr_offsets(ctx),
         ChunkId::Ppc64Opd => opd::relr_offsets(ctx),
         _ => Vec::new(),
     }
 }
 
 /// Writes a chunk's dynamic relocations to its assigned output slots.
-pub fn write_dynrels<E: Target>(ctx: &Context<E>, id: ChunkId, out: &mut [ElfRel<E>]) {
+pub fn write_dynrels<E: Target>(ctx: &Context<E>, id: ChunkId, out: &mut [ElfDynRel<E>]) {
     match id {
         ChunkId::Output(id) => output_section::write_dynrels(ctx, id, out),
         ChunkId::Got => got::write_dynrels(ctx, out),
+        ChunkId::MipsGot => mips_got::write_dynrels(ctx, out),
         ChunkId::Copyrel => copyrel::write_dynrels(ctx, &ctx.copyrel, out),
         ChunkId::CopyrelRelro => copyrel::write_dynrels(ctx, &ctx.copyrel_relro, out),
         ChunkId::Ppc64Opd => opd::write_dynrels(ctx, out),
@@ -730,6 +755,7 @@ pub fn compute_symtab_size<E: Target>(ctx: &mut Context<E>, id: ChunkId) {
     match id {
         ChunkId::Output(id) => output_section::compute_symtab_size(ctx, id),
         ChunkId::Got => got::compute_symtab_size(ctx),
+        ChunkId::MipsGot => mips_got::compute_symtab_size(ctx),
         ChunkId::Plt => plt::compute_symtab_size(ctx),
         ChunkId::PltGot => pltgot::compute_symtab_size(ctx),
         _ => {}
@@ -741,6 +767,7 @@ pub fn populate_symtab<E: Target>(ctx: &Context<E>, id: ChunkId, block: &mut Sym
     match id {
         ChunkId::Output(id) => output_section::populate_symtab(ctx, id, block),
         ChunkId::Got => got::populate_symtab(ctx, block),
+        ChunkId::MipsGot => mips_got::populate_symtab(ctx, block),
         ChunkId::Plt => plt::populate_symtab(ctx, block),
         ChunkId::PltGot => pltgot::populate_symtab(ctx, block),
         _ => {}
@@ -762,6 +789,11 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
         }
         ChunkId::Interp => interp::copy_buf(ctx, buf),
         ChunkId::Got => got::copy_buf(ctx, buf),
+        ChunkId::MipsAbiFlags => mips_abiflags::copy_buf(ctx, buf),
+        ChunkId::MipsGot => mips_got::copy_buf(ctx, buf),
+        ChunkId::MipsLa25 => mips_la25::copy_buf(ctx, buf),
+        ChunkId::MipsReginfo => mips_reginfo::copy_buf(ctx, buf),
+        ChunkId::MipsRldMap => mips_rld_map::copy_buf(ctx, buf),
         ChunkId::GotPlt => gotplt::copy_buf(ctx, buf),
         ChunkId::RelPlt => relplt::copy_buf(ctx, buf),
         ChunkId::RelDyn => reldyn::copy_buf(ctx, buf),

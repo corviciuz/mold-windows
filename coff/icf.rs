@@ -24,7 +24,7 @@ use crate::symbol::{Origin, SymbolId};
 
 fn is_eligible<E: Target>(ctx: &Context<E>, sec: &InputSection) -> bool {
     if !sec.is_comdat()
-        || !sec.is_output()
+        || !sec.is_live_code_or_data()
         || sec.size == 0
         || sec.flags & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0
     {
@@ -33,10 +33,7 @@ fn is_eligible<E: Target>(ctx: &Context<E>, sec: &InputSection) -> bool {
     let name = name_without_suffix(sec.name);
     // The number of CRT registrations matters, and the TLS template
     // is copied to writable memory for each thread.
-    if matches!(name, b".CRT" | b".tls" | b".ctors" | b".dtors")
-        || name.starts_with(b".ctors.")
-        || name.starts_with(b".dtors.")
-    {
+    if matches!(name, b".CRT" | b".tls") {
         return false;
     }
     // /section applies to the output name after /merge.
@@ -48,9 +45,6 @@ fn is_eligible<E: Target>(ctx: &Context<E>, sec: &InputSection) -> bool {
         return false;
     }
 
-    if ctx.args.icf_safe {
-        return !sec.address_taken.load(Relaxed);
-    }
     // /opt:icf permits folding even address-taken functions, unwind
     // tables and vtables. Other read-only data needs an explicit
     // indication that its address is insignificant.
@@ -171,10 +165,11 @@ fn gather_sections<E: Target>(ctx: &Context<E>) -> Vec<SectionId> {
 }
 
 // Match associated COMDATs by name, breaking ties in input order.
-// Ignore CodeView records. Normally a function has at most two other
+// Ignore debug records. Normally a function has at most two other
 // children, .pdata and .xdata, so avoid a heap allocation in that case.
 fn for_each_child(file: &InputFile, sec: &InputSection, mut f: impl FnMut(u32)) {
-    let mut children = file.children(sec).filter(|&i| file.sections[i as usize].is_output());
+    let mut children =
+        file.children(sec).filter(|&i| file.sections[i as usize].is_live_code_or_data());
     let Some(a) = children.next() else { return };
     let Some(b) = children.next() else { return f(a) };
     let key = |i: u32| (file.sections[i as usize].name, i);
@@ -216,13 +211,8 @@ impl<E: Target> Icf for Context<E> {
             }
         };
 
-        let hash_name = if self.args.mingw && sec.flags & IMAGE_SCN_MEM_EXECUTE != 0 {
-            name_without_suffix(sec.name)
-        } else {
-            sec.name
-        };
-        h.update(&hash_name.len().to_ne_bytes());
-        h.update(hash_name);
+        h.update(&sec.name.len().to_ne_bytes());
+        h.update(sec.name);
         h.update(&(sec.flags & OUTPUT_FLAGS).to_ne_bytes());
         let data = sec.data(file);
         h.update(&data.len().to_ne_bytes());
@@ -407,10 +397,10 @@ mod tests {
         assert_eq!(ctx.section(first(0)).alignment(), 64);
         for i in 0..3 {
             let s = &ctx.files[1].sections[i];
-            assert!(s.is_live() && !s.is_output());
+            assert!(s.is_live() && !s.is_output(&ctx.args));
             assert_eq!(s.replacement(), Some(first(i)));
-            assert!(ctx.section(first(i)).is_output());
-            assert!(ctx.files[2].sections[i].is_output());
+            assert!(ctx.section(first(i)).is_output(&ctx.args));
+            assert!(ctx.files[2].sections[i].is_output(&ctx.args));
         }
     }
 
@@ -427,9 +417,9 @@ mod tests {
         }
         fold_identical_sections(&ctx);
         for i in 0..N {
-            assert!(ctx.section(first(i)).is_output());
+            assert!(ctx.section(first(i)).is_output(&ctx.args));
             assert_eq!(ctx.files[1].sections[i].replacement(), Some(first(i)));
-            assert!(ctx.files[2].sections[i].is_output());
+            assert!(ctx.files[2].sections[i].is_output(&ctx.args));
         }
     }
 
@@ -470,7 +460,7 @@ mod tests {
         assert_eq!(ctx.section(first(6)).replacement(), Some(first(4)));
         assert_eq!(ctx.section(first(11)).replacement(), Some(first(10)));
         for i in [0, 1, 3, 4, 5, 7, 8, 9, 10, 12] {
-            assert!(ctx.section(first(i)).is_output());
+            assert!(ctx.section(first(i)).is_output(&ctx.args));
         }
     }
 
@@ -503,9 +493,9 @@ mod tests {
         fold_identical_sections(&ctx);
         assert_eq!(ctx.section(first(1)).replacement(), Some(first(0)));
         for i in 2..10 {
-            assert!(ctx.section(first(i)).is_output());
+            assert!(ctx.section(first(i)).is_output(&ctx.args));
         }
-        assert!(ctx.files[1].sections[0].is_output());
+        assert!(ctx.files[1].sections[0].is_output(&ctx.args));
     }
 
     #[test]
@@ -521,8 +511,8 @@ mod tests {
             (b".text", &[0, 1, u32::MAX]),
         ]));
         fold_identical_sections(&ctx);
-        assert!(ctx.section(first(2)).is_output());
-        assert!(ctx.section(first(3)).is_output());
+        assert!(ctx.section(first(2)).is_output(&ctx.args));
+        assert!(ctx.section(first(3)).is_output(&ctx.args));
         assert_eq!(ctx.section(first(4)).replacement(), Some(first(2)));
     }
 

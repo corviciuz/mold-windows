@@ -5,13 +5,15 @@ use std::cmp::Ordering;
 
 use mold_common::endian::{write_ul16, write_ul32};
 use mold_common::output_file::split_at_offsets;
+use mold_common::parallel::extend_batches;
 use rayon::prelude::*;
 
 use super::symbols::ModuleData;
-use super::{Public, hash_string_v1};
+use super::{Public, assign_offsets, hash_string_v1};
 
 const S_PUB32: u16 = 0x110e;
 const BUCKETS: usize = 4096;
+const BATCH: usize = 1024;
 
 struct Entry<'a> {
     name: &'a [u8],
@@ -58,16 +60,18 @@ impl Gsi {
     }
 
     fn from_sorted(entries: Vec<Entry<'_>>) -> Self {
-        let mut offsets = Vec::with_capacity(entries.len());
-        let mut buckets = Vec::new();
-        let mut previous = None;
-        for entry in entries {
-            if previous != Some(entry.bucket) {
-                buckets.push((entry.bucket, offsets.len() as u32));
-                previous = Some(entry.bucket);
-            }
-            offsets.push(entry.offset);
-        }
+        let mut offsets = vec![0; entries.len()];
+        let buckets = entries
+            .par_iter()
+            .zip(&mut offsets)
+            .enumerate()
+            .with_min_len(BATCH)
+            .filter_map(|(i, (entry, offset))| {
+                *offset = entry.offset;
+                (i == 0 || entries[i - 1].bucket != entry.bucket)
+                    .then_some((entry.bucket, i as u32))
+            })
+            .collect();
         Self { offsets, buckets }
     }
 
@@ -85,10 +89,12 @@ impl Gsi {
         write_ul32(&mut header[8..], records.len() as u32);
         write_ul32(&mut header[12..], table.len() as u32);
 
-        for (offset, record) in self.offsets.into_iter().zip(records.as_chunks_mut::<8>().0) {
-            write_ul32(record, offset + 1); // one based
-            write_ul32(&mut record[4..], 1); // reference count
-        }
+        records.par_chunks_exact_mut(8).zip_eq(self.offsets).with_min_len(BATCH).for_each(
+            |(record, offset)| {
+                write_ul32(record, offset + 1); // one based
+                write_ul32(&mut record[4..], 1); // reference count
+            },
+        );
 
         let (bitmap, starts) = table.split_at_mut(BITMAP_SIZE);
         for ((bucket, first), slot) in self.buckets.into_iter().zip(starts.as_chunks_mut::<4>().0) {
@@ -120,9 +126,11 @@ impl Psi {
         write_ul32(&mut header[4..], addresses.len() as u32);
         // No incremental link thunks. Leave the remaining fields zero.
         self.hash.write(hash);
-        for (offset, slot) in self.addresses.into_iter().zip(addresses.as_chunks_mut::<4>().0) {
-            write_ul32(slot, offset);
-        }
+        addresses
+            .par_chunks_exact_mut(4)
+            .zip_eq(self.addresses)
+            .with_min_len(BATCH)
+            .for_each(|(slot, offset)| write_ul32(slot, offset));
     }
 }
 
@@ -155,8 +163,6 @@ pub(super) struct Publics<'a> {
     batches: Vec<u64>,
     size: u32,
 }
-
-const BATCH: usize = 1024;
 
 impl Publics<'_> {
     fn write(self, data: &mut [u8]) {
@@ -212,31 +218,27 @@ pub(super) fn globals<'a>(
     modules: &mut [ModuleData],
     publics: Publics<'a>,
 ) -> Result<(Gsi, Records<'a>), String> {
-    // Discard common UDTs and constants in parallel before combining
-    // the batches. Both passes keep the first copy in input order.
-    const MODULES_PER_BATCH: usize = 1024;
-    if modules.len() > MODULES_PER_BATCH {
-        modules.par_chunks_mut(MODULES_PER_BATCH).for_each(ModuleData::deduplicate);
-    }
     ModuleData::deduplicate(modules);
 
-    let mut entries = Vec::with_capacity(modules.iter().map(|m| m.globals().len()).sum());
-    let mut size = publics.size;
-    let mut offsets = Vec::with_capacity(modules.len());
-    for module in modules {
-        offsets.push(u64::from(size - publics.size));
-        for (name, record) in module.globals() {
-            entries.push(Entry { name, offset: size, bucket: 0 });
-            size = size
-                .checked_add(record.size(name) as u32)
-                .ok_or("PDB symbol stream exceeds 4 GiB")?;
-        }
-    }
+    // Only the prefix sum of the module sizes needs to run in sequence.
+    let mut offsets: Vec<u64> = modules
+        .par_iter()
+        .map(|m| m.globals().map(|(name, record)| record.size(name) as u64).sum())
+        .collect();
+    let total = assign_offsets(&mut offsets);
+    let size = u32::try_from(u64::from(publics.size) + total)
+        .map_err(|_| "PDB symbol stream exceeds 4 GiB")?;
 
-    // Long C++ procedure names are scattered across the input files.
-    // Hash them in parallel once we know the record offsets.
-    entries.par_iter_mut().for_each(|e| e.bucket = bucket(e.name));
-
+    let batches = modules.iter().zip(&offsets).map(|(m, &base)| {
+        let mut pos = publics.size + base as u32;
+        m.globals().map(move |(name, record)| {
+            let entry = Entry::new(name, pos);
+            pos += record.size(name) as u32;
+            entry
+        })
+    });
+    let mut entries = Vec::new();
+    extend_batches(&mut entries, batches);
     Ok((Gsi::new(entries), Records { publics, offsets, size }))
 }
 
@@ -250,18 +252,16 @@ impl Records<'_> {
         debug_assert_eq!(dst.len(), self.size());
         debug_assert_eq!(modules.len(), self.offsets.len());
         let (pubs, rest) = dst.split_at_mut(self.publics.size as usize);
-        let write_globals = || {
-            let blocks = split_at_offsets(rest, &self.offsets);
-            modules.par_iter().zip(blocks).for_each(|(module, mut dst)| {
-                for (name, record) in module.globals() {
-                    let (out, tail) = dst.split_at_mut(record.size(name));
-                    record.write(name, out);
-                    dst = tail;
-                }
-                debug_assert!(dst.is_empty());
-            });
-        };
-        rayon::join(|| self.publics.write(pubs), write_globals);
+        self.publics.write(pubs);
+        let blocks = split_at_offsets(rest, &self.offsets);
+        modules.par_iter().zip(blocks).for_each(|(module, mut dst)| {
+            for (name, record) in module.globals() {
+                let (out, tail) = dst.split_at_mut(record.size(name));
+                record.write(name, out);
+                dst = tail;
+            }
+            debug_assert!(dst.is_empty());
+        });
     }
 }
 

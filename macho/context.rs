@@ -94,6 +94,8 @@ pub struct Context<E: Target> {
     pub objs: Vec<ObjectFile>,
     pub dylibs: Vec<DylibFile>,
     pub symbols: SymbolTable,
+    /// Tentative definitions from the final resolution round, in input order.
+    pub common_symbols: Vec<SymbolId>,
     /// All input sections, in one arena.
     pub isecs: crate::input_sections::InputSections,
     /// The object that owns the linker-synthesized sections and
@@ -108,13 +110,13 @@ pub struct Context<E: Target> {
     pub autolink_priority: u32,
     /// Files already loaded, so a library named twice (command line
     /// plus auto-link) is read once.
-    pub visited_files: std::collections::HashSet<std::path::PathBuf>,
+    pub visited_files: hashbrown::HashSet<&'static std::path::Path>,
     /// Files a library option named, including auto-link options,
     /// distinct from the files read through -filelist.
     pub named_libraries: hashbrown::HashSet<&'static std::path::Path>,
-    /// Under -dependency_info, the files of the libraries loaded as
-    /// another's re-exports, as found (see load_reexports).
-    pub reexport_files: Vec<std::path::PathBuf>,
+    /// Under -dependency_info, all inputs including unused archives,
+    /// external members of thin archives and re-exported libraries.
+    pub dependency_files: Vec<&'static std::path::Path>,
     /// Under -dependency_info, the files a search for an input looked
     /// for and did not find (see reader::Prober).
     pub missing_files: std::sync::Mutex<Vec<std::path::PathBuf>>,
@@ -259,6 +261,7 @@ impl<E: Target> Context<E> {
             objs: Vec::new(),
             dylibs: Vec::new(),
             symbols: SymbolTable::default(),
+            common_symbols: Vec::new(),
             isecs: Default::default(),
             internal_obj: None,
             priority_counter: 0,
@@ -266,9 +269,9 @@ impl<E: Target> Context<E> {
             lto_plugin: None,
             lto_modules: Vec::new(),
             lto_inputs: Vec::new(),
-            visited_files: std::collections::HashSet::new(),
+            visited_files: hashbrown::HashSet::new(),
             named_libraries: hashbrown::HashSet::new(),
-            reexport_files: Vec::new(),
+            dependency_files: Vec::new(),
             missing_files: Default::default(),
             processed_linker_options: std::collections::HashSet::new(),
             cmdline_linker_options: None,
@@ -373,12 +376,12 @@ impl<E: Target> Context<E> {
     /// classic dyld rebase/bind opcodes: it is laid out for them, and
     /// no unaligned pointer turned an x86-64 image's to classic dyld
     /// info.
-    pub fn use_chained_fixups(&self) -> bool {
+    pub fn uses_chained_fixups(&self) -> bool {
         self.args.fixup_chains && !self.chained_fixups.disabled
     }
 
     /// Only the dyld shared cache separates data that needs signing.
-    pub fn use_auth_segments(&self) -> bool {
+    pub fn uses_auth_segments(&self) -> bool {
         E::ARM64E && self.args.shared_region && !self.args.is_kernel_or_kext()
     }
 

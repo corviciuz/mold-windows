@@ -9,12 +9,31 @@ use crate::chunks::ChunkId;
 use crate::chunks::output_section::{Piece, add};
 use crate::coff::*;
 use crate::context::Context;
+use crate::input_files::FileId;
+use crate::symbol::Origin;
 
-pub fn collect<E: Target>(ctx: &Context<E>) -> Vec<u8> {
+// The target can be in DWARF, which has no address yet. A reference
+// to a section moves with the image regardless of its final RVA.
+fn needs_base_reloc<E: Target>(ctx: &Context<E>, file: FileId, raw: u32) -> bool {
+    let obj = &ctx.files[file.index()];
+    let id = obj.symbols[raw as usize];
+    if !id.is_global() {
+        return matches!(obj.local_origin(file, raw), Origin::Section(..));
+    }
+    let sym = &ctx.symbols[ctx.canonical(id)];
+    match sym.origin {
+        Origin::Section(..) | Origin::ImageBase => true,
+        Origin::Chunk(id) | Origin::ChunkEnd(id) => ctx.chunk_location(id).size != 0,
+        _ => sym.addr.is_some_and(|a| a.section != 0),
+    }
+}
+
+pub(super) fn collect<E: Target>(ctx: &Context<E>) -> Vec<u8> {
     if ctx.args.fixed {
         return Vec::new();
     }
     let _t = ctx.timer("base_relocations");
+    let pointer = if E::IS_64 { IMAGE_REL_BASED_DIR64 } else { IMAGE_REL_BASED_HIGHLOW };
     let mut relocs: Vec<_> = ctx
         .output_sections
         .par_iter()
@@ -23,49 +42,31 @@ pub fn collect<E: Target>(ctx: &Context<E>) -> Vec<u8> {
                 let rva = out.hdr.virtual_address.get() + member.offset;
                 match member.piece {
                     Piece::Input(id) => {
-                        let sec = ctx.section(id);
-                        if sec.is_dwarf() {
-                            return v;
-                        }
                         let file = &ctx.files[id.file.index()];
-                        for r in sec.relocs(file) {
+                        for r in ctx.section(id).relocs(file) {
                             if let Some(ty) = E::base_reloc(r.ty.get())
-                                && let Some(section) = ctx.symbol_section(id.file, r.symbol.get())
-                                && section != 0
+                                && needs_base_reloc(ctx, id.file, r.symbol.get())
                             {
                                 v.push((add(rva, r.offset.get()), ty));
                             }
                         }
                     }
+                    Piece::Synthetic(ChunkId::Thunks) if E::MACHINE == IMAGE_FILE_MACHINE_I386 => {
+                        v.extend(ctx.imports.i386_relocs().map(|off| (rva + off, pointer)));
+                    }
+                    Piece::Synthetic(ChunkId::DelayThunks)
+                        if E::MACHINE == IMAGE_FILE_MACHINE_I386 =>
+                    {
+                        v.extend(ctx.delay_imports.i386_relocs().map(|off| (rva + off, pointer)));
+                    }
                     Piece::Synthetic(ChunkId::LocalIat) => {
-                        let step = E::POINTER_SIZE as usize;
-                        let rtype = if E::IS_64 {
-                            IMAGE_REL_BASED_DIR64
-                        } else {
-                            IMAGE_REL_BASED_HIGHLOW
-                        };
-                        for off in (0..member.size).step_by(step) {
-                            v.push((rva + off, rtype));
+                        for off in (0..member.size).step_by(E::WORD_SIZE as usize) {
+                            v.push((rva + off, pointer));
                         }
                     }
                     Piece::Synthetic(id @ (ChunkId::Delay | ChunkId::DelayIat)) => {
-                        let rtype = if E::IS_64 {
-                            IMAGE_REL_BASED_DIR64
-                        } else {
-                            IMAGE_REL_BASED_HIGHLOW
-                        };
-                        for off in ctx.delay_imports.base_relocs(id) {
-                            v.push((rva + off, rtype));
-                        }
-                    }
-                    Piece::Synthetic(ChunkId::Thunks) if !E::IS_64 => {
-                        for off in ctx.imports.thunk_base_relocs::<E>() {
-                            v.push((rva + off, IMAGE_REL_BASED_HIGHLOW));
-                        }
-                    }
-                    Piece::Synthetic(ChunkId::DelayThunks) if !E::IS_64 => {
-                        for off in ctx.delay_imports.thunk_base_relocs::<E>() {
-                            v.push((rva + off, IMAGE_REL_BASED_HIGHLOW));
+                        for off in ctx.delay_imports.base_relocs::<E>(id) {
+                            v.push((rva + off, pointer));
                         }
                     }
                     _ => (),

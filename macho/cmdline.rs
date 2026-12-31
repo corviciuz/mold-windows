@@ -21,7 +21,9 @@ use crate::context::Context;
 use crate::macho::*;
 use crate::reader::under_root;
 
-const HELP: &str = "Usage: ld64.mold [options] file...
+const HELP: &str = "mold Mach-O linker
+
+Usage: ld64.mold [options] file...
 
 Target and output
   -arch ARCH                  Set the target architecture
@@ -61,6 +63,8 @@ Symbols and layout
                               Hide the symbols listed in FILE
   -dead_strip                 Remove unreachable code and data
   -dead_strip_dylibs          Remove unused dynamic library dependencies
+  -O<level>                   Fold identical functions at nonzero levels
+  -deduplicate                Enable identical function folding
   -no_deduplicate             Disable identical function folding
   -order_file FILE            Lay out symbols in the order given by FILE
   -S                          Strip debug information
@@ -377,7 +381,7 @@ pub struct Args {
     /// -fixup_chains / -no_fixup_chains, resolved for the deployment
     /// target at the end of parsing (see resolve_fixup_chains). An
     /// x86-64 image still falls back to classic dyld info at an
-    /// unaligned pointer (see Context::use_chained_fixups).
+    /// unaligned pointer (see Context::uses_chained_fixups).
     pub fixup_chains: bool,
     /// -no_fixup_chains: requests classic rebase and bind opcodes,
     /// even for a static image. On arm64e a dynamic image gets the
@@ -429,8 +433,7 @@ pub struct Args {
     pub version_details: bool,
     /// -x: strip non-global symbols from the output symbol table.
     pub strip_locals: bool,
-    /// Fold identical functions (on by default; -no_deduplicate turns
-    /// it off and a later -deduplicate back on).
+    /// Fold identical functions.
     pub deduplicate: bool,
     /// Describe the image's DTrace probe sites in DOF sections (on by
     /// default; -no_dtrace_dof turns it off, and with it what makes the
@@ -954,14 +957,14 @@ impl Args {
     /// objects' __compact_unwind records instead, nor an image no dyld
     /// loads or one linked with -no_compact_unwind, which unwind by
     /// their __eh_frame alone and so keep every FDE.
-    pub fn unwind_info(&self) -> bool {
+    pub fn emits_unwind_info(&self) -> bool {
         !self.relocatable && !self.without_dyld() && !self.no_compact_unwind
     }
 
     /// Whether the deployment target is at or past the OS releases of
     /// `set` (see VersionSet), so the image may use what they brought.
     pub fn targets(&self, set: &VersionSet) -> bool {
-        set.reached_by(self.platform, self.platform_minos)
+        set.is_reached_by(self.platform, self.platform_minos)
     }
 
     /// Whether the deployment target is known to be older than the OS
@@ -1040,7 +1043,7 @@ impl VersionSet {
 
     /// Whether a deployment target is at or past this set: never for
     /// a -r or -preload output linked for no platform.
-    pub fn reached_by(&self, platform: u32, minos: u32) -> bool {
+    pub fn is_reached_by(&self, platform: u32, minos: u32) -> bool {
         match platform {
             PLATFORM_MACOS => minos >= self.macos,
             PLATFORM_IOS | PLATFORM_IOSSIMULATOR | PLATFORM_TVOS | PLATFORM_TVOSSIMULATOR => {
@@ -1482,6 +1485,8 @@ struct ParseState {
     dylib_subtype_list: Option<Vec<u8>>,
     /// Whether -e names the entry point.
     explicit_entry: bool,
+    optimize: bool,
+    deduplicate: Option<bool>,
     pie: Option<bool>,
     fixup_chains: Option<bool>,
     /// -fixup_chains_section's kind (see Args::chain_starts_kind), unless
@@ -1875,8 +1880,7 @@ fn read_api_list(path: &Path) -> ApiList {
 
 /// An option no other arm of parse_args names: one with its argument
 /// joined to its name (-lfoo, -weak-lfoo, -L<dir>, -F<dir>),
-/// -debug_snapshot with its mode, a thread count, an optimization
-/// level, or an unknown one.
+/// -debug_snapshot with its mode, a thread count, or an unknown one.
 fn read_joined_option(cur: &mut ArgCursor, args: &mut Args, raw: &[u8]) {
     if let Some(&(prefix, kind)) =
         JOINED_LIBRARY_OPTIONS.iter().find(|(prefix, _)| raw.starts_with(prefix.as_bytes()))
@@ -1907,12 +1911,6 @@ fn read_joined_option(cur: &mut ArgCursor, args: &mut Args, raw: &[u8]) {
             .parse::<usize>()
             .unwrap_or_else(|_| fatal!("invalid argument for {}", display(opt)))
             .max(1);
-    } else if raw.starts_with(b"-O") {
-        // An optimization level, which clang passes on from its own
-        // command line (-O2, -Ofast, -Og, ...). ld-prime takes -O
-        // followed by anything; it only switches function
-        // deduplication, which here is on unless -no_deduplicate,
-        // whatever the level.
     } else {
         fatal!("unknown command line option: {}", display(raw));
     }
@@ -1940,7 +1938,6 @@ fn initial_args() -> Args {
     Args {
         output: PathBuf::from("a.out"),
         entry: b"_main".to_vec(),
-        deduplicate: true,
         dtrace_dof: true,
         objc_category_merging: true,
         uuid: true,
@@ -2306,8 +2303,8 @@ pub fn parse_args(
             // Dead stripping, folding and ordering of the contents, and the
             // rewriting of the code (optimization hints, branch islands).
             b"-dead_strip" => args.dead_strip = true,
-            b"-deduplicate" => args.deduplicate = true,
-            b"-no_deduplicate" => args.deduplicate = false,
+            b"-deduplicate" => st.deduplicate = Some(true),
+            b"-no_deduplicate" => st.deduplicate = Some(false),
             b"-verbose_deduplicate" => args.verbose_deduplicate = true,
             // ld-prime folds identical functions in passes, each folding
             // the callers of those the one before folded, up to this
@@ -2736,6 +2733,9 @@ pub fn parse_args(
             // ld-prime skips an empty argument, which names no file: a
             // build system's empty variable, or '' in a response file.
             b"" => {}
+            // After matching -ObjC above, ld-prime takes any -O spelling
+            // other than -O0 (even a bare -O) as an optimized link.
+            raw if raw.starts_with(b"-O") => st.optimize = raw != b"-O0",
             raw if raw.starts_with(b"-") => read_joined_option(&mut cur, &mut args, raw),
             _ => args.inputs.push(input_file(opt)),
         }
@@ -2930,7 +2930,7 @@ fn resolve_defaults(target: &TargetTraits, args: &mut Args, st: &ParseState) {
 
     // ld-prime picks the unwind and source version defaults from the
     // requested version, but the rest from the version it records.
-    args.keeps_all_fdes = !args.unwind_info() || args.predates(&VERSION_2013_FALL);
+    args.keeps_all_fdes = !args.emits_unwind_info() || args.predates(&VERSION_2013_FALL);
     resolve_deployment_target(target, args);
 
     // ld-prime signs the arm64 images a Mac runs - macOS's and the
@@ -3047,6 +3047,8 @@ impl SymbolLists {
 /// Resolves the options whose values depend on one another, on the
 /// target and on the kind of output, each after those it needs.
 fn resolve_options(target: &TargetTraits, args: &mut Args, st: &mut ParseState) {
+    // Explicit folding options override the optimization level in either order.
+    args.deduplicate = st.deduplicate.unwrap_or(st.optimize);
     args.segaddrs = resolve_segaddrs(std::mem::take(&mut args.segaddrs));
     resolve_lazy_load(args);
     resolve_delay_init(args);
@@ -3400,7 +3402,7 @@ fn resolve_shared_region(target: &TargetTraits, args: &mut Args) {
             || args.kernel
             || (args.is_kext() && target.is_arm64())
             || args.is_dylinker()
-            || (is_dylib && in_shared_cache_path(args.output_install_name(), args.platform)));
+            || (is_dylib && is_shared_cache_path(args.output_install_name(), args.platform)));
     if !args.shared_region {
         return;
     }
@@ -3426,7 +3428,7 @@ fn resolve_shared_region(target: &TargetTraits, args: &mut Args) {
 /// takes libraries from: /usr/lib, /System/Library or, on macOS alone
 /// (not for iOS, its simulator or firmware, as ld-prime has it), their
 /// counterparts under /Library/Apple.
-pub fn in_shared_cache_path(install_name: &[u8], platform: u32) -> bool {
+pub fn is_shared_cache_path(install_name: &[u8], platform: u32) -> bool {
     let dirs: &[&[u8]] = if platform == PLATFORM_MACOS {
         &[
             b"/usr/lib/",
@@ -3668,7 +3670,7 @@ fn resolve_kext(target: &TargetTraits, args: &mut Args) {
 /// In an image dyld loads, __DATA_CONST is one of the standard
 /// segments, and ld-prime puts it right before __DATA where
 /// -segment_order names that alone, with a warning. Only an image that
-/// may lay itself out orders its segments (see custom_layout).
+/// may lay itself out orders its segments (see allows_custom_layout).
 fn complete_segment_order(args: &mut Args) {
     let has = |name: &[u8]| args.segment_order.iter().position(|s| s == name);
     if !args.without_dyld()
@@ -3681,7 +3683,7 @@ fn complete_segment_order(args: &mut Args) {
         );
         args.segment_order.insert(i, b"__DATA_CONST".to_vec());
     }
-    if !args.segment_order.is_empty() && !custom_layout(args) {
+    if !args.segment_order.is_empty() && !allows_custom_layout(args) {
         fatal!(
             "-segment_order can only be used with -preload, -static, or with -platform_version \"firmware\"/\"sepOS\""
         );
@@ -3691,7 +3693,7 @@ fn complete_segment_order(args: &mut Args) {
 /// Whether the command line may lay out the image's segments and
 /// sections: an image no dyld loads (a -static or a -preload one) or
 /// firmware (ld-prime also allows sepOS, which mold has not).
-fn custom_layout(args: &Args) -> bool {
+fn allows_custom_layout(args: &Args) -> bool {
     args.static_link || args.platform == PLATFORM_FIRMWARE
 }
 
@@ -3960,7 +3962,7 @@ fn check_segaddrs(args: &Args) {
 
 /// dyld may order its sections too, though not its segments.
 fn check_section_order(args: &Args) {
-    if !args.section_order.is_empty() && !custom_layout(args) && !args.is_dylinker() {
+    if !args.section_order.is_empty() && !allows_custom_layout(args) && !args.is_dylinker() {
         fatal!(
             "-section_order can only be used with -preload, -dylinker, -static, or with -platform_version \"firmware\"/\"sepOS\""
         );

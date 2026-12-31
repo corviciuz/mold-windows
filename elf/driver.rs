@@ -1,7 +1,7 @@
 //! The linker driver: runs the passes in order.
 
 use std::borrow::Cow;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -29,7 +29,7 @@ pub type Cmdline = Arc<[Cow<'static, OsStr>]>;
 /// target the inputs are actually for; the executable provides both, as
 /// the targets are instantiated in crates of their own.
 pub fn main(
-    argv: Vec<OsString>,
+    cmdline: Cmdline,
     initial_target: &str,
     link_for_target: impl Fn(&str, Cmdline) -> Option<&'static str>,
 ) {
@@ -41,18 +41,10 @@ pub fn main(
         libc::prctl(libc::PR_SET_THP_DISABLE, 0, 0, 0, 0);
     }
 
-    // Process -run option first. process_run_subcommand() does not return.
-    if argv.get(1).is_some_and(|a| a == "-run" || a == "--run") {
-        crate::run::process_run_subcommand(&argv);
-    }
-
     // parse_args() may chdir(2) for -C. If we end up starting over for
     // another target in the loop below, we need to re-enter from the
     // original directory so that relative paths still resolve.
     let orig_cwd = std::env::current_dir().ok();
-
-    // Expand response files
-    let cmdline: Arc<[_]> = mold_common::response_file::expand_response_files(argv, false).into();
 
     // Parse with an enabled target's defaults; if the target turns out to
     // be different, start over with the right one.
@@ -69,7 +61,12 @@ pub fn main(
 }
 
 fn target_traits<E: Target>() -> TargetTraits {
-    TargetTraits { name: E::NAME, is_rela: E::IS_RELA, family: E::FAMILY, page_size: E::PAGE_SIZE }
+    TargetTraits {
+        name: E::NAME,
+        is_rela: ElfDynRel::<E>::IS_RELA,
+        family: E::FAMILY,
+        page_size: E::PAGE_SIZE,
+    }
 }
 
 fn thread_count(args: &Args) -> usize {
@@ -85,9 +82,13 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     let cmdline::ParsedArgs { args, jobs, .. } = parsed;
     let mut ctx = Context::<E>::new(args, cmdline);
 
-    // If no -m option is given, deduce it from input files.
-    if ctx.args.emulation.is_empty() {
-        ctx.args.emulation = crate::reader::detect_machine_type(&ctx, &jobs);
+    // -m elf64ppc specifies the byte order but leaves the ABI open.
+    if matches!(ctx.args.emulation, "" | "ppc64be") {
+        crate::reader::detect_machine_type(&mut ctx, &jobs);
+    }
+
+    if matches!(ctx.args.emulation, "mipsn32" | "mipsn32el") {
+        fatal!("MIPS N32 ABI is not supported");
     }
 
     // Redo if -m does not match our speculation.
@@ -297,6 +298,10 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     passes::remove_unneeded_dsos(&mut ctx);
 
     // Only the DSOs we keep contribute to .gnu.attributes.
+    if E::IS_MIPS {
+        chunks::mips_abiflags::create(&mut ctx);
+        chunks::mips_reginfo::create(&mut ctx);
+    }
     chunks::gnu_attributes::create(&mut ctx);
 
     // Warn if symbols with different types are defined under the same name.
@@ -343,13 +348,7 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
         chunks::note_property::construct(&mut ctx);
     }
 
-    // If we are linking a .so file, remaining undefined symbols do
-    // not cause a linker error. Instead, they are treated as if they
-    // were imported symbols.
-    //
-    // If we are linking an executable, weak undefs are converted to
-    // weakly imported symbols so that they'll have another chance to be
-    // resolved.
+    // Choose owners for undefined symbols and decide which ones to import.
     passes::claim_unresolved_symbols(&mut ctx);
 
     // Beyond this point, no new symbols will be added to the result.
@@ -357,13 +356,6 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     // Handle --print-dependencies
     if ctx.args.print_dependencies {
         passes::print_dependencies(&ctx);
-    }
-    // Handle --require-defined
-    for name in &ctx.args.require_defined {
-        let id = ctx.symbols.get_or_intern(name);
-        if ctx.symbols[id].file().is_none() {
-            error!("--require-defined: undefined symbol: {}", ctx.symbols[id]);
-        }
     }
 
     // .init_array and .fini_array contents have to be sorted by
@@ -518,6 +510,9 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     // Assign actual addresses to linker-synthesized symbols.
     let t = ctx.timer("fix_synthetic_symbols");
     passes::fix_synthetic_symbols(&mut ctx);
+    if E::IS_MIPS {
+        chunks::mips_got::finalize_pagerefs(&mut ctx);
+    }
     drop(t);
     chunks::sframe::sort(&mut ctx);
 

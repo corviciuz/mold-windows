@@ -2,9 +2,8 @@
 
 use mold_common::endian::*;
 use mold_common::fatal;
-use rayon::prelude::*;
 
-use crate::arch::{Address, Target};
+use crate::arch::{self, Address, Target};
 use crate::coff::*;
 use crate::context::Context;
 
@@ -12,9 +11,10 @@ use crate::context::Context;
 pub struct X86_64;
 
 impl Target for X86_64 {
-    const NAME: &'static str = "x86_64";
     const MACHINE: u16 = IMAGE_FILE_MACHINE_AMD64;
-    const IS_64: bool = true;
+    const WORD_SIZE: u32 = 8;
+    const CODEVIEW_CPU: u16 = 0xd0; // CV_CFL_X64
+    const ADDR32NB_RELOCATION: u16 = IMAGE_REL_AMD64_ADDR32NB;
     const SECTION_RELOCATION: u16 = IMAGE_REL_AMD64_SECTION;
     const IMPORT_THUNK_SIZE: u32 = 6;
     const DELAY_THUNK_SIZE: u32 = 16;
@@ -22,21 +22,22 @@ impl Target for X86_64 {
     // UNWIND_INFO version 1, prologue of seven bytes, UWOP_ALLOC_LARGE(168).
     const DELAY_UNWIND: &'static [u8] = &[1, 7, 2, 0, 7, 1, 21, 0];
     const RUNTIME_FUNCTION_SIZE: usize = 12;
-    const CV_MACHINE: u16 = CV_CFL_X64;
     const PADDING: u8 = 0xcc;
+    const BRANCH_RANGE: u32 = 0;
+    const THUNK_SIZE: u32 = 0;
 
-    fn write_import_thunk(buf: &mut [u8], thunk_rva: u32, iat_rva: u32) {
+    fn write_import_thunk(_ctx: &Context<Self>, buf: &mut [u8], thunk_rva: u32, iat_rva: u32) {
         // jmp *disp32(%rip)
         buf[..2].copy_from_slice(&[0xff, 0x25]);
         write_ul32(&mut buf[2..], iat_rva.wrapping_sub(thunk_rva + 6));
     }
 
-    fn write_delay_thunk(buf: &mut [u8], rva: u32, slot: u32, tail: u32) {
+    fn write_delay_thunk(_ctx: &Context<Self>, buf: &mut [u8], rva: u32, slot: u32, tail: u32) {
         // The per-function thunk puts &IAT[i] in r11.
         write_leaf(buf, rva, 0x1d, slot, tail);
     }
 
-    fn write_delay_tail(buf: &mut [u8], rva: u32, desc: u32, stub: u32) {
+    fn write_delay_tail(_ctx: &Context<Self>, buf: &mut [u8], rva: u32, desc: u32, stub: u32) {
         // The per-DLL thunk puts the descriptor in r10.
         write_leaf(buf, rva, 0x15, desc, stub);
     }
@@ -54,13 +55,8 @@ impl Target for X86_64 {
         write_ul32(&mut buf[8..], unwind);
     }
 
-    // The unwinder binary-searches RUNTIME_FUNCTION records by BeginAddress.
     fn sort_pdata(buf: &mut [u8]) {
-        let (entries, tail) = buf.as_chunks_mut::<{ Self::RUNTIME_FUNCTION_SIZE }>();
-        if !tail.is_empty() {
-            fatal!("invalid .pdata size: {}", buf.len());
-        }
-        entries.par_sort_by_key(|entry| read_ul32(entry));
+        arch::sort_pdata::<{ Self::RUNTIME_FUNCTION_SIZE }>(buf);
     }
 
     fn base_reloc(ty: u16) -> Option<u16> {
@@ -71,15 +67,17 @@ impl Target for X86_64 {
         }
     }
 
-    fn reloc_width(ty: u16) -> Option<usize> {
-        Some(match ty {
+    #[inline]
+    fn relocation_field(buf: &mut [u8], ty: u16) -> Result<&mut [u8], &'static str> {
+        let size = match ty {
             IMAGE_REL_AMD64_ABSOLUTE => 0,
             IMAGE_REL_AMD64_ADDR64 => 8,
             IMAGE_REL_AMD64_SECTION => 2,
             IMAGE_REL_AMD64_SECREL7 => 1,
             IMAGE_REL_AMD64_ADDR32..=IMAGE_REL_AMD64_REL32_5 | IMAGE_REL_AMD64_SECREL => 4,
-            _ => return None,
-        })
+            _ => return Err("unsupported AMD64 relocation"),
+        };
+        buf.get_mut(..size).ok_or("relocation extends past end of section")
     }
 
     #[inline]
@@ -90,60 +88,25 @@ impl Target for X86_64 {
         target: Address,
         place: Address,
     ) -> Result<(), &'static str> {
-        let size = match Self::reloc_width(ty) {
-            Some(0) => return Ok(()),
-            Some(n) => n,
-            None => return Err("unsupported AMD64 relocation"),
-        };
-        if buf.len() < size {
-            return Err("relocation extends past end of section");
-        }
-        // Absolute symbols already hold a VA. Subtract the image base
-        // for ADDR32NB and for comparison with the instruction's RVA.
-        let image_base = ctx.image_base;
-        let base = if target.section == 0 { 0 } else { image_base };
-        let va = base.wrapping_add(u64::from(target.rva));
-        let rva = va.wrapping_sub(image_base) as i64;
+        let buf = Self::relocation_field(buf, ty)?;
+        let va = target.va(ctx.image_base);
+        let rva = va.wrapping_sub(ctx.image_base) as i64;
         match ty {
+            IMAGE_REL_AMD64_ABSOLUTE => (),
             IMAGE_REL_AMD64_ADDR64 => write_ul64(buf, va.wrapping_add(read_ul64(buf))),
-            IMAGE_REL_AMD64_ADDR32 => {
-                let v = i128::from(va) + i128::from(read_il32(buf));
-                write_ul32(buf, u32::try_from(v).map_err(|_| "ADDR32 relocation out of range")?);
-            }
+            IMAGE_REL_AMD64_ADDR32 => arch::write_addr32(buf, va)?,
             IMAGE_REL_AMD64_ADDR32NB => write_ul32(buf, (rva as u32).wrapping_add(read_ul32(buf))),
             IMAGE_REL_AMD64_REL32..=IMAGE_REL_AMD64_REL32_5 => {
                 // The displacement is relative to the end of the instruction.
                 // Up to five bytes of immediate operands may follow it.
                 let end = i64::from(place.rva) + 4 + i64::from(ty - IMAGE_REL_AMD64_REL32);
-                let v = rva.wrapping_sub(end).wrapping_add(i64::from(read_il32(buf)));
-                write_il32(buf, i32::try_from(v).map_err(|_| "REL32 relocation out of range")?);
+                arch::write_rel32(buf, rva, end)?;
             }
-            IMAGE_REL_AMD64_SECTION => {
-                // The DBI section map ends with a synthetic segment for
-                // absolute symbols, immediately after the PE sections.
-                let index = if !target.has_section() {
-                    u16::try_from(ctx.output_sections.len() + 1)
-                        .map_err(|_| "absolute section index out of range")?
-                } else {
-                    target.section
-                };
-                write_ul16(buf, index.wrapping_add(read_ul16(buf)));
+            IMAGE_REL_AMD64_SECTION => arch::write_section(buf, target, ctx.output_sections.len())?,
+            IMAGE_REL_AMD64_SECREL => {
+                write_ul32(buf, target.section_offset(place)?.wrapping_add(read_ul32(buf)));
             }
-            IMAGE_REL_AMD64_SECREL | IMAGE_REL_AMD64_SECREL7 if !target.has_section() => {
-                // CodeView uses SECTION and SECREL pairs for all symbols.
-                // Keep the addend for an absolute symbol.
-                if place.section != 0 {
-                    return Err("SECREL relocation cannot refer to an absolute symbol");
-                }
-            }
-            IMAGE_REL_AMD64_SECREL => write_ul32(buf, target.offset.wrapping_add(read_ul32(buf))),
-            IMAGE_REL_AMD64_SECREL7 => {
-                let v = target.offset.wrapping_add(u32::from(buf[0] & 127));
-                if v >= 128 {
-                    return Err("SECREL7 relocation out of range");
-                }
-                buf[0] = buf[0] & 128 | v as u8;
-            }
+            IMAGE_REL_AMD64_SECREL7 => arch::write_secrel7(buf, target, place)?,
             _ => unreachable!(),
         }
         Ok(())

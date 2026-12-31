@@ -3,10 +3,13 @@
 //! determine its priority even if the jobs finish out of order.
 
 use std::ffi::OsString;
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use hashbrown::{HashMap, HashSet};
 use mold_common::fatal;
+use mold_common::parallel::extend_batches;
 use mold_common::symbol_map::Bins;
 use mold_common::worker_local::WorkerLocal;
 use rayon::prelude::*;
@@ -15,7 +18,7 @@ use crate::arch::Target;
 use crate::cmdline::Args;
 use crate::coff::{FileType, get_file_type};
 use crate::context::Context;
-use crate::input_files::{FileId, Input, InputFile};
+use crate::input_files::{FileId, Input, InputFile, keep_for_scan};
 use crate::repro;
 
 fn library_name(path: &Path) -> PathBuf {
@@ -26,90 +29,91 @@ fn library_name(path: &Path) -> PathBuf {
 /// through /libpath. "foo" and "FOO.lib" are interchangeable, but
 /// "a/foo.lib" and "b/foo.lib" are different requests.
 fn library_key(path: &Path) -> OsString {
-    library_name(path).as_os_str().to_ascii_lowercase()
+    let mut key = library_name(path).into_os_string();
+    key.make_ascii_lowercase();
+    key
 }
 
-/// link.exe ignores repeated object files. Use the path found by the
-/// library search, so e.g. "foo" and "./foo.obj" denote the same input.
-/// For /wholearchive, aliases of the same library must also agree on
-/// whether to extract its members. Resolve symlinks for these libraries
-/// without reopening every object file to canonicalize its path.
-fn input_key(path: &Path, ty: FileType) -> Option<PathBuf> {
-    let key = match ty {
-        FileType::Object | FileType::Bitcode => std::path::absolute(path),
-        FileType::Archive | FileType::ThinArchive => path.canonicalize(),
+/// link.exe ignores repeated objects, while GNU ld processes each
+/// occurrence. Compare resolved paths so aliases of a library also
+/// agree on whether /wholearchive applies.
+fn input_key(args: &Args, _file: &File, path: &Path, ty: FileType) -> Option<PathBuf> {
+    match ty {
+        FileType::Object | FileType::Bitcode if !args.mingw => (),
+        FileType::Archive | FileType::ThinArchive => (),
         _ => return None,
     }
-    .unwrap_or_else(|_| mold_common::path::clean_path(path));
+
     #[cfg(windows)]
-    let key = PathBuf::from(key.as_os_str().to_ascii_lowercase());
-    Some(key)
+    if let Some(path) = final_path(_file) {
+        return Some(path);
+    }
+    Some(path.canonicalize().unwrap_or_else(|_| mold_common::path::clean_path(path)))
+}
+
+// Path::canonicalize opens the file again to call GetFinalPathNameByHandleW.
+// Reuse our handle and leave unusually long paths to the standard library.
+#[cfg(windows)]
+fn final_path(file: &File) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(file: RawHandle, buf: *mut u16, size: u32, flags: u32) -> u32;
+    }
+
+    let mut buf = [0u16; 512];
+    // SAFETY: The file is open and the size is in UTF-16 code units.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    } as usize;
+    (0 < n && n < buf.len()).then(|| OsString::from_wide(&buf[..n]).into())
 }
 
 // Try opening the file directly. On the usual successful path this
 // saves a separate file system query for every command line argument.
-fn try_open(path: &Path) -> Option<Input> {
-    match Input::open(path) {
+fn try_open<T>(path: &Path, open: fn(&Path) -> io::Result<T>) -> Option<T> {
+    match open(path) {
         Ok(input) => Some(input),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound || !path.is_file() => None,
         Err(e) => fatal!("cannot open {}: {e}", path.display()),
     }
 }
 
-fn find_file(args: &Args, path: &Path, search_cwd: bool) -> Input {
-    if search_cwd && let Some(input) = try_open(path) {
+pub(crate) fn find_file<T>(
+    libpaths: &[PathBuf],
+    path: &Path,
+    search_cwd: bool,
+    open: fn(&Path) -> io::Result<T>,
+) -> T {
+    if search_cwd && let Some(input) = try_open(path, open) {
         return input;
     }
     // During replay, the original working directory is the first
     // /libpath. An intermediate directory in "dir/../a.lib" may have
     // been empty and therefore absent from the archive.
-    let join = |dir: &Path| {
-        let p = dir.join(path);
-        if search_cwd { p } else { mold_common::path::clean_path(&p) }
-    };
-    for dir in &args.libpaths {
-        if let Some(input) = try_open(&join(dir)) {
-            return input;
+    for dir in libpaths {
+        let mut p = dir.join(path);
+        if !search_cwd {
+            p = mold_common::path::clean_path(&p);
         }
-    }
-
-    // A Windows SDK mounted on a case-sensitive file system may spell
-    // a library name differently from the /defaultlib that names it.
-    #[cfg(not(windows))]
-    if let Some(name) = path.file_name() {
-        let cwd = search_cwd.then_some(Path::new("."));
-        for dir in cwd.into_iter().chain(args.libpaths.iter().map(PathBuf::as_path)) {
-            if let Some(parent) = join(dir).parent()
-                && let Ok(entries) = std::fs::read_dir(parent)
-                && let Some(entry) =
-                    entries.flatten().find(|e| e.file_name().eq_ignore_ascii_case(name))
-                && let Some(input) = try_open(&entry.path())
-            {
-                return input;
-            }
+        if let Some(input) = try_open(&p, open) {
+            return input;
         }
     }
     fatal!("cannot open {}", path.display());
 }
 
-pub(crate) fn open(args: &Args, path: &Path, default: bool) -> Input {
-    // link.exe assumes .obj for a positional input and .lib for a
-    // default library. Keep accepting literal extensionless Unix paths.
-    if default {
-        let path = library_name(path);
-        if let Some(path) = repro::rooted(&path) {
-            return find_file(args, &path, true);
-        }
-        return find_file(args, &path, !repro::replaying());
+fn open(libpaths: &[PathBuf], path: &Path, default: bool) -> (Input, File) {
+    if !default {
+        return find_file(libpaths, path, true, Input::open);
     }
-    if path.extension().is_some() {
-        return find_file(args, path, true);
+    let path = library_name(path);
+    if let Some(path) = repro::rooted(&path) {
+        return find_file(libpaths, &path, true, Input::open);
     }
-    #[cfg(not(windows))]
-    if let Some(input) = try_open(path) {
-        return input;
-    }
-    find_file(args, &path.with_extension("obj"), true)
+    find_file(libpaths, &path, !repro::is_replaying(), Input::open)
 }
 
 /// Keep library lookup separate from the parallel parsing pass. The
@@ -122,15 +126,16 @@ pub struct Reader {
 }
 
 impl Reader {
-    pub fn read_inputs<E: Target>(&mut self, ctx: &mut Context<E>) {
-        let paths = std::mem::take(&mut ctx.args.inputs);
-        self.read(ctx, paths, false);
+    pub fn read_inputs(&mut self, args: &mut Args) -> Vec<InputFile> {
+        let paths = std::mem::take(&mut args.inputs);
+        let mut files = vec![];
+        self.read(args, &mut files, paths, false);
+        files
     }
 
     pub fn read_defaults<E: Target>(&mut self, ctx: &mut Context<E>) -> bool {
         let dirs = &ctx.args.directives;
-        // GNU/MinGW ld passes all libraries explicitly and ignores MSVC .drectve /defaultlib entries.
-        if ctx.args.mingw || dirs.no_default_libs || dirs.default_libs.len() == self.default_index {
+        if dirs.no_default_libs || dirs.default_libs.len() == self.default_index {
             return false;
         }
         let excluded: HashSet<_> =
@@ -144,28 +149,37 @@ impl Reader {
         }
         self.default_index = dirs.default_libs.len();
         let len = ctx.files.len();
-        self.read(ctx, paths, true);
+        let _t = ctx.timer("read_input_files");
+        self.read(&ctx.args, &mut ctx.files, paths, true);
+        gather_symbols(ctx, len);
         ctx.files.len() != len
     }
 
-    fn read<E: Target>(&mut self, ctx: &mut Context<E>, paths: Vec<PathBuf>, default: bool) {
-        if paths.is_empty() && (default || ctx.args.repro.is_none()) {
+    fn read(
+        &mut self,
+        args: &Args,
+        files: &mut Vec<InputFile>,
+        paths: Vec<PathBuf>,
+        default: bool,
+    ) {
+        if paths.is_empty() && (default || args.repro.is_none()) {
             return;
         }
-        let _t = ctx.timer("read_input_files");
         // Classifying a mapped file can fault in the first page. Do it
         // in the worker that opened the file, along with canonicalizing
-        // archive paths. Only duplicate suppression needs input order.
+        // input paths. Only duplicate suppression needs input order.
         let opened: Vec<_> = paths
             .par_iter()
             .map(|p| {
-                let input = open(&ctx.args, p, default);
+                let (input, file) = open(&args.libpaths, p, default);
                 let ty = get_file_type(input.data);
-                (input, ty, input_key(input.path(), ty))
+                let key = input_key(args, &file, input.path(), ty);
+                keep_for_scan(file, input.data);
+                (input, ty, key)
             })
             .collect();
 
-        if !default && ctx.args.repro.is_some() {
+        if !default && args.repro.is_some() {
             // The tar stores regular files. Preserve duplicate suppression
             // even if a second name for an archive was a symbolic link.
             let mut aliases = HashMap::new();
@@ -173,23 +187,24 @@ impl Reader {
                 Some(key) => *aliases.entry(key).or_insert(input),
                 None => input,
             });
-            repro::start(&ctx.args, &ctx.args.output, files);
+            repro::start(args, &args.output, files);
         }
 
         // Each /wholearchive:file also occurs in the list of inputs. Find
         // all such archives before removing duplicates, so an ordinary
         // occurrence earlier on the command line gets the flag as well.
         let mut whole_archives = HashSet::new();
-        if !default && !ctx.args.whole_archive_files.is_empty() {
+        if !default && !args.whole_archive_files.is_empty() {
             for (path, (_, _, key)) in paths.iter().zip(&opened) {
                 if let Some(key) = key
-                    && ctx.args.whole_archive_files.contains(path)
+                    && args.whole_archive_files.contains(path)
                 {
                     whole_archives.insert(key.clone());
                 }
             }
         }
 
+        self.seen.reserve(opened.iter().filter(|(_, _, key)| key.is_some()).count());
         let mut inputs = Vec::with_capacity(opened.len());
         for (input, ty, key) in opened {
             let archive = matches!(ty, FileType::Archive | FileType::ThinArchive);
@@ -202,7 +217,7 @@ impl Reader {
                 self.requested.insert(input.path().file_name().unwrap().to_ascii_lowercase());
             }
             let whole =
-                ctx.args.whole_archive || key.as_ref().is_some_and(|k| whole_archives.contains(k));
+                args.whole_archive || key.as_ref().is_some_and(|k| whole_archives.contains(k));
             if key.is_none_or(|k| self.seen.insert(k)) {
                 inputs.push((input, archive, whole));
             }
@@ -226,12 +241,12 @@ impl Reader {
 
         // Save thin members and default libraries before parsing so
         // even an error in an object can be reproduced.
-        if ctx.args.repro.is_some() {
+        if args.repro.is_some() {
             let jobs: Vec<_> = jobs.collect();
             repro::flush();
-            parse_inputs(ctx, jobs.into_par_iter());
+            parse_headers(args, files, jobs.into_par_iter());
         } else {
-            parse_inputs(ctx, jobs);
+            parse_headers(args, files, jobs);
         }
     }
 }
@@ -243,15 +258,51 @@ pub fn parse_inputs<E: Target>(
     jobs: impl ParallelIterator<Item = (Input, bool)>,
 ) {
     let first = ctx.files.len();
-    let fat_lto = ctx.args.fat_lto_objects;
+    parse_headers(&ctx.args, &mut ctx.files, jobs);
+    gather_symbols(ctx, first);
+}
+
+fn parse_headers(
+    args: &Args,
+    files: &mut Vec<InputFile>,
+    jobs: impl ParallelIterator<Item = (Input, bool)>,
+) {
+    let has_gcc_plugin = !args.plugin.as_os_str().is_empty();
     // Give each file a stable slot in input order before borrowing the
     // destinations for its symbol IDs.
-    ctx.files.par_extend(jobs.filter_map(|(input, whole)| {
-        InputFile::parse_headers_with_fat_lto(input, whole, fat_lto)
-            .unwrap_or_else(|err| fatal!("{input}: {err}"))
-    }));
+    let headers = jobs.flat_map_iter(|(input, whole)| {
+        if args.mingw && input.archive.is_none() && input.data.starts_with(b"MZ") {
+            let imports = crate::mingw::read_dll(input, args.machine)
+                .unwrap_or_else(|err| fatal!("{input}: {err}"));
+            return rayon::iter::Either::Left(imports.into_iter());
+        }
+        let file = InputFile::parse_headers(input, whole, has_gcc_plugin)
+            .unwrap_or_else(|err| fatal!("{input}: {err}"));
+        rayon::iter::Either::Right(file.into_iter())
+    });
+    let batches = headers.collect_vec_list();
+    // Leave room for /defaultlib so that adding a small library doesn't
+    // double the capacity and copy every file on the command line.
+    if files.is_empty() {
+        let count: usize = batches.iter().map(Vec::len).sum();
+        files.reserve(count + count / 16);
+    }
+    extend_batches(files, batches);
+}
+
+pub fn gather_symbols<E: Target>(ctx: &mut Context<E>, first: usize) {
     if first == ctx.files.len() {
         return;
+    }
+
+    if !ctx.args.plugin.as_os_str().is_empty() {
+        crate::gcc_lto::claim_files(&ctx.args, &mut ctx.files[first..]);
+    }
+    if ctx.args.mingw {
+        ctx.files[first..]
+            .par_chunk_by_mut(|a, b| a.input.archive_name() == b.input.archive_name())
+            .filter(|files| files[0].input.archive.is_some())
+            .for_each(crate::mingw::read_imports);
     }
 
     // As in ELF, borrow each input slot until the name table fills it.
@@ -270,29 +321,6 @@ pub fn parse_inputs<E: Target>(
 
     ctx.symbols.gather(bins.into_values().collect(), weak.len());
     ctx.symbols.add_weak_references(&mut ctx.files, weak);
-    if !ctx.args.wraps.is_empty() {
-        apply_wraps(ctx, first);
-    }
-}
-
-fn apply_wraps<E: Target>(ctx: &mut Context<E>, first: usize) {
-    let mut map = HashMap::with_capacity(ctx.args.wraps.len() * 2);
-    for name in &ctx.args.wraps {
-        let sym = ctx.symbols.intern(name.as_bytes());
-        let wrap = ctx.symbols.intern([b"__wrap_", name.as_bytes()].concat().as_slice());
-        let real = ctx.symbols.intern([b"__real_", name.as_bytes()].concat().as_slice());
-        map.insert(sym, wrap);
-        map.insert(real, sym);
-    }
-    for file in &mut ctx.files[first..] {
-        for g in &file.globals {
-            if matches!(g.kind, crate::symbol::Kind::Undefined | crate::symbol::Kind::Optional)
-                && let Some(&target) = map.get(&file.symbols[g.raw as usize])
-            {
-                file.symbols[g.raw as usize] = target;
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -308,21 +336,17 @@ mod tests {
     }
 
     #[test]
-    fn default_extensions() {
+    fn default_library_extension() {
         let root = std::env::temp_dir().join(format!("mold-coff-ext-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let args = Args { libpaths: vec![root.clone()], ..Args::default() };
+        let libpaths = [root.clone()];
         let name = Path::new("mold-reader-ext");
         let input = root.join(name);
-        let obj = input.with_extension("obj");
         let lib = input.with_extension("lib");
-        std::fs::write(&obj, b"object").unwrap();
-        std::fs::write(&lib, b"library").unwrap();
-        assert_eq!(open(&args, name, false).path(), obj);
-        assert_eq!(open(&args, name, true).path(), lib);
-
         std::fs::write(&input, b"extensionless").unwrap();
-        assert_eq!(open(&args, &input, false).path(), if cfg!(windows) { obj } else { input });
+        std::fs::write(&lib, b"library").unwrap();
+        assert_eq!(open(&libpaths, name, false).0.path(), input);
+        assert_eq!(open(&libpaths, name, true).0.path(), lib);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -353,7 +377,7 @@ mod tests {
             ..Args::default()
         });
         let mut reader = Reader::default();
-        reader.read_inputs(&mut ctx);
+        ctx.files = reader.read_inputs(&mut ctx.args);
         assert_eq!(ctx.files.len(), 2);
         assert!(ctx.files[0].alive);
         assert!(!ctx.files[1].alive);
@@ -361,13 +385,16 @@ mod tests {
         let mut ctx =
             Context::<X86_64>::new(Args { inputs: vec![b.join(name)], ..Args::default() });
         let mut reader = Reader::default();
-        reader.read_inputs(&mut ctx);
+        ctx.files = reader.read_inputs(&mut ctx.args);
         ctx.args.directives.default_libs.push("MOLD-READER-TEST".to_owned());
         ctx.args.directives.default_libs.push(a.join(name).to_string_lossy().into_owned());
         ctx.args.directives.excluded_libs.push(b.join(name).to_string_lossy().into_owned());
         assert!(reader.read_defaults(&mut ctx));
         assert_eq!(ctx.files.len(), 2);
-        assert_eq!(ctx.files[1].input.archive, Some(a.join(name).as_os_str().as_encoded_bytes()));
+        assert_eq!(
+            ctx.files[1].input.archive_name(),
+            Some(a.join(name).as_os_str().as_encoded_bytes())
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -387,7 +414,7 @@ mod tests {
 
         let mut ctx =
             Context::<X86_64>::new(Args { inputs: vec![path.clone()], ..Args::default() });
-        Reader::default().read_inputs(&mut ctx);
+        ctx.files = Reader::default().read_inputs(&mut ctx.args);
         assert_eq!(ctx.files.len(), 1);
         let member = &ctx.files[0];
         assert_eq!(member.input.name, b"x86.obj");
@@ -396,10 +423,10 @@ mod tests {
         assert!(InputFile::parse::<X86_64>(member.input, true).is_err());
 
         let note = Input { name: b"note.txt", data: b"text", ..member.input };
-        assert!(InputFile::parse_headers(note, false).unwrap().is_none());
-        assert!(InputFile::parse_headers(note, true).is_err());
+        assert!(InputFile::parse_headers(note, false, false).unwrap().is_none());
+        assert!(InputFile::parse_headers(note, true, false).is_err());
         let standalone = Input { archive: None, ..note };
-        assert!(InputFile::parse_headers(standalone, false).is_err());
+        assert!(InputFile::parse_headers(standalone, false, false).is_err());
         std::fs::remove_file(path).unwrap();
     }
 }

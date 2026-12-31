@@ -845,12 +845,14 @@ impl<E: Target> InputSection<E> {
             return None;
         }
 
+        // A discarded global and an ordinary undefined symbol are
+        // indistinguishable after -r. Neither has an address to put in
+        // debug info. For the null symbol the addend is the entire value.
         let isec = sym.input_section_ref(ctx);
-        let discarded = sym.file().is_none() && !sym.is_fragment_dummy();
-
-        // Setting a tombstone is a special feature for a dead debug section.
         match isec {
-            None if !discarded => return None,
+            None if !sym.is_undef() || sym.sym_idx() == 0 || sym.is_fragment_dummy() => {
+                return None;
+            }
             Some(isec) if isec.is_alive() => return None,
             _ => {}
         }
@@ -895,82 +897,24 @@ impl<E: Target> InputSection<E> {
         file: &ObjectFile<E>,
         rel: &ElfRel<E>,
     ) -> bool {
-        // If a relocation refers to a linker-synthesized symbol for a
-        // section fragment, it's always been resolved.
+        // Locals (including the null symbol) and linker-synthesized
+        // symbols for section fragments don't need global resolution.
         let sym_idx = rel.r_sym() as usize;
-        if sym_idx >= file.base.elf_syms.len() {
+        if sym_idx < file.base.first_global || sym_idx >= file.base.elf_syms.len() {
             return false;
         }
         let sym_id = file.base.symbols[sym_idx];
-        let sym = &ctx.symbols[sym_id];
-
-        // A global symbol in a discarded COMDAT group normally resolves
-        // to the corresponding symbol in the prevailing group.
-        if sym.file().is_none() && sym_id != SymbolId::DISCARDED_COMDAT {
-            // GCC and Clang may put different symbols in the same COMDAT
-            // group. If debug info refers to a symbol missing from the
-            // prevailing group, write a tombstone as we do for locals.
-            if !self.is_alloc() && self.name(file).starts_with(b".debug_") {
-                return false;
-            }
-            self.report_discarded_comdat(ctx, file, rel, sym);
-            return true;
+        let kind = ctx.symbols[sym_id].unresolved_kind(&ctx.args);
+        if kind == UnresolvedKind::Ignore {
+            return false;
         }
-
-        // A non-weak undefined symbol must be promoted to an imported symbol
-        // or resolved to a defined symbol. Otherwise, we need to report an
-        // error or warn on it.
-        //
-        // Every ELF file has an absolute local symbol as its first symbol.
-        // Referring to that symbol is always valid.
-        let esym = &file.base.elf_syms[sym_idx];
-        let st_bind = esym.st_bind();
-        let is_undef = esym.st_shndx() == SHN_UNDEF && st_bind != STB_WEAK && sym.sym_idx() != 0;
-
-        if is_undef && sym.is_undef() {
-            // A hidden symbol cannot be resolved at runtime, so it must be
-            // defined even where other undefined symbols are allowed.
-            let kind = if sym.visibility() == STV_HIDDEN {
-                UnresolvedKind::Error
-            } else {
-                ctx.args.unresolved_symbols
-            };
-
-            match kind {
-                UnresolvedKind::Error if !sym.is_imported() => {
-                    self.record_undefined_reference(ctx, file, rel, sym_id);
-                    return !mold_common::error::noinhibit_exec();
-                }
-                UnresolvedKind::Warn => self.record_undefined_reference(ctx, file, rel, sym_id),
-                _ => {}
-            }
+        // Debug info alone never requires a definition. Dead addresses
+        // get tombstones when we apply the relocations.
+        if !self.is_alloc() && self.name(file).starts_with(b".debug_") {
+            return false;
         }
-        false
-    }
-
-    #[cold]
-    fn report_discarded_comdat(
-        &self,
-        ctx: &Context<E>,
-        file: &ObjectFile<E>,
-        rel: &ElfRel<E>,
-        sym: &Symbol,
-    ) {
-        let mut msg = format!(
-            "{}: {} refers to a discarded COMDAT section probably due to an ODR violation",
-            self.display(file),
-            sym
-        );
-        if let Some(owner) = find_comdat_owner(ctx, file, rel.r_sym() as usize) {
-            write!(msg, "\n>>> prevailing definition is in {}", ctx.objs[owner.index()]).unwrap();
-        }
-
-        // The symbol has no definition to refer to, so we can't create an
-        // output file even with --noinhibit-exec.
-        if mold_common::error::noinhibit_exec() {
-            fatal!("{msg}");
-        }
-        error!("{msg}");
+        self.record_undefined_reference(ctx, file, rel, sym_id);
+        kind == UnresolvedKind::Error && !mold_common::error::noinhibit_exec()
     }
 
     #[cold]
@@ -991,6 +935,11 @@ impl<E: Target> InputSection<E> {
             write!(msg, ":({func})").unwrap();
         }
         msg.push('\n');
+        if let Some(owner) = find_comdat_owner(ctx, file, rel.r_sym() as usize) {
+            writeln!(msg, ">>> {} refers to a discarded COMDAT section", ctx.symbols[sym_id])
+                .unwrap();
+            writeln!(msg, ">>> prevailing definition is in {}", ctx.objs[owner.index()]).unwrap();
+        }
         ctx.undef_errors.lock().unwrap().entry(sym_id).or_default().push(msg);
     }
 

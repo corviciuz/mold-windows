@@ -1,7 +1,9 @@
-//! PE32+ image headers and the optional checksum of the whole file.
+//! PE image headers and the optional checksum of the whole file.
+
+use std::io::Write;
 
 use mold_common::bytes::write_cstr;
-use mold_common::endian::{read_ul16, read_ul32, write_ul32};
+use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
 use mold_common::{fatal, warn};
 use rayon::prelude::*;
 
@@ -9,7 +11,6 @@ use crate::arch::{Address, Target};
 use crate::chunks::ChunkId;
 use crate::chunks::debug;
 use crate::chunks::guard::GuardTables;
-use crate::cmdline::Args;
 use crate::coff::*;
 use crate::context::Context;
 use crate::symbol::Origin;
@@ -18,12 +19,13 @@ use crate::symbol::Origin;
 const PE: usize = 64;
 const COFF: usize = PE + 4;
 const OPTIONAL: usize = COFF + size_of::<FileHeader>();
-const CHECKSUM: usize = OPTIONAL + std::mem::offset_of!(OptionalHeader, checksum);
 
-#[inline]
-fn opt_header_size<E: Target>() -> usize {
-    if E::IS_64 { size_of::<OptionalHeader>() } else { size_of::<OptionalHeader32>() }
+fn optional_size<E: Target>() -> usize {
+    if E::IS_64 { size_of::<OptionalHeader64>() } else { size_of::<OptionalHeader32>() }
 }
+
+// The checksum field is at the same offset in PE32 and PE32+.
+const CHECKSUM: usize = OPTIONAL + std::mem::offset_of!(OptionalHeader64, checksum);
 
 /// Unaligned length. The first section's file offset is rounded up to
 /// FileAlignment, and its RVA to SectionAlignment.
@@ -31,82 +33,42 @@ pub fn header_size<E: Target>(num_sections: usize) -> u32 {
     if num_sections > u16::MAX as usize {
         fatal!("too many output sections: {num_sections}");
     }
-    (OPTIONAL + opt_header_size::<E>() + num_sections * size_of::<SectionHeader>()) as u32
+    (OPTIONAL + optional_size::<E>() + num_sections * size_of::<SectionHeader>()) as u32
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct OptionalHeader {
-    magic: U16,
-    linker_version: [u8; 2],
-    code_size: U32,
-    initialized_size: U32,
-    uninitialized_size: U32,
-    entry: U32,
-    code_base: U32,
-    image_base: U64,
-    section_align: U32,
-    file_align: U32,
-    os_version: [U16; 2],
-    image_version: [U16; 2],
-    subsystem_version: [U16; 2],
-    win32_version: U32,
-    image_size: U32,
-    headers_size: U32,
-    checksum: U32,
-    subsystem: U16,
-    dll_characteristics: U16,
-    stack_reserve: U64,
-    stack_commit: U64,
-    heap_reserve: U64,
-    heap_commit: U64,
-    loader_flags: U32,
-    num_directories: U32,
-    directories: [[U32; 2]; 16],
+// PE section names are normally truncated to eight bytes. MinGW
+// tools use the COFF string table to distinguish .debug_info,
+// .debug_line, etc. The table follows the (empty) symbol table.
+pub fn string_table<E: Target>(ctx: &mut Context<E>) -> Vec<u8> {
+    let long_names = ctx.args.long_section_names.unwrap_or_else(|| {
+        ctx.args.dwarf && ctx.output_sections.iter().any(|s| s.name.starts_with(b".debug_"))
+    });
+    if !long_names {
+        return Vec::new();
+    }
+    let mut table = Vec::new();
+    for out in &mut ctx.output_sections {
+        if out.name.len() <= 8 {
+            continue;
+        }
+        if table.is_empty() {
+            table.resize(4, 0);
+        }
+        out.hdr.name.fill(0);
+        write!(&mut out.hdr.name[..], "/{}", table.len())
+            .unwrap_or_else(|_| fatal!("COFF string table offset too large"));
+        table.extend_from_slice(&out.name);
+        table.push(0);
+    }
+    if !table.is_empty() {
+        let len =
+            u32::try_from(table.len()).unwrap_or_else(|_| fatal!("COFF string table too large"));
+        write_ul32(&mut table, len);
+    }
+    table
 }
 
-const _: () = assert!(size_of::<OptionalHeader>() == 240 && align_of::<OptionalHeader>() == 1);
-// SAFETY: all fields are bytes or byte-backed integers, with no padding.
-unsafe impl FileRecord for OptionalHeader {}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct OptionalHeader32 {
-    magic: U16,
-    linker_version: [u8; 2],
-    code_size: U32,
-    initialized_size: U32,
-    uninitialized_size: U32,
-    entry: U32,
-    code_base: U32,
-    data_base: U32,
-    image_base: U32,
-    section_align: U32,
-    file_align: U32,
-    os_version: [U16; 2],
-    image_version: [U16; 2],
-    subsystem_version: [U16; 2],
-    win32_version: U32,
-    image_size: U32,
-    headers_size: U32,
-    checksum: U32,
-    subsystem: U16,
-    dll_characteristics: U16,
-    stack_reserve: U32,
-    stack_commit: U32,
-    heap_reserve: U32,
-    heap_commit: U32,
-    loader_flags: U32,
-    num_directories: U32,
-    directories: [[U32; 2]; 16],
-}
-
-const _: () =
-    assert!(size_of::<OptionalHeader32>() == 224 && align_of::<OptionalHeader32>() == 1);
-// SAFETY: all fields are bytes or byte-backed integers, with no padding.
-unsafe impl FileRecord for OptionalHeader32 {}
-
-pub fn write<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
+pub fn write<E: Target>(ctx: &Context<E>, image: &mut [u8], names: &[u8]) {
     let mut dirs = [(0, 0); 16];
     // Directories can cover just part of a chunk. In particular
     // the import directory and IAT are both in the imports chunk,
@@ -133,21 +95,14 @@ pub fn write<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
         ChunkId::Delay,
         Some(ctx.delay_imports.directory()),
     );
-    if ctx.classic_idata_dir.1 != 0 {
-        dirs[IMAGE_DIRECTORY_ENTRY_IMPORT] = ctx.classic_idata_dir;
-    }
-    if dirs[IMAGE_DIRECTORY_ENTRY_IAT].1 == 0 && ctx.classic_iat_dir.1 != 0 {
-        dirs[IMAGE_DIRECTORY_ENTRY_IAT] = ctx.classic_iat_dir;
-    }
     if dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE].1 == 0
         && let Some(rsrc) = ctx.output_sections.iter().find(|s| s.name == b".rsrc")
-        && rsrc.hdr.virtual_size.get() >= 16
     {
         dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE] =
             (rsrc.hdr.virtual_address.get(), rsrc.hdr.virtual_size.get());
     }
 
-    if ctx.pdata.size != 0 {
+    if E::RUNTIME_FUNCTION_SIZE != 0 && ctx.pdata.size != 0 {
         let loc = ctx.pdata;
         let records = &mut image[loc.file_offset as usize..][..loc.size as usize];
         E::sort_pdata(records);
@@ -157,14 +112,16 @@ pub fn write<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
     // as ordinary data. Now that their relocations have been applied
     // we can inspect their contents and publish their addresses.
     if let Some(addr) = ctx.symbol_addr(ctx.syms.tls_used) {
-        let (tls_size, chars_off) = if E::IS_64 { (40, 36) } else { (24, 20) };
-        let tls = at_address(ctx, image, addr, tls_size, "_tls_used");
+        // Four pointers followed by SizeOfZeroFill and Characteristics.
+        let size = 4 * E::WORD_SIZE + 8;
+        let tls = at_address(ctx, image, addr, size as usize, "_tls_used");
         if ctx.tls_alignment > 1 {
             let align = (ctx.tls_alignment.trailing_zeros() + 1) << 20;
-            let other = read_ul32(&tls[chars_off..]) & !IMAGE_SCN_ALIGN_MASK;
-            write_ul32(&mut tls[chars_off..], other | align);
+            let flags = &mut tls[size as usize - 4..];
+            let other = read_ul32(flags) & !IMAGE_SCN_ALIGN_MASK;
+            write_ul32(flags, other | align);
         }
-        dirs[IMAGE_DIRECTORY_ENTRY_TLS] = (addr.rva, tls_size as u32);
+        dirs[IMAGE_DIRECTORY_ENTRY_TLS] = (addr.rva, size);
     }
     let config = &ctx.symbols[ctx.canonical(ctx.syms.load_config)];
     if let Some(addr) = config.addr {
@@ -184,15 +141,38 @@ pub fn write<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
         if len as usize > available {
             fatal!("invalid _load_config_used size: {len}");
         }
-        GuardTables::check_load_config(ctx, sec.alignment(), off, &data[..len as usize]);
+        let data = &mut data[..len as usize];
+        if ctx.args.dependent_load_flags != 0 {
+            let pos = if E::IS_64 { 78 } else { 54 };
+            if let Some(field) = data.get_mut(pos..pos + 2) {
+                write_ul16(field, ctx.args.dependent_load_flags);
+            } else {
+                warn!("'_load_config_used' structure too small to include DependentLoadFlags");
+            }
+        }
+        GuardTables::check_load_config(ctx, sec.alignment(), off, data);
         dirs[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG] = (addr.rva, len);
-    } else if ctx.args.guard_cf {
-        warn!("Control Flow Guard is enabled but '_load_config_used' is missing");
+    } else {
+        if ctx.args.guard_cf {
+            warn!("Control Flow Guard is enabled but '_load_config_used' is missing");
+        }
+        if ctx.args.dependent_load_flags != 0 {
+            warn!("/dependentloadflag specified but '_load_config_used' is missing");
+        }
     }
-    write_headers(ctx, dirs, image);
-    if !ctx.coff_strtab.is_empty() {
-        let off = ctx.coff_strtab_offset as usize;
-        image[off..off + ctx.coff_strtab.len()].copy_from_slice(&ctx.coff_strtab);
+    let symbol_offset = if names.is_empty() {
+        0
+    } else {
+        image[ctx.file_size as usize..].copy_from_slice(names);
+        ctx.file_size
+    };
+    if E::IS_64 {
+        write_headers(ctx, dirs, symbol_offset, image, U64::new, |_| ());
+    } else {
+        let word = |n| {
+            U32::new(u32::try_from(n).unwrap_or_else(|_| fatal!("value {n:#x} exceeds 32 bits")))
+        };
+        write_headers(ctx, dirs, symbol_offset, image, word, U32::new);
     }
 }
 
@@ -215,11 +195,19 @@ fn at_address<'a, E: Target>(
     fatal!("invalid location of {name}");
 }
 
-fn write_headers<E: Target>(ctx: &Context<E>, directories: [(u32, u32); 16], buf: &mut [u8]) {
+fn write_headers<E: Target, W: Default, D: Default>(
+    ctx: &Context<E>,
+    directories: [(u32, u32); 16],
+    symbol_offset: u32,
+    buf: &mut [u8],
+    word: fn(u64) -> W,
+    base_of_data: fn(u32) -> D,
+) where
+    OptionalHeader<W, D>: FileRecord,
+{
     let args = &ctx.args;
     let sections = &ctx.output_sections;
     let buf = &mut buf[..header_size::<E>(sections.len()) as usize];
-    let sections_off = OPTIONAL + opt_header_size::<E>();
 
     // We don't emit a DOS program. Windows uses the MZ signature
     // and e_lfanew to locate the PE header.
@@ -236,9 +224,9 @@ fn write_headers<E: Target>(ctx: &Context<E>, directories: [(u32, u32); 16], buf
 
     let mut flags = IMAGE_FILE_EXECUTABLE_IMAGE;
     if !E::IS_64 {
-        flags |= 0x0100; // IMAGE_FILE_32BIT_MACHINE
+        flags |= IMAGE_FILE_32BIT_MACHINE;
     }
-    if args.large_address_aware {
+    if args.large_address_aware.unwrap_or(E::IS_64) {
         flags |= IMAGE_FILE_LARGE_ADDRESS_AWARE;
     }
     if args.dll {
@@ -251,22 +239,21 @@ fn write_headers<E: Target>(ctx: &Context<E>, directories: [(u32, u32); 16], buf
         machine: U16::new(E::MACHINE),
         num_sections: U16::new(sections.len() as u16),
         timestamp: U32::new(args.timestamp),
-        symbol_offset: U32::new(if ctx.coff_strtab.is_empty() { 0 } else { ctx.coff_strtab_offset }),
-        num_symbols: U32::new(0),
-        optional_header_size: U16::new(opt_header_size::<E>() as u16),
+        symbol_offset: U32::new(symbol_offset),
+        optional_header_size: U16::new(optional_size::<E>() as u16),
         characteristics: U16::new(flags),
         ..Default::default()
     }
     .write(&mut buf[COFF..]);
 
     let mut code_base = 0;
+    let mut data_base = 0;
     let mut code = 0;
     let mut initialized = 0;
     let mut bss = 0;
-    let mut data_base = 0;
     for (i, section) in sections.iter().enumerate() {
         let sh = section.hdr;
-        sh.write(&mut buf[sections_off + i * size_of::<SectionHeader>()..]);
+        sh.write(&mut buf[OPTIONAL + optional_size::<E>() + i * size_of::<SectionHeader>()..]);
         let flags = sh.characteristics.get();
         if flags & IMAGE_SCN_CNT_CODE != 0 {
             if code_base == 0 {
@@ -295,76 +282,43 @@ fn write_headers<E: Target>(ctx: &Context<E>, directories: [(u32, u32); 16], buf
     // An object can supply a late /subsystem directive. Apply the
     // default OS version only after all directives have been read.
     let subsystem_version = args.subsystem_version.unwrap_or((6, 0));
-    if E::IS_64 {
-        OptionalHeader {
-            magic: U16::new(0x20b),
-            linker_version: [14, 0],
-            code_size: U32::new(code),
-            initialized_size: U32::new(initialized),
-            uninitialized_size: U32::new(bss),
-            entry: U32::new(entry),
-            code_base: U32::new(code_base),
-            image_base: U64::new(ctx.image_base),
-            section_align: U32::new(args.section_align),
-            file_align: U32::new(args.file_align),
-            os_version: version(args.os_version.unwrap_or(subsystem_version)),
-            image_version: version(args.version),
-            subsystem_version: version(subsystem_version),
-            image_size: U32::new(ctx.image_size),
-            headers_size: U32::new(ctx.headers_size),
-            subsystem: U16::new(args.subsystem.unwrap()),
-            dll_characteristics: U16::new(dll_characteristics::<E>(args)),
-            stack_reserve: U64::new(args.stack.0),
-            stack_commit: U64::new(args.stack.1),
-            heap_reserve: U64::new(args.heap.0),
-            heap_commit: U64::new(args.heap.1),
-            num_directories: U32::new(directories.len() as u32),
-            directories: directories.map(|(rva, size)| [U32::new(rva), U32::new(size)]),
-            ..Default::default()
-        }
-        .write(&mut buf[OPTIONAL..]);
-    } else {
-        let pe32_u32 = |val: u64, name: &str| {
-            u32::try_from(val).unwrap_or_else(|_| fatal!("{name} exceeds 4 GiB for PE32: {val:#x}"))
-        };
-        OptionalHeader32 {
-            magic: U16::new(0x10b),
-            linker_version: [14, 0],
-            code_size: U32::new(code),
-            initialized_size: U32::new(initialized),
-            uninitialized_size: U32::new(bss),
-            entry: U32::new(entry),
-            code_base: U32::new(code_base),
-            data_base: U32::new(data_base),
-            image_base: U32::new(pe32_u32(ctx.image_base, "image base")),
-            section_align: U32::new(args.section_align),
-            file_align: U32::new(args.file_align),
-            os_version: version(args.os_version.unwrap_or(subsystem_version)),
-            image_version: version(args.version),
-            subsystem_version: version(subsystem_version),
-            image_size: U32::new(ctx.image_size),
-            headers_size: U32::new(ctx.headers_size),
-            subsystem: U16::new(args.subsystem.unwrap()),
-            dll_characteristics: U16::new(dll_characteristics::<E>(args)),
-            stack_reserve: U32::new(pe32_u32(args.stack.0, "stack reserve")),
-            stack_commit: U32::new(pe32_u32(args.stack.1, "stack commit")),
-            heap_reserve: U32::new(pe32_u32(args.heap.0, "heap reserve")),
-            heap_commit: U32::new(pe32_u32(args.heap.1, "heap commit")),
-            num_directories: U32::new(directories.len() as u32),
-            directories: directories.map(|(rva, size)| [U32::new(rva), U32::new(size)]),
-            ..Default::default()
-        }
-        .write(&mut buf[OPTIONAL..]);
+    OptionalHeader {
+        magic: U16::new(if E::IS_64 { 0x20b } else { 0x10b }),
+        linker_version: [14, 0],
+        code_size: U32::new(code),
+        initialized_size: U32::new(initialized),
+        uninitialized_size: U32::new(bss),
+        entry: U32::new(entry),
+        code_base: U32::new(code_base),
+        data_base: base_of_data(data_base),
+        image_base: word(ctx.image_base),
+        section_align: U32::new(args.section_align),
+        file_align: U32::new(args.file_align),
+        os_version: version(args.os_version.unwrap_or(subsystem_version)),
+        image_version: version(args.version),
+        subsystem_version: version(subsystem_version),
+        image_size: U32::new(ctx.image_size),
+        headers_size: U32::new(ctx.headers_size),
+        subsystem: U16::new(args.subsystem.unwrap()),
+        dll_characteristics: U16::new(dll_characteristics(ctx)),
+        stack_reserve: word(args.stack.0),
+        stack_commit: word(args.stack.1),
+        heap_reserve: word(args.heap.0),
+        heap_commit: word(args.heap.1),
+        num_directories: U32::new(directories.len() as u32),
+        directories: directories.map(|(rva, size)| [U32::new(rva), U32::new(size)]),
+        ..Default::default()
     }
+    .write(&mut buf[OPTIONAL..]);
 }
 
 /// The PDB's section header stream is a copy of the PE section table.
 pub fn section_headers<E: Target>(image: &[u8], count: usize) -> &[u8] {
-    let sections_off = OPTIONAL + opt_header_size::<E>();
-    &image[sections_off..header_size::<E>(count) as usize]
+    &image[OPTIONAL + optional_size::<E>()..header_size::<E>(count) as usize]
 }
 
-fn dll_characteristics<E: Target>(args: &Args) -> u16 {
+fn dll_characteristics<E: Target>(ctx: &Context<E>) -> u16 {
+    let args = &ctx.args;
     let mut flags = 0;
     if E::IS_64 && args.high_entropy_va {
         flags |= IMAGE_DLL_CHARACTERISTICS_HIGH_ENTROPY_VA;
@@ -381,11 +335,17 @@ fn dll_characteristics<E: Target>(args: &Args) -> u16 {
     if !args.allow_isolation {
         flags |= IMAGE_DLL_CHARACTERISTICS_NO_ISOLATION;
     }
+    if args.no_seh || ctx.guard.no_seh {
+        flags |= IMAGE_DLL_CHARACTERISTICS_NO_SEH;
+    }
     if !args.allow_bind {
         flags |= IMAGE_DLL_CHARACTERISTICS_NO_BIND;
     }
     if args.app_container {
         flags |= IMAGE_DLL_CHARACTERISTICS_APPCONTAINER;
+    }
+    if args.wdm_driver {
+        flags |= IMAGE_DLL_CHARACTERISTICS_WDM_DRIVER;
     }
     if args.guard_cf {
         flags |= IMAGE_DLL_CHARACTERISTICS_GUARD_CF;
@@ -427,7 +387,7 @@ mod tests {
 
     #[test]
     fn image_headers() {
-        let args = Args {
+        let args = crate::cmdline::Args {
             section_align: 4096,
             file_align: 512,
             os_version: Some((6, 3)),
@@ -436,7 +396,7 @@ mod tests {
             version: (11, 5),
             timestamp: 777,
             dll: true,
-            large_address_aware: true,
+            large_address_aware: Some(true),
             dynamic_base: true,
             high_entropy_va: true,
             nx_compat: true,
@@ -468,10 +428,10 @@ mod tests {
             section(0x4000, 0, 2200, IMAGE_SCN_CNT_UNINITIALIZED_DATA),
         ];
         for hdr in sections {
-            ctx.output_sections.push(OutputSection { hdr, name: vec![], members: vec![] });
+            ctx.output_sections.push(OutputSection { hdr, ..OutputSection::new(b"") });
         }
         let mut buf = [0xcc; 1024];
-        write_headers(&ctx, directories, &mut buf);
+        write_headers(&ctx, directories, 0, &mut buf, U64::new, |_| ());
         assert_eq!(&buf[..2], b"MZ");
         assert_eq!(read_ul32(&buf[60..]), 64);
         let pe = &buf[read_ul32(&buf[60..]) as usize..];

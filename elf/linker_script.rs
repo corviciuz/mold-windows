@@ -9,10 +9,10 @@
 use std::path::{Path, PathBuf};
 
 use mold_common::bytes::{display, os_str};
+use mold_common::linker_script::{self, syntax_error, tokenize, unquote, unquote_pattern};
 use mold_common::mapped_file::{MappedFile, apply_chroot, must_open_file};
-use mold_common::mem::leak_bytes;
 use mold_common::path::clean_path;
-use mold_common::{error, fatal, warn};
+use mold_common::{error, fatal};
 
 use crate::arch::Target;
 use crate::chunks::ChunkId;
@@ -118,111 +118,6 @@ pub struct Script<'a, E: Target> {
     mf: &'static MappedFile,
 }
 
-fn get_line(input: &[u8], pos: usize) -> (usize, &[u8]) {
-    let start = input[..pos].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let end = input[pos..].iter().position(|&b| b == b'\n').map_or(input.len(), |i| pos + i);
-    (start, &input[start..end])
-}
-
-/// Position of a token's bytes within the script.
-fn offset_of(input: &[u8], tok: &[u8]) -> usize {
-    tok.as_ptr() as usize - input.as_ptr() as usize
-}
-
-fn unquote(s: &[u8]) -> &[u8] {
-    match s.strip_prefix(b"\"") {
-        Some(rest) => rest.strip_suffix(b"\"").unwrap_or(rest),
-        None => s,
-    }
-}
-
-pub(crate) fn has_wildcard(s: &[u8]) -> bool {
-    s.iter().any(|&c| matches!(c, b'*' | b'?' | b'['))
-}
-
-/// Quoted names are literal. Escape them only for the glob matcher,
-/// which handles wildcards and all C++ names. An exact symbol lookup
-/// needs the original backslashes.
-fn unquote_pattern(tok: &'static [u8], is_cpp: bool) -> &'static [u8] {
-    if !tok.starts_with(b"\"") {
-        return tok;
-    }
-    let s = unquote(tok);
-    let needs_escape = has_wildcard(s) || (is_cpp && s.contains(&b'\\'));
-    if !needs_escape {
-        return s;
-    }
-    let mut out = Vec::with_capacity(s.len() * 2);
-    for &c in s {
-        if matches!(c, b'*' | b'?' | b'[' | b'\\') {
-            out.push(b'\\');
-        }
-        out.push(c);
-    }
-    leak_bytes(out)
-}
-
-/// Reports a syntax error, pointing at the offending token.
-fn syntax_error(mf: &MappedFile, tok: &[u8], msg: &str) -> ! {
-    let input = mf.data();
-    let pos = offset_of(input, tok).min(input.len().saturating_sub(1));
-    let (line_start, line) = get_line(input, pos);
-    let lineno = input[..line_start].iter().filter(|&&b| b == b'\n').count() + 1;
-    let label = format!("{}:{}: ", mf.name.display(), lineno);
-    let indent = "mold: fatal: ".len() + label.len();
-    let column = pos - line_start;
-    fatal!("{label}{}\n{}^ {msg}", display(line), " ".repeat(indent + column));
-}
-
-fn tokenize(mf: &'static MappedFile) -> Vec<&'static [u8]> {
-    let mut tokens = Vec::new();
-    let mut input = mf.data();
-
-    while let Some(&c) = input.first() {
-        // C's isspace also accepts vertical tabs.
-        if c.is_ascii_whitespace() || c == b'\x0b' {
-            input = &input[1..];
-            continue;
-        }
-
-        if input.starts_with(b"/*") {
-            let Some(pos) = memchr::memmem::find(&input[2..], b"*/") else {
-                syntax_error(mf, input, "unclosed comment");
-            };
-            input = &input[pos + 4..];
-            continue;
-        }
-
-        if c == b'#' {
-            match input.iter().position(|&b| b == b'\n') {
-                Some(pos) => input = &input[pos + 1..],
-                None => break,
-            }
-            continue;
-        }
-
-        if c == b'"' {
-            let Some(pos) = input[1..].iter().position(|&b| b == b'"') else {
-                syntax_error(mf, input, "unclosed string literal");
-            };
-            tokens.push(&input[..pos + 2]);
-            input = &input[pos + 2..];
-            continue;
-        }
-
-        let is_word_char =
-            |b: u8| b >= 0x80 || b.is_ascii_alphanumeric() || b"_.$/\\~=+[]*?-!^:".contains(&b);
-        let len = match input.iter().position(|&b| !is_word_char(b)) {
-            Some(0) => 1,
-            Some(pos) => pos,
-            None => input.len(),
-        };
-        tokens.push(&input[..len]);
-        input = &input[len..];
-    }
-    tokens
-}
-
 fn is_in_sysroot<E: Target>(ctx: &Context<E>, path: &Path) -> bool {
     // An empty sysroot stands for the root directory, which contains every file.
     if ctx.args.sysroot.as_os_str().is_empty() {
@@ -253,18 +148,7 @@ fn resolve_path<E: Target>(
     // Opens `path`, to which --chroot has already been applied.
     let open = |path: &Path| -> Option<&'static MappedFile> {
         let mf = MappedFile::open(path)?;
-        if check_target
-            && let Some(target) = reader::get_machine_type(ctx, rctx, mf)
-            && target != E::NAME
-        {
-            warn!(
-                "{}: skipping incompatible file: {target} (e_machine {})",
-                path.display(),
-                E::E_MACHINE
-            );
-            return None;
-        }
-        Some(mf)
+        if check_target { reader::check_library(ctx, rctx, mf) } else { Some(mf) }
     };
     let in_sysroot = |suffix: &[u8]| {
         let mut path = ctx.args.sysroot.as_os_str().to_os_string();
@@ -300,33 +184,45 @@ fn resolve_path<E: Target>(
     syntax_error(mf, tok, &format!("library not found: {}", display(s)));
 }
 
-/// The target a script produces output for: the one `OUTPUT_FORMAT`
-/// names, or else that of the first file it names.
+/// Infer the target from `OUTPUT_FORMAT` or the first input that
+/// identifies it unambiguously.
 pub fn output_target<E: Target>(
     ctx: &Context<E>,
     rctx: &ReaderContext,
     mf: &'static MappedFile,
 ) -> Option<&'static str> {
     let tokens = tokenize(mf);
-    let tok: &[&'static [u8]] = &tokens;
+    let (tok, mut target) = match tokens.as_slice() {
+        [b"OUTPUT_FORMAT", b"(", b"elf64-x86-64", ..] => return Some("x86_64"),
+        [b"OUTPUT_FORMAT", b"(", b"elf32-i386", ..] => return Some("i386"),
+        [b"OUTPUT_FORMAT", b"(", b"elf32-tradbigmips", ..] => return Some("mips"),
+        [b"OUTPUT_FORMAT", b"(", b"elf32-tradlittlemips", ..] => return Some("mipsel"),
+        [b"OUTPUT_FORMAT", b"(", b"elf64-tradbigmips", ..] => return Some("mips64"),
+        [b"OUTPUT_FORMAT", b"(", b"elf64-tradlittlemips", ..] => return Some("mips64el"),
+        // elf64-powerpc does not distinguish between ELFv1 and ELFv2.
+        [b"OUTPUT_FORMAT", b"(", b"elf64-powerpc", b")", rest @ ..] => (rest, Some("ppc64be")),
+        rest => (rest, None),
+    };
 
-    if let [b"OUTPUT_FORMAT", b"(", format, ..] = tok {
-        match *format {
-            b"elf64-x86-64" => return Some("x86_64"),
-            b"elf32-i386" => return Some("i386"),
-            _ => {}
+    let mut depth = 0;
+    for &t in tok {
+        match t {
+            b"INPUT" | b"GROUP" | b"AS_NEEDED" => continue,
+            b"(" => depth += 1,
+            _ if depth == 0 => break,
+            b")" => depth -= 1,
+            path => {
+                let named = resolve_path(ctx, rctx, mf, path, false);
+                if let Some(t) = reader::get_machine_type(ctx, rctx, named) {
+                    if t != "ppc64be" {
+                        return Some(t);
+                    }
+                    target = Some(t);
+                }
+            }
         }
     }
-
-    if let [b"INPUT" | b"GROUP", b"(", rest @ ..] = tok {
-        let path = match rest {
-            [b"AS_NEEDED", b"(", path, ..] | [path, ..] => *path,
-            [] => return None,
-        };
-        let named = resolve_path(ctx, rctx, mf, path, false);
-        return reader::get_machine_type(ctx, rctx, named);
-    }
-    None
+    target
 }
 
 impl<'a, E: Target> Script<'a, E> {
@@ -343,11 +239,7 @@ impl<'a, E: Target> Script<'a, E> {
     }
 
     fn skip<'t>(&self, tok: &'t [&'static [u8]], expected: &str) -> &'t [&'static [u8]] {
-        match tok.first() {
-            None => fatal!("{}: expected '{expected}', but got EOF", self.mf.name.display()),
-            Some(t) if *t == expected.as_bytes() => &tok[1..],
-            Some(t) => self.error(t, &format!("expected '{expected}'")),
-        }
+        linker_script::skip(self.mf, tok, expected)
     }
 
     fn read_output_format<'t>(&self, tok: &'t [&'static [u8]]) -> &'t [&'static [u8]] {
@@ -427,88 +319,6 @@ impl<'a, E: Target> Script<'a, E> {
         }
     }
 
-    fn read_version_script_commands<'t>(
-        &mut self,
-        mut tok: &'t [&'static [u8]],
-        ver_str: &'static [u8],
-        ver_idx: u16,
-        mut is_global: bool,
-        is_cpp: bool,
-    ) -> &'t [&'static [u8]] {
-        while let Some(&t) = tok.first() {
-            if t == b"}" {
-                break;
-            }
-
-            if let Some(rest) = read_label(tok, b"global") {
-                is_global = true;
-                tok = rest;
-                continue;
-            }
-            if let Some(rest) = read_label(tok, b"local") {
-                is_global = false;
-                tok = rest;
-                continue;
-            }
-
-            // Colons remain in tokens for C++ names and input paths. Strip
-            // attached labels only while parsing version commands.
-            let mut t = t;
-            loop {
-                if let Some(rest) = t.strip_prefix(b"global:") {
-                    is_global = true;
-                    t = rest;
-                } else if let Some(rest) = t.strip_prefix(b"local:") {
-                    is_global = false;
-                    t = rest;
-                } else {
-                    break;
-                }
-            }
-            if t.is_empty() {
-                tok = &tok[1..];
-                continue;
-            }
-
-            if t == b"extern" {
-                tok = &tok[1..];
-                if tok.first() == Some(&&b"\"C\""[..]) {
-                    tok = self.skip(&tok[1..], "{");
-                    tok =
-                        self.read_version_script_commands(tok, ver_str, ver_idx, is_global, false);
-                } else {
-                    tok = self.skip(tok, "\"C++\"");
-                    tok = self.skip(tok, "{");
-                    tok = self.read_version_script_commands(tok, ver_str, ver_idx, is_global, true);
-                }
-                tok = self.skip(tok, "}");
-                tok = self.skip(tok, ";");
-                continue;
-            }
-
-            let idx = if is_global { ver_idx } else { VER_NDX_LOCAL as u16 };
-            if t == b"*" {
-                self.ctx.default_version = idx;
-            } else {
-                let pattern = unquote_pattern(t, is_cpp);
-                self.ctx.version_patterns.push(VersionPattern {
-                    pattern,
-                    source: &self.mf.name,
-                    ver_str,
-                    ver_idx: idx,
-                    is_cpp,
-                });
-            }
-
-            tok = &tok[1..];
-            if tok.first() == Some(&&b"}"[..]) {
-                break;
-            }
-            tok = self.skip(tok, ";");
-        }
-        tok
-    }
-
     fn read_version_script<'t>(&mut self, mut tok: &'t [&'static [u8]]) -> &'t [&'static [u8]] {
         let mut next_ver =
             VER_NDX_LAST_RESERVED as u16 + self.ctx.args.version_definitions.len() as u16 + 1;
@@ -528,16 +338,20 @@ impl<'a, E: Target> Script<'a, E> {
                 (t, idx)
             };
 
-            tok = self.skip(tok, "{");
-            tok = self.read_version_script_commands(tok, ver_str, ver_idx, true, false);
-            tok = self.skip(tok, "}");
-            if let Some(&t) = tok.first()
-                && t != b";"
-            {
-                // A parent version, e.g. `} VER_1.0;`
-                tok = &tok[1..];
-            }
-            tok = self.skip(tok, ";");
+            tok = linker_script::read_version_body(self.mf, tok, |pattern, is_global, is_cpp| {
+                let idx = if is_global { ver_idx } else { VER_NDX_LOCAL as u16 };
+                if pattern == b"*" {
+                    self.ctx.default_version = idx;
+                } else {
+                    self.ctx.version_patterns.push(VersionPattern {
+                        pattern,
+                        source: &self.mf.name,
+                        ver_str,
+                        ver_idx: idx,
+                        is_cpp,
+                    });
+                }
+            });
         }
         tok
     }
@@ -653,15 +467,6 @@ impl<'a, E: Target> Script<'a, E> {
         }
 
         self.error(t, "malformed expression");
-    }
-}
-
-/// Matches a `global:` or `local:` label.
-fn read_label<'t>(tok: &'t [&'static [u8]], label: &[u8]) -> Option<&'t [&'static [u8]]> {
-    match tok {
-        [first, rest @ ..] if first.strip_suffix(b":") == Some(label) => Some(rest),
-        [first, b":", rest @ ..] if *first == label => Some(rest),
-        _ => None,
     }
 }
 

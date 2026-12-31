@@ -1,5 +1,5 @@
 # The ELF linker in elf/ is generic over the target. Instantiating it for
-# all twenty targets in one crate keeps the compiler on a single core for
+# all targets in one crate keeps the compiler on a single core for
 # minutes, so each target is instantiated in a crate of its own under
 # arch/, and the executable in cli/ dispatches to them.
 [workspace]
@@ -23,9 +23,9 @@ repository = "https://github.com/rui314/mold"
 libc = "0.2"
 mold-common = { path = "common", version = "=3.1.0" }
 mold-coff = { path = "coff", version = "=3.1.0" }
-mold-coff-x86_64 = { path = "arch/coff-x86_64", version = "=3.1.0" }
-mold-coff-i386 = { path = "arch/coff-i386", version = "=3.1.0" }
 mold-coff-arm64 = { path = "arch/coff-arm64", version = "=3.1.0" }
+mold-coff-i386 = { path = "arch/coff-i386", version = "=3.1.0" }
+mold-coff-x86_64 = { path = "arch/coff-x86_64", version = "=3.1.0" }
 mold-elf = { path = "elf", version = "=3.1.0" }
 mold-elf-x86_64 = { path = "arch/elf-x86_64", version = "=3.1.0" }
 mold-elf-i386 = { path = "arch/elf-i386", version = "=3.1.0" }
@@ -38,11 +38,16 @@ mold-elf-riscv64be = { path = "arch/elf-riscv64be", version = "=3.1.0" }
 mold-elf-riscv32 = { path = "arch/elf-riscv32", version = "=3.1.0" }
 mold-elf-riscv32be = { path = "arch/elf-riscv32be", version = "=3.1.0" }
 mold-elf-ppc64v2 = { path = "arch/elf-ppc64v2", version = "=3.1.0" }
+mold-elf-ppc64v2be = { path = "arch/elf-ppc64v2be", version = "=3.1.0" }
 mold-elf-ppc32 = { path = "arch/elf-ppc32", version = "=3.1.0" }
 mold-elf-ppc64v1 = { path = "arch/elf-ppc64v1", version = "=3.1.0" }
 mold-elf-s390x = { path = "arch/elf-s390x", version = "=3.1.0" }
 mold-elf-sparc64 = { path = "arch/elf-sparc64", version = "=3.1.0" }
 mold-elf-m68k = { path = "arch/elf-m68k", version = "=3.1.0" }
+mold-elf-mips = { path = "arch/elf-mips", version = "=3.1.0" }
+mold-elf-mipsel = { path = "arch/elf-mipsel", version = "=3.1.0" }
+mold-elf-mips64 = { path = "arch/elf-mips64", version = "=3.1.0" }
+mold-elf-mips64el = { path = "arch/elf-mips64el", version = "=3.1.0" }
 mold-elf-sh4 = { path = "arch/elf-sh4", version = "=3.1.0" }
 mold-elf-sh4be = { path = "arch/elf-sh4be", version = "=3.1.0" }
 mold-elf-loongarch64 = { path = "arch/elf-loongarch64", version = "=3.1.0" }

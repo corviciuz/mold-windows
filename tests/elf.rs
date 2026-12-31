@@ -36,6 +36,10 @@ const TARGETS: &[TargetSpec] = &[
     TargetSpec { machine: "sh4", triple: "sh4-linux-gnu", qemu: "qemu-sh4" },
     TargetSpec { machine: "sh4aeb", triple: "sh4aeb-linux-gnu", qemu: "qemu-sh4eb" },
     TargetSpec { machine: "m68k", triple: "m68k-linux-gnu", qemu: "qemu-m68k" },
+    TargetSpec { machine: "mips", triple: "mips-linux-gnu", qemu: "qemu-mips" },
+    TargetSpec { machine: "mipsel", triple: "mipsel-linux-gnu", qemu: "qemu-mipsel" },
+    TargetSpec { machine: "mips64", triple: "mips64-linux-gnuabi64", qemu: "qemu-mips64" },
+    TargetSpec { machine: "mips64el", triple: "mips64el-linux-gnuabi64", qemu: "qemu-mips64el" },
     TargetSpec {
         machine: "loongarch64",
         triple: "loongarch64-linux-gnu",
@@ -50,9 +54,11 @@ fn target(machine: &str, triple: Option<&str>, cpu: Option<&str>) -> Target {
         Some(cpu) => format!("{machine}-{cpu}"),
         None => machine.to_owned(),
     };
+    // The MIPS tests exercise both ABIs in both byte orders.
+    let arch = if machine.starts_with("mips") { "mips" } else { machine };
     Target {
         label,
-        arch: Some(machine.to_owned()),
+        arch: Some(arch.to_owned()),
         env: vec![
             ("MACHINE", Some(machine.to_owned())),
             ("TRIPLE", triple.map(str::to_owned)),
@@ -175,7 +181,8 @@ pub fn run(cases_dir: &Path, mold: &Path) -> ExitCode {
     let options = parse_options();
     let work_dir = prepare_work_dir(mold).unwrap_or_else(|err| fail(err));
     let (targets, unavailable) = selected_targets(&options);
-    let scripts = selected_scripts(cases_dir, &options.patterns).unwrap_or_else(|err| fail(err));
+    let scripts =
+        selected_scripts(cases_dir, "sh", &options.patterns).unwrap_or_else(|err| fail(err));
     if options.list {
         return print_inventory(&scripts, &work_dir, targets, &unavailable);
     }

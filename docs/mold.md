@@ -417,6 +417,17 @@ point symbol in a script.
   `aarch64linux`. If this option is not given, `mold` infers the target from
   the input object files.
 
+  On big-endian PowerPC64, `-m elf64ppc` selects ELFv1 or ELFv2 based on the
+  input files. If the ABI cannot be determined, `mold` defaults to ELFv1.
+  Use `-m ppc64v2be` to select ELFv2 in that case, for example when all input
+  files are LLVM bitcode.
+
+  On MIPS, `elf32btsmip` and `elf32ltsmip` select the O32 ABI in big-endian
+  and little-endian byte order, respectively. The corresponding N64
+  emulations are `elf64btsmip` and `elf64ltsmip`. Use `-G0` when compiling
+  to disable small data. If the GOT entries needed by a single object file
+  exceed the range of a 16-bit offset, try recompiling it with `-mxgot`.
+
 * `-n`, `--nmagic`, `--no-nmagic`:
   Do not align sections to page boundaries.
 
@@ -669,6 +680,10 @@ point symbol in a script.
   Choose the format of the hash table for dynamic symbols: `sysv` creates a
   `.hash` section, `gnu` creates a `.gnu.hash` section, `both` creates both,
   and `none` creates neither. The default is `both`.
+
+  On MIPS, `mold` uses the SysV hash table unless you specify `none`.
+  The MIPS ABI requires a particular order for dynamic symbols that can
+  conflict with the order required by the GNU hash table.
 
 * `--icf`=[ `safe` | `all` | `none` ], `--no-icf`:
   It is not uncommon for a program to contain many identical functions that
@@ -948,6 +963,8 @@ point symbol in a script.
   symbols are resolved when the file is loaded into memory. `-z lazy` restores
   the default behavior.
 
+  On MIPS, `mold` always uses `-z now`.
+
 * `-z origin`:
   Mark the object as requiring immediate `$ORIGIN` processing at runtime.
 
@@ -959,6 +976,15 @@ point symbol in a script.
 * `-z ibtplt`:
   Generate an Intel Indirect Branch Tracking (IBT)-enabled PLT. This is the
   default on x86-64.
+
+* `-z mark-plt`, `-z nomark-plt`:
+  Add `DT_X86_64_PLT`, `DT_X86_64_PLTSZ` and `DT_X86_64_PLTENT` dynamic tags
+  and store each PLT entry's address in the `r_addend` of its
+  `R_X86_64_JUMP_SLOT` relocation, so that glibc can rewrite PLT entries
+  into direct branches when its `glibc.cpu.plt_rewrite` tunable is set. The
+  output does not work with a dynamic linker that does not ignore the
+  `r_addend` of `R_X86_64_JUMP_SLOT`, such as older versions of glibc.
+  `-z nomark-plt` restores the default. Ignored except on x86-64.
 
 * `-z execstack`, `-z noexecstack`:
   By default, the pages for the stack area (i.e. the pages where local
@@ -1061,7 +1087,7 @@ point symbol in a script.
 * `-z interpose`:
   Mark the object as interposing all DSOs except the executable.
 
-* `-(`, `-)`, `-EL`, `-O`_number_, `--dc`, `--dp`, `--end-group`, `--no-add-needed`, `--no-copy-dt-needed-entries`, `--nostdlib`, `--rpath-link`=_dir_, `--sort-common`, `--sort-section`, `--start-group`, `--warn-constructors`, `--warn-once`, `--fix-cortex-a53-835769`, `--fix-cortex-a53-843419`, `-z combreloc`, `-z common-page-size`, `-z nocombreloc`:
+* `-(`, `-)`, `-EL`, `-O`_number_, `--dc`, `--dp`, `--end-group`, `--no-add-needed`, `--no-copy-dt-needed-entries`, `--no-tls-get-addr-optimize`, `--no-tls-optimize`, `--nostdlib`, `--rpath-link`=_dir_, `--sort-common`, `--sort-section`, `--start-group`, `--warn-constructors`, `--warn-once`, `--fix-cortex-a53-835769`, `--fix-cortex-a53-843419`, `-z combreloc`, `-z common-page-size`, `-z nocombreloc`:
   Ignored.
 
 ## ENVIRONMENT VARIABLES

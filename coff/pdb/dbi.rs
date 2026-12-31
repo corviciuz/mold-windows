@@ -3,20 +3,17 @@
 
 use std::path::Path;
 
-use hashbrown::HashMap;
 use mold_common::bytes::cstr_at;
 use mold_common::endian::{write_ul16, write_ul32};
 use rayon::prelude::*;
 
-use crate::coff::{
-    CV_CFL_80686, CV_CFL_ARM64, CV_CFL_X64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386,
-    IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, SectionHeader,
-};
+use crate::coff::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, SectionHeader};
 
 use super::names::Names;
 use super::symbols::ModuleData;
 use super::{
-    Contribution, GLOBALS, MODULES, Module, PUBLICS, SECTIONS, SYMBOLS, WriteBytes, absolute_path,
+    Contribution, GLOBALS, Input, MODULES, Module, PUBLICS, SECTIONS, SYMBOLS, WriteBytes,
+    absolute_path,
 };
 
 const LINKER_NAME: &[u8] = b"* Linker *";
@@ -34,7 +31,7 @@ fn record(out: &mut Vec<u8>, kind: u16, f: impl FnOnce(&mut Vec<u8>)) {
 // The linker is the final module in the PDB. It has no source files.
 // Its symbols describe the linker itself and the output sections.
 pub(super) fn linker(
-    machine: u16,
+    cpu: u16,
     path: &[u8],
     sections: &[SectionHeader],
     root: Option<&Path>,
@@ -51,12 +48,7 @@ pub(super) fn linker(
     record(out, 0x113c, |out| {
         // S_COMPILE3
         out.u32(7); // CV_CFL_LINK
-        let cv_machine = match machine {
-            IMAGE_FILE_MACHINE_I386 => CV_CFL_80686,
-            IMAGE_FILE_MACHINE_ARM64 => CV_CFL_ARM64,
-            _ => CV_CFL_X64,
-        };
-        out.u16(cv_machine);
+        out.u16(cpu);
         out.extend_from_slice(&[0; 8]); // frontend version
         // WinDbg uses this version to decide whether local variables
         // are available. Advertise a compatible MSVC 14.x backend.
@@ -115,32 +107,11 @@ pub(super) fn has_stream(data: &ModuleData) -> bool {
 
 const RECORD_SIZE: usize = 28;
 
-// Keep the owning module number alongside each section number until
-// we write the 28-byte record to the DBI stream. Sorting these compact
-// records doesn't require keeping the input modules alive.
-struct Record {
-    section: u16,
-    module: u16,
-    offset: u32,
-    size: u32,
-    characteristics: u32,
-}
-
-impl Record {
-    fn new(c: &Contribution, module: u16) -> Self {
-        Self {
-            section: c.section,
-            module,
-            offset: c.offset,
-            size: c.size,
-            characteristics: c.characteristics,
-        }
-    }
-
+impl Contribution {
     fn write(self, buf: &mut [u8]) {
         write_ul16(buf, self.section);
         write_ul32(&mut buf[4..], self.offset);
-        write_ul32(&mut buf[8..], self.size);
+        write_ul32(&mut buf[8..], self.size.get());
         write_ul32(&mut buf[12..], self.characteristics);
         write_ul16(&mut buf[16..], self.module);
         // Leave the padding and the two CRCs for incremental links zero.
@@ -153,22 +124,20 @@ fn module_info(
     pdb_name: u32,
     root: Option<&Path>,
 ) -> Result<Vec<u8>, String> {
+    let paths: Vec<_> =
+        modules.par_iter().map(|m| absolute_path(m.archive.unwrap_or(m.name), root)).collect();
     let mut out = Vec::new();
     let mut next = MODULES;
     for (i, d) in data.iter().enumerate() {
         let m = modules.get(i);
-        let first = m.and_then(|m| m.contributions.iter().find(|c| c.size > 0));
         out.u32(i as u32);
-        let record = match first {
-            Some(c) => Record::new(c, i as u16),
-            None => Record {
-                section: u16::MAX,
-                module: u16::MAX,
-                offset: 0,
-                size: u32::MAX,
-                characteristics: 0,
-            },
-        };
+        let record = m.and_then(|m| m.first_contribution).unwrap_or(Contribution {
+            section: u16::MAX,
+            module: u16::MAX,
+            offset: 0,
+            size: std::num::NonZeroU32::MAX,
+            characteristics: 0,
+        });
         let pos = out.len();
         out.resize(pos + RECORD_SIZE, 0);
         record.write(&mut out[pos..]);
@@ -184,16 +153,16 @@ fn module_info(
         out.u32(0); // no C11
         out.u32(d.c13_bytes);
         let file_count =
-            u16::try_from(d.files().len()).map_err(|_| "too many files in a PDB module")?;
+            u16::try_from(d.num_files).map_err(|_| "too many files in a PDB module")?;
         out.u16(file_count);
         out.u16(0);
         out.u32(0);
         out.u32(0);
         if let Some(m) = m {
             out.u32(0);
-            let path = absolute_path(m.archive.unwrap_or(m.name), root);
-            out.cstring(if m.archive.is_some() { m.name } else { &path });
-            out.cstring(&path);
+            let path = &paths[i];
+            out.cstring(if m.archive.is_some() { m.name } else { path });
+            out.cstring(path);
         } else {
             out.u32(pdb_name);
             out.cstring(LINKER_NAME);
@@ -202,19 +171,6 @@ fn module_info(
         out.align4();
     }
     Ok(out)
-}
-
-fn contributions(modules: &[Module<'_>]) -> Vec<Record> {
-    let total = modules.iter().map(|m| m.contributions.len()).sum();
-    let mut records = Vec::with_capacity(total);
-    for (i, m) in modules.iter().enumerate() {
-        records.extend(
-            m.contributions.iter().filter(|c| c.size > 0).map(|c| Record::new(c, i as u16)),
-        );
-    }
-    // The debugger locates a module given an address by binary search.
-    records.par_sort_unstable_by_key(|r| (r.section, r.offset, r.module));
-    records
 }
 
 fn section_map(sections: &[SectionHeader]) -> Vec<u8> {
@@ -248,89 +204,30 @@ fn section_map(sections: &[SectionHeader]) -> Vec<u8> {
     out
 }
 
-fn file_info(modules: &[ModuleData]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.u16(modules.len() as u16);
-    out.u16(0);
-    for i in 0..modules.len() {
-        out.u16(i as u16);
-    }
-    for m in modules {
-        out.u16(m.files().len() as u16);
-    }
-
-    // DBI has a private string table starting at offset 0, unlike /names.
-    let mut names = Vec::new();
-    let mut offsets = HashMap::new();
-    for m in modules {
-        for path in m.files() {
-            let pos = offsets.entry(path).or_insert_with(|| {
-                let start = names.len();
-                names.cstring(path);
-                start as u32
-            });
-            out.u32(*pos);
-        }
-    }
-    write_ul16(&mut out[2..], offsets.len().min(u16::MAX as usize) as u16);
-    out.extend_from_slice(&names);
-    out.align4();
-    out
-}
-
 // Only the contribution array is large. Prepare the small substreams
 // separately so we can emit that array directly into the final PDB.
 pub(super) struct Dbi {
     size: usize,
     header: Vec<u8>,
     info: Vec<u8>,
-    records: Vec<Record>,
+    records: Vec<Contribution>,
     tail: [Vec<u8>; 3],
-}
-
-pub(super) fn build_stripped(machine: u16, sections: &[SectionHeader]) -> Result<Dbi, String> {
-    let map = section_map(sections);
-    let mut header = Vec::with_capacity(64);
-    header.u32(u32::MAX);
-    header.u32(19990903); // VC70
-    header.u32(1); // age
-    header.u16(GLOBALS);
-    header.u16(0x8e0b);
-    header.u16(PUBLICS);
-    header.u16(0);
-    header.u16(SYMBOLS);
-    header.u16(0);
-    for len in [0usize, 0, map.len(), 0] {
-        header.u32(len as u32);
-    }
-    header.u32(0); // type server map
-    header.u32(0); // MFC type server index
-    header.u32(22); // optional debug header
-    header.u32(0); // EC substream
-    header.u16(0x0002); // DBI_FLAG_STRIPPED
-    header.u16(machine);
-    header.u32(0);
-    let size = header.len() + map.len() + 22;
-    Ok(Dbi { size, header, info: Vec::new(), records: Vec::new(), tail: [map, Vec::new(), Vec::new()] })
 }
 
 pub(super) fn build(
     path: &[u8],
-    machine: u16,
+    pdb: &Input<'_>,
     root: Option<&Path>,
     sections: &[SectionHeader],
-    modules: &[Module<'_>],
     data: &[ModuleData],
+    files: Vec<u8>,
+    records: Vec<Contribution>,
 ) -> Result<Dbi, String> {
     let mut names = Names::new();
     let pdb_name = names.insert(path);
     let names = names.finish();
 
-    let (records, (info, files)) = rayon::join(
-        || contributions(modules),
-        || rayon::join(|| module_info(modules, data, pdb_name, root), || file_info(data)),
-    );
-    let info = info?;
+    let info = module_info(&pdb.modules, data, pdb_name, root)?;
     let map = section_map(sections);
     let size = if records.is_empty() { 0 } else { 4 + RECORD_SIZE * records.len() };
 
@@ -353,7 +250,7 @@ pub(super) fn build(
     header.u32(22); // optional debug header
     header.u32(names.len() as u32);
     header.u16(0); // flags
-    header.u16(machine);
+    header.u16(pdb.machine);
     header.u32(0);
     debug_assert_eq!(header.len(), 64);
 
@@ -370,7 +267,7 @@ impl Dbi {
     }
 
     // The MSF writer supplies a zero-filled slice of exactly size() bytes.
-    pub(super) fn write(self, mut dst: &mut [u8]) {
+    pub(super) fn write(self, mut dst: &mut [u8], old_fpo: u16, new_fpo: u16) {
         assert_eq!(dst.len(), self.size);
         for stream in [self.header, self.info] {
             dst.split_off_mut(..stream.len()).unwrap().copy_from_slice(&stream);
@@ -387,8 +284,10 @@ impl Dbi {
         for stream in self.tail {
             dst.split_off_mut(..stream.len()).unwrap().copy_from_slice(&stream);
         }
-        // The sixth stream in the optional debug header has the PE section headers.
+        // Optional debug stream indices. 0xffff denotes an absent stream.
         dst.fill(0xff);
+        write_ul16(dst, old_fpo);
         write_ul16(&mut dst[10..], SECTIONS);
+        write_ul16(&mut dst[18..], new_fpo);
     }
 }

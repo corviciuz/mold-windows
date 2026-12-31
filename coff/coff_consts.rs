@@ -15,11 +15,12 @@ pub const IMAGE_FILE_EXECUTABLE_IMAGE: u16 = 0x0002;
 pub const IMAGE_FILE_LINE_NUMS_STRIPPED: u16 = 0x0004;
 pub const IMAGE_FILE_LOCAL_SYMS_STRIPPED: u16 = 0x0008;
 pub const IMAGE_FILE_LARGE_ADDRESS_AWARE: u16 = 0x0020;
+pub const IMAGE_FILE_32BIT_MACHINE: u16 = 0x0100;
 pub const IMAGE_FILE_DEBUG_STRIPPED: u16 = 0x0200;
 pub const IMAGE_FILE_SYSTEM: u16 = 0x1000;
 pub const IMAGE_FILE_DLL: u16 = 0x2000;
 
-// DataDirectory indices in IMAGE_OPTIONAL_HEADER64
+// DataDirectory indices in the optional header
 pub const IMAGE_DIRECTORY_ENTRY_EXPORT: usize = 0;
 pub const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
 pub const IMAGE_DIRECTORY_ENTRY_RESOURCE: usize = 2;
@@ -131,6 +132,15 @@ pub const IMPORT_NAME_NOPREFIX: u16 = 2;
 pub const IMPORT_NAME_UNDECORATE: u16 = 3;
 pub const IMPORT_NAME_EXPORTAS: u16 = 4;
 
+// i386 relocations
+pub const IMAGE_REL_I386_ABSOLUTE: u16 = 0;
+pub const IMAGE_REL_I386_DIR32: u16 = 6;
+pub const IMAGE_REL_I386_DIR32NB: u16 = 7;
+pub const IMAGE_REL_I386_SECTION: u16 = 10;
+pub const IMAGE_REL_I386_SECREL: u16 = 11;
+pub const IMAGE_REL_I386_SECREL7: u16 = 13;
+pub const IMAGE_REL_I386_REL32: u16 = 20;
+
 // AMD64 relocations
 pub const IMAGE_REL_AMD64_ABSOLUTE: u16 = 0;
 pub const IMAGE_REL_AMD64_ADDR64: u16 = 1;
@@ -150,14 +160,6 @@ pub const IMAGE_REL_AMD64_SREL32: u16 = 14;
 pub const IMAGE_REL_AMD64_PAIR: u16 = 15;
 pub const IMAGE_REL_AMD64_SSPAN32: u16 = 16;
 
-// I386 relocations
-pub const IMAGE_REL_I386_ABSOLUTE: u16 = 0;
-pub const IMAGE_REL_I386_DIR32: u16 = 6;
-pub const IMAGE_REL_I386_DIR32NB: u16 = 7;
-pub const IMAGE_REL_I386_SECTION: u16 = 10;
-pub const IMAGE_REL_I386_SECREL: u16 = 11;
-pub const IMAGE_REL_I386_REL32: u16 = 20;
-
 // ARM64 relocations
 pub const IMAGE_REL_ARM64_ABSOLUTE: u16 = 0;
 pub const IMAGE_REL_ARM64_ADDR32: u16 = 1;
@@ -171,19 +173,12 @@ pub const IMAGE_REL_ARM64_SECREL: u16 = 8;
 pub const IMAGE_REL_ARM64_SECREL_LOW12A: u16 = 9;
 pub const IMAGE_REL_ARM64_SECREL_HIGH12A: u16 = 10;
 pub const IMAGE_REL_ARM64_SECREL_LOW12L: u16 = 11;
+pub const IMAGE_REL_ARM64_TOKEN: u16 = 12;
 pub const IMAGE_REL_ARM64_SECTION: u16 = 13;
 pub const IMAGE_REL_ARM64_ADDR64: u16 = 14;
 pub const IMAGE_REL_ARM64_BRANCH19: u16 = 15;
 pub const IMAGE_REL_ARM64_BRANCH14: u16 = 16;
 pub const IMAGE_REL_ARM64_REL32: u16 = 17;
-
-// Debug directory types
-pub const IMAGE_DEBUG_TYPE_REPRO: u32 = 16;
-
-// CodeView CPU types (S_COMPILE3)
-pub const CV_CFL_80686: u16 = 0x06;
-pub const CV_CFL_X64: u16 = 0xd0;
-pub const CV_CFL_ARM64: u16 = 0x100;
 
 // PE base relocations
 pub const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;

@@ -1,9 +1,5 @@
-//! Instantiate the PE/COFF linker for arm64 (AArch64 PE32+).
+//! Instantiate the PE/COFF linker for ARM64.
 
-pub fn link(argv: Vec<std::ffi::OsString>) {
-    mold_coff::driver::link::<mold_coff::arch::Arm64>(argv)
-}
-
-pub fn link_args(args: mold_coff::cmdline::Args) {
-    mold_coff::driver::link_args::<mold_coff::arch::Arm64>(args)
+pub fn link(input: mold_coff::driver::LinkInput) {
+    mold_coff::driver::link::<mold_coff::arch::Arm64>(input)
 }

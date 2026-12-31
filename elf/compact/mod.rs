@@ -23,12 +23,18 @@ mod scopes;
 mod strings;
 
 use crate::arch::Target;
-use crate::chunks::OutputSectionId;
+use crate::chunks::{ChunkHeader, OutputSectionId};
 use crate::context::Context;
+use crate::elf::{SHT_MIPS_DWARF, SHT_PROGBITS};
 use mold_common::leb128::encode_uleb as write_uleb;
 use std::ops::Range;
 
 pub(crate) use prefix::prepare;
+
+fn is_dwarf_section<E: Target>(hdr: &ChunkHeader<E>) -> bool {
+    let ty = hdr.shdr.sh_type.get();
+    !hdr.is_alloc() && (ty == SHT_PROGBITS || E::IS_MIPS && ty == SHT_MIPS_DWARF)
+}
 
 // DW_AT_addr_base belongs to the CU. DIEs, range lists and location
 // lists all use the same address table.
@@ -219,7 +225,7 @@ fn contribution<E: Target>(data: &[u8], min: usize) -> Option<(Format, usize)> {
         n => (Format::Dwarf32, n as usize),
     };
     let size = fmt.len_size().checked_add(len)?;
-    (len >= min && size <= data.len()).then_some((fmt, size))
+    (min <= len && size <= data.len()).then_some((fmt, size))
 }
 
 // DWARF 4 puts the address size after the abbreviation offset.
@@ -253,7 +259,7 @@ fn unit_header<E: Target>(data: &[u8]) -> Option<(Header, usize)> {
         _ => return None,
     };
     let h = Header { fmt, version, addr_size: addr_size as usize };
-    (size <= u32::MAX as usize && size > h.size() && matches!(addr_size, 4 | 8))
+    (h.size() < size && size <= u32::MAX as usize && matches!(addr_size, 4 | 8))
         .then_some((h, size))
 }
 

@@ -13,12 +13,13 @@ use crate::chunks::delay_imports::DelayImports;
 use crate::chunks::guard::GuardTables;
 use crate::chunks::imports::Imports;
 use crate::chunks::output_section::OutputSection;
+use crate::chunks::resources::Resources;
 use crate::chunks::{ChunkId, Location};
 use crate::cmdline::Args;
+use crate::coff::IMAGE_FILE_MACHINE_I386;
 use crate::exports::Exports;
 use crate::input_files::{FileId, InputFile};
 use crate::input_sections::{InputSection, SectionId};
-use crate::resources::Resources;
 use crate::symbol::{MangledNames, Origin, Symbol, SymbolId, SymbolTable};
 
 /// Symbols shared by symbol resolution, layout and the PE data directories.
@@ -29,34 +30,24 @@ pub struct SyntheticSymbols {
     pub tls_used: SymbolId,
     pub load_config: SymbolId,
     pub guard: [[SymbolId; 2]; 4],
+    pub safe_seh: Option<[SymbolId; 2]>,
     pub guard_flags: SymbolId,
-    pub safeseh_table: SymbolId,
-    pub safeseh_count: SymbolId,
     pub dll_startup: SymbolId,
     pub startup: [(SymbolId, SymbolId); 4],
-    pub ctor_list: SymbolId,
-    pub dtor_list: SymbolId,
-    pub pseudo_reloc_start: SymbolId,
-    pub pseudo_reloc_end: SymbolId,
 }
 
 pub struct Context<E: Target> {
     pub args: Args,
     pub files: Vec<InputFile>,
-    /// Selected regular objects in input order after archive extraction
-    /// and LTO. Keep the original IDs so symbol references stay valid.
+    /// Live files in input order after archive extraction and LTO.
+    /// Keep regular objects separate from imports and resources.
     pub object_ids: Vec<FileId>,
+    pub other_ids: Vec<FileId>,
     pub symbols: SymbolTable,
     pub syms: SyntheticSymbols,
     pub roots: Vec<SymbolId>,
     /// Pairs of __imp_f and f defined in the same image.
     pub local_imports: Vec<(SymbolId, SymbolId)>,
-    /// MinGW auto-imported symbols (aliased to their __imp_ slot).
-    pub auto_import_syms: Vec<SymbolId>,
-    /// MinGW runtime pseudo-relocations: (imp_sym_id, target_sec, rel_off, bits).
-    pub pseudo_relocs: Vec<(SymbolId, SectionId, u32, u32)>,
-    /// i386 SafeSEH handler symbols collected from `.sxdata`.
-    pub safeseh_syms: Vec<SafesehSym>,
     pub delay_helper: Option<SymbolId>,
     pub entry: Option<SymbolId>,
     pub image_base: u64,
@@ -64,7 +55,7 @@ pub struct Context<E: Target> {
     // A PE section can contain many input sections and synthetic
     // chunks. The data directories refer to the individual chunks.
     pub output_sections: Vec<OutputSection>,
-    chunk_locations: [Location; ChunkId::Reloc as usize + 1],
+    pub chunk_locations: [Location; ChunkId::Reloc as usize + 1],
     pub headers_size: u32,
     pub file_size: u32,
     pub image_size: u32,
@@ -77,44 +68,33 @@ pub struct Context<E: Target> {
     pub guard: GuardTables,
     pub resources: Resources,
     pub relocs: Vec<u8>,
-    pub coff_strtab: Vec<u8>,
-    pub coff_strtab_offset: u32,
-    pub classic_idata_dir: (u32, u32),
-    pub classic_iat_dir: (u32, u32),
-    pub range_islands: Vec<RangeIsland>,
-    pub range_thunk_map: hashbrown::HashMap<(SectionId, u32), u32>,
+    pub pseudo_relocs: Vec<crate::mingw::PseudoReloc>,
 
     pub timers: Timers,
     target: PhantomData<E>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum SafesehSym {
-    Global(SymbolId),
-    Local(FileId, u32),
-}
-
-#[derive(Clone)]
-pub struct RangeIsland {
-    pub after_member: usize,
-    pub offset: u32,
-    pub entries: Vec<(SectionId, u32, u32)>, // (caller_sec, rel_off, target_rva)
-}
-
 impl<E: Target> Context<E> {
+    #[cfg(test)]
     pub fn new(args: Args) -> Self {
-        let image_base = args.image_base.unwrap_or(if args.dll {
-            E::DEFAULT_DLL_IMAGE_BASE
-        } else {
-            E::DEFAULT_IMAGE_BASE
+        Self::from_inputs(args, vec![], Timers::disabled())
+    }
+
+    pub fn from_inputs(args: Args, files: Vec<InputFile>, timers: Timers) -> Self {
+        let image_base = args.image_base.unwrap_or(match (E::IS_64, args.dll) {
+            (true, false) => 0x140000000,
+            (true, true) => 0x180000000,
+            (false, false) => 0x400000,
+            (false, true) => 0x10000000,
         });
         let mut symbols = SymbolTable::new();
-        let mut sym = |name: &[u8]| symbols.intern(name);
+        let mut sym = |name: &[u8]| symbols.intern_c::<E>(name);
+        let i386 = E::MACHINE == IMAGE_FILE_MACHINE_I386;
         let syms = SyntheticSymbols {
-            image_base: sym(if E::IS_64 { b"__ImageBase" } else { b"___ImageBase" }),
+            image_base: sym(b"__ImageBase"),
             enclave_config: sym(b"__enclave_config"),
-            tls_used: sym(if E::IS_64 { b"_tls_used" } else { b"__tls_used" }),
-            load_config: sym(if E::IS_64 { b"_load_config_used" } else { b"__load_config_used" }),
+            tls_used: sym(b"_tls_used"),
+            load_config: sym(b"_load_config_used"),
             // Pointer/count pairs in the order of the guard tables.
             guard: [
                 [sym(b"__guard_fids_table"), sym(b"__guard_fids_count")],
@@ -122,42 +102,27 @@ impl<E: Target> Context<E> {
                 [sym(b"__guard_longjmp_table"), sym(b"__guard_longjmp_count")],
                 [sym(b"__guard_eh_cont_table"), sym(b"__guard_eh_cont_count")],
             ],
+            safe_seh: i386
+                .then(|| [sym(b"__safe_se_handler_table"), sym(b"__safe_se_handler_count")]),
             guard_flags: sym(b"__guard_flags"),
-            safeseh_table: sym(b"___safe_se_handler_table"),
-            safeseh_count: sym(b"___safe_se_handler_count"),
-            dll_startup: sym(if E::IS_64 { b"_DllMainCRTStartup" } else { b"__DllMainCRTStartup@12" }),
-            startup: if E::IS_64 {
-                [
-                    (sym(b"main"), sym(b"mainCRTStartup")),
-                    (sym(b"wmain"), sym(b"wmainCRTStartup")),
-                    (sym(b"WinMain"), sym(b"WinMainCRTStartup")),
-                    (sym(b"wWinMain"), sym(b"wWinMainCRTStartup")),
-                ]
-            } else {
-                [
-                    (sym(b"_main"), sym(b"_mainCRTStartup")),
-                    (sym(b"_wmain"), sym(b"_wmainCRTStartup")),
-                    (sym(b"_WinMain@16"), sym(b"_WinMainCRTStartup")),
-                    (sym(b"_wWinMain@16"), sym(b"_wWinMainCRTStartup")),
-                ]
-            },
-            ctor_list: sym(if E::IS_64 { b"__CTOR_LIST__" } else { b"___CTOR_LIST__" }),
-            dtor_list: sym(if E::IS_64 { b"__DTOR_LIST__" } else { b"___DTOR_LIST__" }),
-            pseudo_reloc_start: sym(b"__RUNTIME_PSEUDO_RELOC_LIST__"),
-            pseudo_reloc_end: sym(b"__RUNTIME_PSEUDO_RELOC_LIST_END__"),
+            dll_startup: sym(if i386 { b"_DllMainCRTStartup@12" } else { b"_DllMainCRTStartup" }),
+            startup: [
+                (sym(b"main"), sym(b"mainCRTStartup")),
+                (sym(b"wmain"), sym(b"wmainCRTStartup")),
+                (sym(b"WinMain"), sym(b"WinMainCRTStartup")),
+                (sym(b"wWinMain"), sym(b"wWinMainCRTStartup")),
+            ],
         };
         Self {
-            timers: if args.perf { Timers::new() } else { Timers::disabled() },
+            timers,
             args,
-            files: vec![],
+            files,
             object_ids: vec![],
+            other_ids: vec![],
             symbols,
             syms,
             roots: vec![],
             local_imports: vec![],
-            auto_import_syms: vec![],
-            pseudo_relocs: vec![],
-            safeseh_syms: vec![],
             delay_helper: None,
             entry: None,
             image_base,
@@ -174,12 +139,7 @@ impl<E: Target> Context<E> {
             guard: GuardTables::default(),
             resources: Resources::default(),
             relocs: vec![],
-            coff_strtab: vec![],
-            coff_strtab_offset: 0,
-            classic_idata_dir: (0, 0),
-            classic_iat_dir: (0, 0),
-            range_islands: vec![],
-            range_thunk_map: hashbrown::HashMap::new(),
+            pseudo_relocs: vec![],
             target: PhantomData,
         }
     }
@@ -218,6 +178,10 @@ impl<E: Target> Context<E> {
         self.object_ids.par_iter().map(|&id| (id, &self.files[id.index()]))
     }
 
+    pub fn other_files(&self) -> impl Iterator<Item = &InputFile> {
+        self.other_ids.iter().map(|id| &self.files[id.index()])
+    }
+
     #[inline]
     pub fn section(&self, id: SectionId) -> &InputSection {
         id.get(&self.files)
@@ -251,7 +215,7 @@ impl<E: Target> Context<E> {
     #[inline]
     pub fn try_canonical(&self, id: SymbolId) -> Option<SymbolId> {
         self.follow_aliases(id, |sym| match sym.origin {
-            Origin::Alias(target) => Some(target),
+            Origin::Alias(target) | Origin::AutoImport(target) => Some(target),
             _ => None,
         })
     }
@@ -280,7 +244,7 @@ impl<E: Target> Context<E> {
         defined
     }
 
-    /// A plain /entry or /export can stand for a unique C++ definition.
+    /// A plain /entry or /export can name a unique decorated definition.
     /// Do not make the undecorated name an alias in the symbol table.
     /// Ordinary C references to that name still require a C definition.
     /// Keep the original ID if there is no match. A library added in
@@ -294,7 +258,11 @@ impl<E: Target> Context<E> {
         if self.is_defined(plain) {
             return Ok(plain);
         }
-        let mut matches = names.get(name).iter().copied().filter(|&id| self.is_defined(id));
+        let mut matches = names
+            .get(crate::symbol::c_name::<E>(name))
+            .iter()
+            .copied()
+            .filter(|&id| self.is_defined(id));
         let Some(id) = matches.next() else { return Ok(plain) };
         if let Some(other) = matches.next() {
             return Err(format!(
@@ -322,8 +290,7 @@ impl<E: Target> Context<E> {
         self.symbols.lookup(name).and_then(|id| self.symbol_addr(id))
     }
 
-    // Base relocation collection and CodeView segment references only
-    // need the section number. Do not compute a local symbol's address.
+    // CodeView segment references only need the section number.
     pub fn symbol_section(&self, file: FileId, raw: u32) -> Option<u16> {
         let obj = &self.files[file.index()];
         let id = obj.symbols[raw as usize];
@@ -366,7 +333,7 @@ mod tests {
         let other = ctx.symbols.intern(b"?answer@ns@@YAHH@Z");
         let missing = ctx.symbols.intern(b"missing");
         let mut names = MangledNames::default();
-        names.find(&ctx.symbols, [plain, other, cpp].into_iter());
+        names.find::<X86_64>(&ctx.symbols, [plain, other, cpp].into_iter());
         ctx.symbols[alt].origin = Origin::Absolute(1);
         ctx.symbols[other].origin = Origin::Alias(missing);
         assert_eq!(ctx.resolve_undecorated(&names, plain).unwrap(), plain);
@@ -385,7 +352,7 @@ mod tests {
         // first. The diagnostic must not depend on symbol ID allocation.
         let overload = ctx.symbols.intern(b"?answer@@YAHF@Z");
         ctx.symbols[overload].origin = Origin::Absolute(4);
-        names.find(&ctx.symbols, [plain].into_iter());
+        names.find::<X86_64>(&ctx.symbols, [plain].into_iter());
         assert_eq!(
             ctx.resolve_undecorated(&names, plain).unwrap_err(),
             "cannot find unique match for symbol answer: ?answer@@YAHF@Z and ?answer@@YAHH@Z"

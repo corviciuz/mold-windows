@@ -22,7 +22,7 @@ use mold_common::parallel::SyncUnsafeCell;
 use mold_common::path::path_clean;
 use mold_common::perf::Counter;
 use mold_common::symbol_map::Bins;
-use mold_common::{error, fatal, out, warn};
+use mold_common::{error, fatal, warn};
 use rayon::prelude::*;
 
 use crate::arch::{Family, Target};
@@ -699,11 +699,22 @@ impl<R: fmt::Debug> fmt::Debug for DecodedRelocations<R> {
     }
 }
 
-/// Whether an object is native code, plugin input, or plugin output.
+/// COMDAT selection for a symbol in an IR file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LtoComdat {
+    Live,
+    /// Another IR file owns the group. Still resolve symbols individually
+    /// so the plugin can keep aliases defined only in this copy.
+    DuplicateIr,
+    /// A regular object supplies the entire group.
+    PreemptedByNative,
+}
+
+/// Whether an object is native code, plugin input, or plugin output.
+#[derive(Clone, Copy, Debug)]
 pub enum ObjectOrigin {
     Regular,
-    LtoInput,
+    LtoInput(&'static mold_common::plugin::Input),
     LtoOutput,
 }
 
@@ -778,7 +789,7 @@ pub struct ObjectFile<E: Target> {
     /// tracked per symbol.
     lto_comdat_keys: Vec<Option<&'static [u8]>>,
     pub lto_comdat_signatures: Vec<Option<SymbolId>>,
-    pub lto_comdat_discarded: Vec<bool>,
+    pub lto_comdat: Vec<LtoComdat>,
 
     // Target-specific members
     /// Section index of .gnu.attributes.
@@ -807,7 +818,7 @@ impl<E: Target> FileInPool for ObjectFile<E> {
 impl<E: Target> ObjectFile<E> {
     #[inline]
     pub fn is_lto_input(&self) -> bool {
-        self.origin == ObjectOrigin::LtoInput
+        matches!(self.origin, ObjectOrigin::LtoInput(_))
     }
 
     /// The section header at `shndx`, including headers synthesized for
@@ -977,6 +988,7 @@ fn is_known_section_type<E: Target>(shdr: &ElfShdr<E>) -> bool {
         Family::X86_64 if ty == SHT_X86_64_UNWIND => true,
         Family::Arm32 if ty == SHT_ARM_EXIDX || ty == SHT_ARM_ATTRIBUTES => true,
         Family::RiscV if ty == SHT_RISCV_ATTRIBUTES => true,
+        Family::Mips if ty == SHT_MIPS_DWARF => true,
         _ => false,
     }
 }
@@ -1175,7 +1187,7 @@ impl<E: Target> ObjectFile<E> {
             debug_pubtypes: None,
             lto_comdat_keys: Vec::new(),
             lto_comdat_signatures: Vec::new(),
-            lto_comdat_discarded: Vec::new(),
+            lto_comdat: Vec::new(),
             gnu_attributes: None,
             arm_vfp_args: None,
             riscv_attributes: RiscvAttributes::default(),
@@ -1199,6 +1211,7 @@ impl<E: Target> ObjectFile<E> {
     /// symbols come from the plugin rather than from an ELF symbol table,
     /// and it has no sections.
     pub fn lto_input(
+        input: &'static mold_common::plugin::Input,
         mf: &'static MappedFile,
         archive_name: &'static Path,
         elf_syms: Vec<ElfSym<E>>,
@@ -1211,9 +1224,9 @@ impl<E: Target> ObjectFile<E> {
         base.symbol_strtab = strtab;
         base.first_global = 1;
         let mut file = Self::with_base(base, archive_name);
-        file.origin = ObjectOrigin::LtoInput;
+        file.origin = ObjectOrigin::LtoInput(input);
         file.lto_comdat_signatures = vec![None; comdat_keys.len()];
-        file.lto_comdat_discarded = vec![false; comdat_keys.len()];
+        file.lto_comdat = vec![LtoComdat::Live; comdat_keys.len()];
         file.lto_comdat_keys = comdat_keys;
         file
     }
@@ -1607,7 +1620,7 @@ impl<E: Target> ObjectFile<E> {
         let mut names = names.into_iter();
         let id = self.id();
         let priority = self.base.priority;
-        let is_lto_output = self.origin == ObjectOrigin::LtoOutput;
+        let is_lto_output = matches!(self.origin, ObjectOrigin::LtoOutput);
         for (i, group) in self.comdat_groups.iter_mut().enumerate() {
             let sig = group.signature();
             if sig == SymbolId::DISCARDED_COMDAT {
@@ -1687,7 +1700,7 @@ impl<E: Target> ObjectFile<E> {
 
         while !data.is_empty() {
             let sz = E::read_u32(data) as usize;
-            if data.len() < sz || sz < 4 {
+            if sz < 4 || data.len() < sz {
                 fatal!("{self}: corrupted .riscv.attributes section");
             }
             let mut p = &data[4..sz];
@@ -1763,6 +1776,12 @@ impl<E: Target> ObjectFile<E> {
             if E::IS_RISCV && sh_type == SHT_RISCV_ATTRIBUTES {
                 let contents = self.base.section_contents_from_shdr(shdr);
                 self.read_riscv_attributes(contents);
+                continue;
+            }
+            // MIPS merges these records after archive member selection.
+            if E::IS_MIPS
+                && matches!(sh_type, SHT_MIPS_ABIFLAGS | SHT_MIPS_REGINFO | SHT_MIPS_OPTIONS)
+            {
                 continue;
             }
 
@@ -1852,7 +1871,7 @@ impl<E: Target> ObjectFile<E> {
                     }
 
                     if sh_type == SHT_GNU_ATTRIBUTES
-                        && crate::chunks::gnu_attributes::supported::<E>()
+                        && crate::chunks::gnu_attributes::is_supported::<E>()
                     {
                         self.gnu_attributes = Some(i as u32);
                         continue;
@@ -2644,7 +2663,9 @@ impl<E: Target> ObjectFile<E> {
         for cie in &self.cies {
             for rel in cie.rels(self) {
                 let sym = &ctx.symbols[self.base.symbols[rel.r_sym() as usize]];
-                if ctx.args.pic && rel.r_type() == E::R_ABS {
+                // On MIPS we convert absolute pointers to PC-relative
+                // ones when writing .eh_frame. See mips::rewrite_cie.
+                if ctx.args.pic && !E::IS_MIPS && rel.r_type() == E::R_ABS {
                     error!(
                         "{self}: relocation {} in .eh_frame can not be used when making a position-independent output; recompile with -fPIE or -fPIC",
                         rel.type_name::<E>()
@@ -2734,6 +2755,23 @@ impl<E: Target> ObjectFile<E> {
         }
     }
 
+    /// Whether a symbol in this object survives section garbage collection.
+    pub(crate) fn is_symbol_alive(&self, ctx: &Context<E>, sym: &Symbol) -> bool {
+        // A mergeable section dies when split into fragments, but its
+        // symbols live on. Symbols in a section folded by ICF point to
+        // its leader.
+        match sym.origin() {
+            OriginValue::Fragment(frag) => ctx.fragment(frag).is_alive(),
+            OriginValue::InputSection(section) => {
+                let isec = ctx.input_section(section);
+                let is_merged = self.merge_info(isec.shndx as usize).is_some();
+                isec.is_alive() || isec.is_icf_removed() || is_merged
+            }
+            _ if sym.is_undef() => !ctx.args.gc_sections || sym.is_gc_marked(),
+            _ => true,
+        }
+    }
+
     /// Decides which symbols go to the output symbol table and sizes the
     /// file's block of `.symtab` and `.strtab`.
     pub fn plan_symtab(&self, ctx: &Context<E>, id: ObjId) -> SymtabPlan {
@@ -2743,23 +2781,6 @@ impl<E: Target> ObjectFile<E> {
         };
         let file_id = FileId::Obj(id);
 
-        // Symbols in dead sections and fragments are dropped along with them.
-        // A mergeable section dies when it is split into fragments, but its
-        // symbols live on; their values are computed from the fragments.
-        // Likewise, symbols of a section folded by ICF point to its leader.
-        let is_alive = |sym: &Symbol| -> bool {
-            match sym.origin() {
-                OriginValue::Fragment(frag) => ctx.fragment(frag).is_alive(),
-                OriginValue::InputSection(section) => {
-                    let isec = ctx.input_section(section);
-                    let is_merged = self.merge_info(isec.shndx as usize).is_some();
-                    isec.is_alive() || isec.is_icf_removed() || is_merged
-                }
-                _ if sym.is_undef() => !ctx.args.gc_sections || sym.is_gc_marked(),
-                _ => true,
-            }
-        };
-
         // Compute the size of local symbols
         if !ctx.args.discard_all && !ctx.args.strip_all && ctx.args.retain_symbols_file.is_none() {
             for i in 1..self.base.first_global.min(self.base.elf_syms.len()) {
@@ -2768,7 +2789,7 @@ impl<E: Target> ObjectFile<E> {
                 }
                 let sym_id = self.base.symbols[i];
                 let sym = &ctx.symbols[sym_id];
-                if is_alive(sym) && should_write_to_local_symtab(ctx, sym) {
+                if self.is_symbol_alive(ctx, sym) && should_write_to_local_symtab(ctx, sym) {
                     plan.strtab_size += sym.name().len() as u64 + 1;
                     plan.output_sym_indices[i] = plan.num_local_symtab as i32;
                     plan.num_local_symtab += 1;
@@ -2784,7 +2805,7 @@ impl<E: Target> ObjectFile<E> {
             // file share a Symbol. With -r, emit only the selected entry.
             if sym.file() == Some(file_id)
                 && (!ctx.args.relocatable || sym.sym_idx() as usize == i)
-                && is_alive(sym)
+                && self.is_symbol_alive(ctx, sym)
                 && (ctx.args.retain_symbols_file.is_none() || sym.is_retained())
             {
                 let suffix = self.symtab_suffix(ctx, i);
@@ -3025,39 +3046,37 @@ fn should_write_to_local_symtab<E: Target>(ctx: &Context<E>, sym: &Symbol) -> bo
     true
 }
 
-// Returns the value of a CIE's fde_ptr_size member by parsing the
-// augmentation string. We need this member to remove FDE records referring
-// to an empty segment from the output .eh_frame_hdr.
-fn parse_fde_encoding<E: Target>(file: &ObjectFile<E>, isec: &InputSection<E>, data: &[u8]) -> u8 {
-    // Returns the size in bytes of a value in the DWARF exception header
-    // encoding `enc`.
-    let ptr_size = |enc: u8| -> u8 {
-        match enc as u32 & 0xf {
-            DW_EH_PE_absptr => E::WORD_SIZE as u8,
-            DW_EH_PE_udata4 | DW_EH_PE_sdata4 => 4,
-            DW_EH_PE_udata8 | DW_EH_PE_sdata8 => 8,
-            _ => fatal!("{}: unsupported FDE pointer encoding: {enc}", isec.display(file)),
-        }
-    };
+// Return the size of a pointer with the given DWARF exception header encoding.
+pub(crate) fn cie_ptr_size<E: Target>(file: &ObjectFile<E>, isec: &InputSection<E>, enc: u8) -> u8 {
+    match enc as u32 & 0xf {
+        DW_EH_PE_absptr => E::WORD_SIZE as u8,
+        DW_EH_PE_udata4 | DW_EH_PE_sdata4 => 4,
+        DW_EH_PE_udata8 | DW_EH_PE_sdata8 => 8,
+        _ => fatal!("{}: unsupported FDE pointer encoding: {enc}", isec.display(file)),
+    }
+}
 
+/// The augmentation letter and the offset of its pointer encoding byte
+/// within the CIE. The personality routine's encoding is followed by the
+/// pointer itself, so we have to decode it to find the next byte.
+pub(crate) fn cie_encodings<E: Target>(
+    file: &ObjectFile<E>,
+    isec: &InputSection<E>,
+    data: &[u8],
+) -> impl Iterator<Item = (u8, usize)> {
     // Skip the length, CIE ID and version fields.
     let version = data[8];
     if version != 1 && version != 3 {
         fatal!("{}: unsupported CIE version: {version}", isec.display(file));
     }
     let mut rest = &data[9..];
-    // Read the augmentation string
     let aug_len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
     let aug = &rest[..aug_len];
     rest = &rest[(aug_len + 1).min(rest.len())..];
 
-    let enc = 'enc: {
-        // An empty augmentation string means FDE pointers are raw absolute
-        // addresses. A string not starting with 'z' denotes some legacy
-        // augmentation (e.g. "eh") whose layout we don't know.
-        if aug.is_empty() {
-            break 'enc DW_EH_PE_absptr as u8;
-        }
+    // An empty string means raw absolute addresses. A nonempty string
+    // without 'z' denotes a legacy augmentation whose layout we don't know.
+    if !aug.is_empty() {
         if aug[0] != b'z' {
             fatal!("{}: unsupported CIE augmentation string: {}", isec.display(file), display(aug));
         }
@@ -3072,41 +3091,38 @@ fn parse_fde_encoding<E: Target>(file: &ObjectFile<E>, isec: &InputSection<E>, d
             read_uleb(&mut rest);
         }
         read_uleb(&mut rest); // augmentation data length
+    }
 
-        // Walk the augmentation data, looking for 'R', whose data byte
-        // specifies how FDE pointers are encoded.
-        for &c in &aug[1..] {
-            match c {
-                b'R' => break 'enc rest[0],
-                b'L' => {
-                    // A byte specifying the LSDA pointer encoding
-                    rest = &rest[1..];
-                }
-                b'P' => {
-                    // A byte specifying the personality function pointer encoding,
-                    // followed by the pointer itself
-                    rest = &rest[ptr_size(rest[0]) as usize + 1..];
-                }
-                b'S' | b'B' | b'G' => {
-                    // 'S' (signal frame), 'B' (AArch64 pointer authentication) and
-                    // 'G' (AArch64 memory tagging) are not followed by data
-                }
-                _ => fatal!(
-                    "{}: unsupported CIE augmentation string: {}",
-                    isec.display(file),
-                    display(aug)
-                ),
-            }
+    aug.iter().skip(1).filter_map(move |&c| {
+        let offset = data.len() - rest.len();
+        match c {
+            b'R' | b'L' => rest = &rest[1..], // FDE or LSDA
+            b'P' => rest = &rest[1 + cie_ptr_size(file, isec, rest[0]) as usize..],
+            // Signal frame, AArch64 pointer authentication and memory
+            // tagging have no augmentation data.
+            b'S' | b'B' | b'G' => return None,
+            _ => fatal!(
+                "{}: unsupported CIE augmentation string: {}",
+                isec.display(file),
+                display(aug)
+            ),
         }
-        // Without 'R', FDE pointers are raw absolute addresses.
-        DW_EH_PE_absptr as u8
-    };
+        Some((c, offset))
+    })
+}
+
+// We need the pointer size to remove FDEs covering an empty range
+// from the output .eh_frame_hdr.
+fn parse_fde_encoding<E: Target>(file: &ObjectFile<E>, isec: &InputSection<E>, data: &[u8]) -> u8 {
+    let enc = cie_encodings(file, isec, data)
+        .find(|&(c, _)| c == b'R')
+        .map_or(DW_EH_PE_absptr as u8, |(_, i)| data[i]);
 
     // We support only raw absolute and PC-relative pointers.
     if enc & 0xf0 != 0 && enc as u32 & 0xf0 != DW_EH_PE_pcrel {
         fatal!("{}: unsupported FDE pointer encoding: {enc}", isec.display(file));
     }
-    ptr_size(enc)
+    cie_ptr_size(file, isec, enc)
 }
 
 // Returns the byte length of the SFrame FRE block at offset `offset`:
@@ -3623,11 +3639,6 @@ impl<'a, E: Target> SymbolResolver<'a, E> {
     }
 
     #[inline]
-    fn skip_dso(&self, id: SymbolId) -> bool {
-        self.editor.skip_dso(id)
-    }
-
-    #[inline]
     fn current_rank(&self, sym: &Symbol) -> u64 {
         let Some(file) = sym.file() else {
             return 7 << 32;
@@ -3641,25 +3652,22 @@ impl<'a, E: Target> SymbolResolver<'a, E> {
 }
 
 impl<E: Target> ObjectFile<E> {
-    pub fn resolve_symbols(&self, resolver: &SymbolResolver<'_, E>, id: ObjId) {
+    /// Resolve definitions matching the filter. Return whether the file
+    /// mentions any matching name, including in an undefined reference.
+    pub fn resolve_symbols(
+        &self,
+        resolver: &SymbolResolver<'_, E>,
+        filter: impl Fn(SymbolId) -> bool,
+    ) -> bool {
+        let mut matched = false;
         let in_archive = !self.base.is_reachable();
         for i in self.base.first_global..self.base.elf_syms.len() {
-            let sym_id = self.base.symbols[i];
-            self.resolve_symbol(resolver, id, i, sym_id, in_archive);
-        }
-    }
-
-    /// Resolves only symbols marked to ignore DSO definitions. This is the
-    /// rare hidden-symbol retry; filtering before `resolve_symbol` avoids
-    /// decoding and locking every other definition, as in C++.
-    pub fn resolve_skip_dso_symbols(&self, resolver: &SymbolResolver<'_, E>, id: ObjId) {
-        let in_archive = !self.base.is_reachable();
-        for i in self.base.first_global..self.base.elf_syms.len() {
-            let sym_id = self.base.symbols[i];
-            if resolver.skip_dso(sym_id) {
-                self.resolve_symbol(resolver, id, i, sym_id, in_archive);
+            if filter(self.base.symbols[i]) {
+                matched = true;
+                self.resolve_symbol(resolver, i, in_archive);
             }
         }
+        matched
     }
 
     // Makes this file's i'th symbol the definition of the global symbol it
@@ -3667,13 +3675,13 @@ impl<E: Target> ObjectFile<E> {
     pub(crate) fn resolve_symbol(
         &self,
         resolver: &SymbolResolver<'_, E>,
-        id: ObjId,
         i: usize,
-        sym_id: SymbolId,
         in_archive: bool,
     ) {
         let esym = &self.base.elf_syms[i];
-        if esym.is_undef() {
+        if esym.is_undef()
+            || (self.is_lto_input() && self.lto_comdat[i] == LtoComdat::PreemptedByNative)
+        {
             return;
         }
 
@@ -3692,7 +3700,7 @@ impl<E: Target> ObjectFile<E> {
         }
 
         let rank = symbol_resolution_rank(esym, false, in_archive, self.base.priority);
-        resolver.with_symbol(sym_id, |sym| {
+        resolver.with_symbol(self.base.symbols[i], |sym| {
             let current = resolver.current_rank(sym);
             let mut wins = rank < current;
             let mut value = esym.st_value();
@@ -3712,7 +3720,7 @@ impl<E: Target> ObjectFile<E> {
             }
 
             if wins {
-                sym.set_file(FileId::Obj(id));
+                sym.set_file(FileId::Obj(self.id()));
                 match origin {
                     Some(section) => sym.set_input_section(section),
                     None => sym.clear_origin(),
@@ -3732,7 +3740,7 @@ impl<E: Target> ObjectFile<E> {
 impl<E: Target> SharedFile<E> {
     /// Resolves this shared library's definitions in place, including the
     /// forwarding aliases for default symbol versions.
-    pub fn resolve_symbols(&self, resolver: &SymbolResolver<'_, E>, id: DsoId) {
+    pub fn resolve_symbols(&self, resolver: &SymbolResolver<'_, E>) {
         for i in 0..self.base.elf_syms.len() {
             let esym = &self.base.elf_syms[i];
             let sym_id = self.base.symbols[i];
@@ -3741,21 +3749,22 @@ impl<E: Target> SharedFile<E> {
             }
 
             let rank = symbol_resolution_rank(esym, true, false, self.base.priority);
-            if !resolver.skip_dso(sym_id) {
-                resolver.with_symbol(sym_id, |sym| {
-                    if rank < resolver.current_rank(sym) {
-                        sym.set_file(FileId::Dso(id));
-                        sym.clear_origin();
-                        sym.value = esym.st_value();
-                        sym.set_sym_idx(i as u32);
-                        sym.set_esym(esym);
-                        sym.ver_idx = self.versyms[i];
-                        sym.set_weak(true);
-                        sym.set_versioned_default(false);
-                        sym.set_rust(false);
-                    }
-                });
-            }
+            // COMDAT selection may have removed a regular definition
+            // since the first pass. Check visibility even if this symbol
+            // has never previously resolved to a DSO.
+            resolver.with_symbol(sym_id, |sym| {
+                if sym.can_bind_to_dso() && rank < resolver.current_rank(sym) {
+                    sym.set_file(FileId::Dso(self.id()));
+                    sym.clear_origin();
+                    sym.value = esym.st_value();
+                    sym.set_sym_idx(i as u32);
+                    sym.set_esym(esym);
+                    sym.ver_idx = self.versyms[i];
+                    sym.set_weak(true);
+                    sym.set_versioned_default(false);
+                    sym.set_rust(false);
+                }
+            });
 
             // A symbol with the default version is a special case because,
             // unlike other symbols, the symbol can be referred to by two names,
@@ -3763,10 +3772,10 @@ impl<E: Target> SharedFile<E> {
             // proxy for `foo`. It stays one even if `foo` is not ours; see
             // resolve_default_symver().
             let alias_id = self.symbols2[i];
-            if alias_id != SymbolId::NONE && alias_id != sym_id && !resolver.skip_dso(alias_id) {
+            if alias_id != SymbolId::NONE && alias_id != sym_id {
                 resolver.with_symbol(alias_id, |sym| {
-                    if rank < resolver.current_rank(sym) {
-                        sym.set_file(FileId::Dso(id));
+                    if sym.can_bind_to_dso() && rank < resolver.current_rank(sym) {
+                        sym.set_file(FileId::Dso(self.id()));
                         sym.set_symbol_origin(sym_id);
                         sym.set_sym_idx(i as u32);
                         sym.set_esym(esym);
@@ -3797,17 +3806,6 @@ impl<E: Target> SharedFile<E> {
         self.base.symbols.push(id);
         self.symbols2.push(SymbolId::NONE);
         self.symbols2[i] = SymbolId::NONE;
-    }
-}
-
-/// Prints a `--trace-symbol` line for a reference or definition.
-pub fn print_trace_symbol<R: SymbolRecord>(file: &dyn fmt::Display, esym: &R, sym: &Symbol) {
-    if !esym.is_undef() {
-        out!("trace-symbol: {file}: definition of {sym}");
-    } else if esym.is_weak() {
-        out!("trace-symbol: {file}: weak reference to {sym}");
-    } else {
-        out!("trace-symbol: {file}: reference to {sym}");
     }
 }
 

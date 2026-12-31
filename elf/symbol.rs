@@ -8,24 +8,25 @@ use std::fmt;
 use std::mem::MaybeUninit;
 use std::ops::{Index, IndexMut, Range};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
 // Atomic accesses use relaxed ordering unless stronger synchronization is
 // required, matching C++ mold's default atomic wrapper.
 
 use bstr::BStr;
 use mold_common::demangle::{demangle_cpp, demangle_rust};
-use mold_common::error::demangle_enabled;
+use mold_common::error::should_demangle;
 use mold_common::mem::madvise_hugepage_for_vec;
 use mold_common::parallel::SyncUnsafeCell;
 use mold_common::symbol_map::{Bins, SymbolMap};
 use rayon::prelude::*;
 
 use crate::arch::Target;
+use crate::cmdline::{Args, UnresolvedKind};
 use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::FileId;
-use crate::input_sections::{FragmentRef, InputSection, InputSectionId};
+use crate::input_sections::{FragmentRef, InputSection, InputSectionId, r_delta};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SymbolId(pub u32);
@@ -139,6 +140,7 @@ pub const NEEDS_GOTTP: u8 = 1 << 3;
 pub const NEEDS_TLSGD: u8 = 1 << 4;
 pub const NEEDS_TLSDESC: u8 = 1 << 5;
 pub const NEEDS_PPC_OPD: u8 = 1 << 6; // for PPCv1
+pub const NEEDS_LA25: u8 = 1 << 7; // for MIPS
 
 // Flags for Symbol::addr_with()
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -167,6 +169,7 @@ pub struct SymbolAux {
     pub plt_idx: u32,
     pub pltgot_idx: u32,
     pub opd_idx: u32,
+    pub la25_idx: u32,
     // The .dynsym index and the GNU hash of the name are assigned to all
     // dynamic symbols in parallel through shared records.
     pub dynsym_idx: AtomicU32,
@@ -188,6 +191,7 @@ impl Default for SymbolAux {
             plt_idx: u32::MAX,
             pltgot_idx: u32::MAX,
             opd_idx: u32::MAX,
+            la25_idx: u32::MAX,
             dynsym_idx: AtomicU32::new(u32::MAX),
             djb_hash: AtomicU32::new(0),
             thunk_addrs: Vec::new(),
@@ -285,12 +289,6 @@ pub struct Symbol {
 
 // It can be smaller on 32-bit hosts.
 const _: () = assert!(size_of::<Symbol>() <= 48);
-
-const SYMBOL_LOCKED: u8 = 1 << 0;
-
-// For symbol resolution. This flag is used rarely. See the comment in
-// resolve_symbols().
-const SYMBOL_SKIP_DSO: u8 = 1 << 1;
 
 const NO_AUX: u32 = u32::MAX;
 
@@ -584,6 +582,14 @@ impl Symbol {
         (self.visibility.load(Ordering::Relaxed) & VISIBILITY_MASK) as u32
     }
 
+    /// References with non-default visibility must bind within this
+    /// output. Only regular objects contribute to the merged visibility.
+    /// A protected definition in a DSO is still visible to its users.
+    #[inline]
+    pub fn can_bind_to_dso(&self) -> bool {
+        self.visibility() == STV_DEFAULT
+    }
+
     #[inline]
     pub fn set_visibility(&mut self, v: u32) {
         let bits = self.visibility.get_mut();
@@ -741,6 +747,11 @@ impl Symbol {
         (idx != u32::MAX).then_some(idx)
     }
 
+    pub fn la25_idx(&self, symbols: &SymbolTable) -> Option<u32> {
+        let idx = self.aux(symbols)?.la25_idx;
+        (idx != u32::MAX).then_some(idx)
+    }
+
     #[inline]
     pub fn has_plt(&self, symbols: &SymbolTable) -> bool {
         self.aux(symbols).is_some_and(|a| a.plt_idx != u32::MAX || a.pltgot_idx != u32::MAX)
@@ -768,6 +779,10 @@ impl Symbol {
 
     pub fn has_opd(&self, symbols: &SymbolTable) -> bool {
         self.opd_idx(symbols).is_some()
+    }
+
+    pub fn has_la25(&self, symbols: &SymbolTable) -> bool {
+        self.la25_idx(symbols).is_some()
     }
 
     #[inline]
@@ -892,12 +907,25 @@ impl Symbol {
         self.is_undef() && self.st_bind() == STB_WEAK
     }
 
-    /// The symbol type, treating an IFUNC defined in a DSO as a plain
-    /// function since the resolver runs inside that DSO.
+    /// How to diagnose a reference to this symbol after resolution.
+    #[inline]
+    pub fn unresolved_kind(&self, args: &Args) -> UnresolvedKind {
+        if !self.is_undef() || self.st_bind() == STB_WEAK {
+            UnresolvedKind::Ignore
+        } else if !self.can_bind_to_dso() {
+            UnresolvedKind::Error
+        } else {
+            args.unresolved_symbols
+        }
+    }
+
+    /// Only an IFUNC definition in this output supplies a resolver.
+    /// References to undefined IFUNCs and IFUNCs defined in DSOs are
+    /// ordinary function references.
     #[inline]
     pub fn ty(&self) -> u32 {
         let ty = self.st_type();
-        if ty == STT_GNU_IFUNC && matches!(self.file(), Some(FileId::Dso(_))) {
+        if ty == STT_GNU_IFUNC && (self.is_undef() || matches!(self.file(), Some(FileId::Dso(_)))) {
             STT_FUNC
         } else {
             ty
@@ -982,6 +1010,29 @@ impl Symbol {
         // Returns true unless we are creating a dlopen'able DSO.
         debug_assert_eq!(self.ty(), STT_TLS);
         !(ctx.args.shared && ctx.args.z_dlopen)
+    }
+
+    /// The size of the resolved definition. An undefined symbol's
+    /// owner may still have a size in its input symbol table, for
+    /// example if its COMDAT group was discarded.
+    pub fn size<E: Target>(&self, ctx: &Context<E>) -> u64 {
+        if self.is_undef() {
+            return 0;
+        }
+
+        // RISC-V and LoongArch relaxation can shrink a function.
+        let esym = self.esym(ctx);
+        if (E::IS_RISCV || E::IS_LOONGARCH)
+            && esym.st_size() != 0
+            && let Some(isec) = self.input_section_ref(ctx)
+            && isec.sh_flags & SHF_EXECINSTR as u64 != 0
+        {
+            // Symbols in a section folded by ICF live in its leader.
+            let isec = isec.icf_leader().map_or(isec, |leader| ctx.section(leader));
+            let end = esym.st_value() + esym.st_size();
+            return (end as i64 - self.value as i64 - r_delta(isec, end)) as u64;
+        }
+        esym.st_size()
     }
 
     /// The symbol's address, taking PLT, copy relocations and section
@@ -1126,6 +1177,12 @@ impl Symbol {
         ctx.opd_addr(self.opd_idx(&ctx.symbols).unwrap())
     }
 
+    pub fn la25_addr<E: Target>(&self, ctx: &Context<E>) -> u64 {
+        let sec = ctx.mips_la25.as_ref().unwrap();
+        let idx = self.la25_idx(&ctx.symbols).unwrap();
+        sec.hdr.shdr.sh_addr.get() + idx as u64 * crate::chunks::mips_la25::entry_size::<E>()
+    }
+
     pub fn got_pltgot_addr<E: Target>(&self, ctx: &Context<E>) -> u64 {
         // An ifunc symbol occupies two consecutive GOT slots in a
         // position-dependent executable (PDE). The first slot contains the
@@ -1206,7 +1263,7 @@ impl Symbol {
 
 impl fmt::Display for Symbol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if demangle_enabled()
+        if should_demangle()
             && let Some(name) = self.demangled()
         {
             return f.write_str(&name);
@@ -1283,7 +1340,7 @@ impl ParallelSymbolAllocator<'_> {
 #[derive(Debug)]
 pub struct SymbolTable {
     symbols: Vec<Symbol>,
-    locks: Vec<AtomicU8>,
+    locks: Vec<AtomicBool>,
     aux: Vec<SymbolAux>,
     /// Each shard keeps the ranges of named symbols it owns. The
     /// intervening slots are local symbols or unused block tails.
@@ -1294,46 +1351,29 @@ pub struct SymbolTable {
 /// lock even while a callback holds an exclusive borrow of a Symbol.
 pub(crate) struct SymbolEditor<'a> {
     symbols: &'a [SyncUnsafeCell<Symbol>],
-    locks: &'a [AtomicU8],
+    locks: &'a [AtomicBool],
 }
 
 impl SymbolEditor<'_> {
     #[inline]
-    pub(crate) fn skip_dso(&self, id: SymbolId) -> bool {
-        self.locks[id.index()].load(Ordering::Relaxed) & SYMBOL_SKIP_DSO != 0
-    }
-
-    #[inline]
     pub(crate) fn with_symbol<R>(&self, id: SymbolId, f: impl FnOnce(&mut Symbol) -> R) -> R {
         let lock = &self.locks[id.index()];
-        let mut unlocked = 0;
-        loop {
-            match lock.compare_exchange_weak(
-                unlocked,
-                unlocked | SYMBOL_LOCKED,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(mut actual) => {
-                    while actual & SYMBOL_LOCKED != 0 {
-                        std::hint::spin_loop();
-                        actual = lock.load(Ordering::Relaxed);
-                    }
-                    unlocked = actual;
-                }
+        while lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err()
+        {
+            while lock.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
             }
         }
 
-        struct Guard<'a>(&'a AtomicU8, u8);
+        struct Guard<'a>(&'a AtomicBool);
         impl Drop for Guard<'_> {
             #[inline]
             fn drop(&mut self) {
-                self.0.store(self.1, Ordering::Release);
+                self.0.store(false, Ordering::Release);
             }
         }
 
-        let _guard = Guard(lock, unlocked);
+        let _guard = Guard(lock);
         // SAFETY: the editor exclusively borrows the table and all
         // concurrent accesses to this slot take the same lock.
         unsafe { f(&mut *self.symbols[id.index()].get()) }
@@ -1551,15 +1591,8 @@ impl SymbolTable {
     }
 
     pub(crate) fn editor(&mut self) -> SymbolEditor<'_> {
-        // Preserve the skip_dso bits across resolution passes, even
-        // when LTO has appended new symbols.
-        self.locks.resize_with(self.symbols.len(), || AtomicU8::new(0));
+        self.locks.resize_with(self.symbols.len(), || AtomicBool::new(false));
         SymbolEditor { symbols: SyncUnsafeCell::from_mut(&mut self.symbols), locks: &self.locks }
-    }
-
-    // Called only after the first resolution pass.
-    pub(crate) fn set_skip_dso(&mut self, id: SymbolId) {
-        *self.locks[id.index()].get_mut() |= SYMBOL_SKIP_DSO;
     }
 
     /// The ids of all named (global) symbols.

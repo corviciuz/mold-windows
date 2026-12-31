@@ -16,7 +16,8 @@ use mold_common::symbol_map::{Bins, SymbolMap};
 use msvc_demangler::DemangleFlags;
 use rayon::prelude::*;
 
-use crate::arch::Address;
+use crate::arch::{Address, Target};
+use crate::coff::IMAGE_FILE_MACHINE_I386;
 use crate::input_files::{FileId, InputFile};
 use crate::input_sections::SectionId;
 
@@ -78,7 +79,7 @@ impl Kind {
     }
 }
 
-/// Imports and LLVM bitcode supply a dense list of names and bindings.
+/// Imports and LTO objects supply a dense list of names and bindings.
 pub struct NamedSymbol {
     pub name: &'static [u8],
     pub kind: Kind,
@@ -120,6 +121,9 @@ pub enum Origin {
     LocalImport(SymbolId),
     Guard,
     ImageBase,
+    Chunk(crate::chunks::ChunkId),
+    ChunkEnd(crate::chunks::ChunkId),
+    AutoImport(SymbolId),
 }
 
 pub struct Symbol {
@@ -129,6 +133,7 @@ pub struct Symbol {
     pub addr: Option<Address>,
     pub referenced: AtomicBool,
     pub lto_preserved: bool,
+    pub lto_export_excluded: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -154,6 +159,7 @@ impl Symbol {
             addr: None,
             referenced: AtomicBool::new(false),
             lto_preserved: false,
+            lto_export_excluded: false,
         }
     }
 
@@ -167,6 +173,11 @@ impl Symbol {
 
     pub fn set_owner(&mut self, def: Definition) {
         self.binding = Binding::Definition(def);
+    }
+
+    pub fn define_synthetic(&mut self, origin: Origin) {
+        self.binding = Binding::Undefined;
+        self.origin = origin;
     }
 
     pub fn weak_target(&self) -> Option<SymbolId> {
@@ -186,7 +197,7 @@ impl Symbol {
 impl fmt::Display for Symbol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = self.name.strip_prefix(b"__imp_").unwrap_or(self.name);
-        if error::demangle_enabled()
+        if error::should_demangle()
             && let Some(s) = demangle(name)
         {
             if name != self.name {
@@ -215,7 +226,15 @@ fn demangle(name: &[u8]) -> Option<String> {
     demangle_cpp(name)
 }
 
-// Search for all requested C++ names in one parallel pass. Most links
+pub fn c_name<E: Target>(name: &[u8]) -> &[u8] {
+    if E::MACHINE == IMAGE_FILE_MACHINE_I386 {
+        name.strip_prefix(b"_").unwrap_or(name)
+    } else {
+        name
+    }
+}
+
+// Search for all requested decorated names in one parallel pass. Most links
 // have no requests. Even a large DLL usually needs only a few names, so
 // keep the matches rather than indexing every overload in every library.
 #[derive(Default)]
@@ -225,12 +244,12 @@ pub struct MangledNames {
 }
 
 impl MangledNames {
-    pub fn find(&mut self, symbols: &SymbolTable, ids: impl Iterator<Item = SymbolId>) {
+    pub fn find<E: Target>(&mut self, symbols: &SymbolTable, ids: impl Iterator<Item = SymbolId>) {
         let old = self.names.len();
         for id in ids {
             let name = symbols[id].name;
             if !name.starts_with(b"?") && !name.contains(&b'@') {
-                self.names.entry(name).or_default();
+                self.names.entry(c_name::<E>(name)).or_default();
             }
         }
         if self.names.is_empty() {
@@ -249,8 +268,13 @@ impl MangledNames {
             .enumerate()
             .skip(self.indexed)
             .filter_map(|(i, sym)| {
-                let rest = sym.name.strip_prefix(b"?")?;
-                let (name, _) = split_once(rest, b'@')?;
+                let name = if let Some(rest) = sym.name.strip_prefix(b"?") {
+                    split_once(rest, b'@')?.0
+                } else if E::MACHINE == IMAGE_FILE_MACHINE_I386 {
+                    crate::i386::function_name(sym.name)?
+                } else {
+                    return None;
+                };
                 (sym.is_public() && self.names.contains_key(name)).then(|| (name, SymbolId::new(i)))
             })
             .collect();
@@ -290,6 +314,16 @@ impl SymbolTable {
 
     pub fn lookup(&self, name: &[u8]) -> Option<SymbolId> {
         self.names.lookup(name)
+    }
+
+    // On i386, C names have a leading underscore. Symbols in COFF
+    // objects, /include and /alternatename are already decorated.
+    pub fn intern_c<E: Target>(&mut self, name: &[u8]) -> SymbolId {
+        if E::MACHINE == IMAGE_FILE_MACHINE_I386 {
+            self.intern(&[b"_", name].concat())
+        } else {
+            self.intern(name)
+        }
     }
 
     pub fn intern(&mut self, name: &[u8]) -> SymbolId {
@@ -350,7 +384,14 @@ impl SymbolTable {
     /// Gather reserves space for every occurrence of a global name.
     /// Once all inputs are known we only need one slot per symbol.
     pub fn finish_gather(&mut self) {
-        self.symbols.shrink_to_fit();
+        // mimalloc copies the allocation when shrinking it to less than
+        // half its size. Move large tables in parallel, preserving symbol IDs.
+        let len = self.symbols.len();
+        if 16384 <= len && len * 2 < self.symbols.capacity() {
+            self.symbols = self.symbols.par_drain(..).collect();
+        } else {
+            self.symbols.shrink_to_fit();
+        }
     }
 
     pub fn bind_weak_references(&mut self, bind: impl Fn(SymbolId, &Symbol, Definition) -> Origin) {
@@ -532,17 +573,17 @@ mod tests {
         let x = table.intern(b"x");
         let y = table.intern(b"y");
         let cpp_y = table.intern(b"?y@@3HA");
-        names.find(table, [x].into_iter());
+        names.find::<X86_64>(table, [x].into_iter());
         assert!(names.get(b"x").is_empty());
         assert!(!names.names.contains_key(b"y".as_slice()));
         let first = files.len();
         for _ in 0..2 {
             parse_inputs(&mut ctx, rayon::iter::once(object(*b"?x@@3HA\0", 1)));
-            names.find(&ctx.symbols, [x].into_iter());
+            names.find::<X86_64>(&ctx.symbols, [x].into_iter());
             assert_eq!(names.get(b"x"), ctx.files[first].symbols);
         }
         // A new request can refer to an existing symbol.
-        names.find(&ctx.symbols, [y].into_iter());
+        names.find::<X86_64>(&ctx.symbols, [y].into_iter());
         assert_eq!(names.get(b"y"), &[cpp_y]);
         assert_eq!(names.get(b"x"), ctx.files[first].symbols);
     }

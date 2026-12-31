@@ -2,7 +2,16 @@
 # together so a failed link can be reproduced in the test directory.
 $ErrorActionPreference = 'Stop'
 $test = [IO.Path]::GetFileNameWithoutExtension($MyInvocation.ScriptName)
-$dir = "out\test\x86_64-pc-windows-msvc\$test"
+$machine = switch ($env:TRIPLE) {
+    'i686-pc-windows-msvc' { 'x86' }
+    'x86_64-pc-windows-msvc' { 'x64' }
+    'aarch64-pc-windows-msvc' { 'arm64' }
+}
+# COFF spelling of a C symbol, and C spelling of an IAT slot.
+$prefix = if ($machine -eq 'x86') { '_' } else { '' }
+$imp = if ($machine -eq 'x86') { '_imp__' } else { '__imp_' }
+$ptr = if ($machine -eq 'x86') { '.long' } else { '.quad' }
+$dir = "out\test\$env:TRIPLE\$test"
 if (Test-Path -LiteralPath $dir) {
     Remove-Item -LiteralPath $dir -Recurse -Force
 }
@@ -20,6 +29,10 @@ function Skip-IfToolMissing([string] $Program) {
 # In Windows PowerShell, ErrorActionPreference does not make a native
 # program's nonzero exit status an error.
 function Invoke-TestTool([string] $Program) {
+    # clang-cl defaults to the host even in an x86 developer shell.
+    if ($Program -eq 'clang.exe' -and $args -contains '--driver-mode=cl') {
+        $args += "--target=$env:TRIPLE"
+    }
     & $Program @args
     if ($LASTEXITCODE -ne 0) { throw "$Program $args exited with $LASTEXITCODE" }
 }
@@ -58,14 +71,19 @@ function Invoke-Mold {
 function Invoke-TestCdb([string] $Program, [int] $Expected) {
     $cdb = Get-Command cdb.exe -ErrorAction SilentlyContinue
     if (!$cdb -and $env:WindowsSdkDir) {
-        $cdb = Get-Command "$env:WindowsSdkDir\Debuggers\x64\cdb.exe" -ErrorAction SilentlyContinue
+        $cdb = Get-Command "$env:WindowsSdkDir\Debuggers\$machine\cdb.exe" -ErrorAction SilentlyContinue
     }
     if (!$cdb) {
         Write-Host 'cdb.exe unavailable, skipped'
         exit 0
     }
 
-    $input | Set-Content -Encoding ASCII commands.txt
+    # A 64-bit debugger stops once more when WoW64 initializes.
+    $commands = @($input)
+    if ($machine -eq 'x86') {
+        $commands = @('.if (@$ptrsize == 8) { g }') + $commands
+    }
+    $commands | Set-Content -Encoding ASCII commands.txt
     $log = & $cdb -lines -y . -srcpath . -cf commands.txt $Program | Out-String
     $status = $LASTEXITCODE
     Write-Host $log
@@ -79,7 +97,7 @@ function Invoke-TestCdb([string] $Program, [int] $Expected) {
 function New-TestExe {
     if (!(Test-Path startup.obj)) {
         @'
-__declspec(dllimport) void ExitProcess(unsigned);
+__declspec(dllimport) void __stdcall ExitProcess(unsigned);
 int start(void);
 void run_test(void) { ExitProcess(start()); }
 '@ | New-TestObject startup.c /Zl /GS-

@@ -52,7 +52,7 @@ fn sym_addr_if_defined<E: Target>(ctx: &Context<E>, id: SymbolId) -> Option<u64>
 fn for_each_entry<E: Target>(ctx: &Context<E>, mut define: impl FnMut(u32, u64)) {
     let dynstr = &ctx.dynstr;
     let plt = &ctx.plt;
-    let (rel, relsz, relent, relcount) = if E::IS_RELA {
+    let (rel, relsz, relent, relcount) = if ElfDynRel::<E>::IS_RELA {
         (DT_RELA, DT_RELASZ, DT_RELAENT, DT_RELACOUNT)
     } else {
         (DT_REL, DT_RELSZ, DT_RELENT, DT_RELCOUNT)
@@ -83,7 +83,7 @@ fn for_each_entry<E: Target>(ctx: &Context<E>, mut define: impl FnMut(u32, u64))
 
     if ctx.reldyn.hdr.shdr.sh_size.get() != 0 {
         if ctx.args.pack_dyn_relocs_android {
-            let (rel, relsz) = if E::IS_RELA {
+            let (rel, relsz) = if ElfDynRel::<E>::IS_RELA {
                 (DT_ANDROID_RELA, DT_ANDROID_RELASZ)
             } else {
                 (DT_ANDROID_REL, DT_ANDROID_RELSZ)
@@ -93,8 +93,13 @@ fn for_each_entry<E: Target>(ctx: &Context<E>, mut define: impl FnMut(u32, u64))
         } else {
             define(rel, ctx.reldyn.hdr.shdr.sh_addr.get());
             define(relsz, ctx.reldyn.hdr.shdr.sh_size.get());
-            define(relent, size_of::<ElfRel<E>>() as u64);
-            define(relcount, ctx.reldyn.num_relative);
+            define(relent, size_of::<ElfDynRel<E>>() as u64);
+            // glibc's MIPS implementation of elf_machine_rel_relative
+            // is empty. Advertising DT_RELCOUNT would cause the loader
+            // to skip the leading REL32 relocations with symbol index 0.
+            if !E::IS_MIPS {
+                define(relcount, ctx.reldyn.num_relative);
+            }
         }
     }
 
@@ -115,7 +120,30 @@ fn for_each_entry<E: Target>(ctx: &Context<E>, mut define: impl FnMut(u32, u64))
         define(DT_PLTREL, rel as u64);
     }
 
-    if E::IS_SPARC {
+    if E::IS_MIPS {
+        // DT_PLTGOT identifies the primary GOT. The loader pairs its
+        // word at index DT_MIPS_LOCAL_GOTNO with symbol DT_MIPS_GOTSYM
+        // and continues to the end of .dynsym. A separate tag,
+        // DT_MIPS_PLTGOT, identifies .got.plt when we need a PLT.
+        let got = ctx.mips_got.as_ref().unwrap();
+        let n = ctx.dynsym.symbols.len() as u64;
+        define(DT_PLTGOT, got.hdr.shdr.sh_addr.get() + got.primary_offset);
+        define(DT_MIPS_RLD_VERSION, 1);
+        define(DT_MIPS_FLAGS, RHF_NOTPOT as u64);
+        define(DT_MIPS_BASE_ADDRESS, ctx.args.image_base);
+        define(DT_MIPS_LOCAL_GOTNO, got.local_gotno);
+        define(DT_MIPS_SYMTABNO, n);
+        define(DT_MIPS_GOTSYM, n - got.num_globals);
+        if !ctx.plt.symbols.is_empty() {
+            define(DT_MIPS_PLTGOT, ctx.gotplt.shdr.sh_addr.get());
+        }
+        if let Some(map) = &ctx.mips_rld_map {
+            if !ctx.args.pic {
+                define(DT_MIPS_RLD_MAP, map.shdr.sh_addr.get());
+            }
+            define(DT_MIPS_RLD_MAP_REL, map.shdr.sh_addr.get());
+        }
+    } else if E::IS_SPARC {
         if plt.hdr.shdr.sh_size.get() != 0 {
             define(DT_PLTGOT, plt.hdr.shdr.sh_addr.get());
         }
@@ -220,7 +248,12 @@ fn for_each_entry<E: Target>(ctx: &Context<E>, mut define: impl FnMut(u32, u64))
     if ctx.args.z_interpose {
         flags1 |= DF_1_INTERPOSE;
     }
-    if !ctx.got.gottp_syms.is_empty() {
+    let static_tls = if E::IS_MIPS {
+        ctx.mips_got.as_ref().unwrap().has_gottp
+    } else {
+        !ctx.got.gottp_syms.is_empty()
+    };
+    if static_tls {
         flags |= DF_STATIC_TLS;
     }
     if has_textrel {
@@ -245,6 +278,13 @@ fn for_each_entry<E: Target>(ctx: &Context<E>, mut define: impl FnMut(u32, u64))
     // RISC-V has the same feature but with a different name.
     if E::IS_RISCV && plt.symbols.iter().any(|&id| ctx.symbols[id].esym(ctx).riscv_variant_cc()) {
         define(DT_RISCV_VARIANT_CC, 0);
+    }
+    // -z mark-plt tells glibc where the PLT is so that it can rewrite PLT
+    // entries into direct branches (glibc.cpu.plt_rewrite).
+    if ctx.args.z_mark_plt && plt.hdr.shdr.sh_size.get() != 0 {
+        define(DT_X86_64_PLT, plt.hdr.shdr.sh_addr.get());
+        define(DT_X86_64_PLTSZ, plt.hdr.shdr.sh_size.get());
+        define(DT_X86_64_PLTENT, 16);
     }
     if E::FAMILY == Family::Ppc32 {
         define(DT_PPC_GOT, ctx.gotplt.shdr.sh_addr.get());
@@ -279,11 +319,17 @@ pub fn update_shdr<E: Target>(ctx: &mut Context<E>) {
 
 pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     debug_assert_eq!(ctx.dynamic.as_ref().unwrap().shdr.sh_size.get() as usize, buf.len());
-    let mut slots = buf.chunks_exact_mut(size_of::<ElfDyn<E>>());
-    for_each_entry(ctx, |d_tag, d_val| {
+    let mut slots = buf.chunks_exact_mut(size_of::<ElfDyn<E>>()).enumerate();
+    for_each_entry(ctx, |d_tag, mut d_val| {
+        let (i, slot) = slots.next().unwrap();
+        if E::IS_MIPS && d_tag == DT_MIPS_RLD_MAP_REL {
+            // Relative to the address of this dynamic entry.
+            let base = ctx.dynamic.as_ref().unwrap().shdr.sh_addr.get();
+            d_val = d_val.wrapping_sub(base + (i * size_of::<ElfDyn<E>>()) as u64);
+        }
         let entry =
             ElfDyn::<E> { d_tag: Word::<E>::new(d_tag as u64), d_val: Word::<E>::new(d_val) };
-        entry.write(slots.next().unwrap());
+        entry.write(slot);
     });
     debug_assert!(slots.next().is_none());
 }

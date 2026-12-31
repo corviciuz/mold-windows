@@ -11,7 +11,7 @@ use rayon::prelude::*;
 
 // A partial link may have put several CUs in one input section. Check
 // every unit against its own section boundary before moving any of them.
-fn supported<E: Target>(file: &mut ObjectFile<E>) -> bool {
+fn can_compact<E: Target>(file: &mut ObjectFile<E>) -> bool {
     let mut found = false;
     for &idx in &file.debug_info_sections {
         let i = idx as usize;
@@ -62,10 +62,7 @@ pub(crate) fn prepare<E: Target>(ctx: &mut Context<E>) -> Option<Box<Sections>> 
         }
         if let Some((_, sec)) = entries.iter_mut().find(|(n, _)| n.as_bytes() == name) {
             let id = chunk.as_output_section()?;
-            if sec.id.replace(id).is_some()
-                || hdr.is_alloc()
-                || hdr.shdr.sh_type.get() != SHT_PROGBITS
-            {
+            if sec.id.replace(id).is_some() || !super::is_dwarf_section(hdr) {
                 return None;
             }
         } else if !matches!(
@@ -91,7 +88,7 @@ pub(crate) fn prepare<E: Target>(ctx: &mut Context<E>) -> Option<Box<Sections>> 
         .par_iter_mut()
         .filter_map(|file| {
             let i = file.id().index();
-            (!fixed[i] && !supported(file)).then_some(i)
+            (!fixed[i] && !can_compact(file)).then_some(i)
         })
         .collect();
     for i in unsupported {

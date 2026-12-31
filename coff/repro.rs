@@ -4,17 +4,16 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use hashbrown::HashSet;
-#[cfg(not(windows))]
 use mold_common::bytes::os_str;
 use mold_common::fatal;
 use mold_common::path::clean_path;
 use mold_common::tar::TarWriter;
 
-use crate::cmdline::{Args, OutputKind, append_argument, host_path, option, version_string};
+use crate::cmdline::{Args, append_argument, option, version_string};
 use crate::input_files::Input;
 
 struct Archive {
@@ -95,7 +94,7 @@ pub fn rooted(path: &Path) -> Option<PathBuf> {
     archive_path(root, path)
 }
 
-pub fn replaying() -> bool {
+pub fn is_replaying() -> bool {
     ROOT.get().is_some()
 }
 
@@ -105,59 +104,34 @@ fn relative(path: &Path) -> PathBuf {
     archive_path(Path::new("files"), &abs).unwrap()
 }
 
+// An absolute name in a .lib or .obj uses the path syntax of the
+// original build, even if we replay the link elsewhere.
 fn archive_path(root: &Path, path: &Path) -> Option<PathBuf> {
     let mut out = root.to_path_buf();
-    // A Windows path embedded in a .lib or .obj still has its drive
-    // letter and backslashes when we replay the link on a Unix host.
-    #[cfg(not(windows))]
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let sep = |&c: &u8| matches!(c, b'/' | b'\\');
+
+    // Resolve ".." within the drive or share before appending to out.
+    let mut tail = PathBuf::from("/");
+    if let [drive, b':', b'/' | b'\\', rest @ ..] = bytes.strip_prefix(br"\\?\").unwrap_or(bytes)
+        && drive.is_ascii_alphabetic()
     {
-        let bytes = path.as_os_str().as_encoded_bytes();
-        let bytes = bytes.strip_prefix(br"\\?\").unwrap_or(bytes);
-        let tail = match bytes {
-            [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => {
-                out.push((drive.to_ascii_uppercase() as char).to_string());
-                Some(&bytes[2..])
-            }
-            [b'\\', b'\\', ..] | [b'U', b'N', b'C', b'\\', ..] => {
-                out.push("UNC");
-                Some(bytes.strip_prefix(b"UNC").unwrap_or(bytes))
-            }
-            _ => None,
-        };
-        if let Some(tail) = tail {
-            let mut tail = tail.to_vec();
-            for c in &mut tail {
-                if *c == b'\\' {
-                    *c = b'/';
-                }
-            }
-            let tail = clean_path(Path::new(os_str(&tail)));
-            out.push(tail.strip_prefix("/").unwrap());
-            return Some(out);
-        }
+        out.push((drive.to_ascii_uppercase() as char).to_string());
+        tail.extend(rest.split(sep).map(os_str));
+    } else if let Some(unc) = bytes
+        .strip_prefix(br"\\?\UNC\")
+        .or_else(|| bytes.strip_prefix(br"\\"))
+        .or_else(|| bytes.strip_prefix(b"//"))
+    {
+        let mut parts = unc.split(sep).map(os_str);
+        out.push("UNC");
+        out.push(parts.next()?);
+        out.push(parts.next()?);
+        tail.extend(parts);
+    } else {
+        tail.push(path.strip_prefix("/").ok()?);
     }
-    if !path.is_absolute() {
-        return None;
-    }
-    for component in clean_path(path).components() {
-        match component {
-            Component::Normal(name) => out.push(name),
-            #[cfg(windows)]
-            Component::Prefix(p) => {
-                use std::path::Prefix;
-                match p.kind() {
-                    Prefix::Disk(c) | Prefix::VerbatimDisk(c) => out.push((c as char).to_string()),
-                    Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => {
-                        out.push("UNC");
-                        out.push(host);
-                        out.push(share);
-                    }
-                    _ => fatal!("{}: unsupported prefix in /repro", path.display()),
-                }
-            }
-            _ => {}
-        }
-    }
+    out.push(clean_path(&tail).strip_prefix("/").ok()?);
     Some(out)
 }
 
@@ -188,9 +162,8 @@ fn response(
         path_arg(&mut out, b"/libpath:", &relative(dir));
     }
 
-    // /out may have been inferred from a .def or the first member of
-    // an archive. Keep all outputs in the replay directory.
-    let import_only = args.output_kind == OutputKind::ImportLibrary;
+    // Keep all outputs in the replay directory.
+    let import_only = args.implib_only;
     let prefix: &[u8] = if import_only { b"/implib:" } else { b"/out:" };
     let name = output
         .file_name()
@@ -210,11 +183,7 @@ fn response(
         };
         let key = key.to_ascii_lowercase();
         match (key.as_slice(), value) {
-            (
-                b"repro" | b"repro-root" | b"linkrepro" | b"libpath" | b"lldignoreenv"
-                | b"lldltocache",
-                _,
-            ) => {}
+            (b"repro" | b"repro-root" | b"libpath" | b"lldignoreenv" | b"lldltocache", _) => {}
             (b"out", _) if !import_only => {}
             (b"implib", _) if import_only => {}
             (b"wholearchive", Some(_)) => {
@@ -222,12 +191,11 @@ fn response(
             }
             (b"def" | b"manifestinput" | b"natvis", Some(v)) => {
                 let prefix = &arg.as_encoded_bytes()[..arg.len() - v.len()];
-                path_arg(&mut out, prefix, &relative(&host_path(v)));
+                path_arg(&mut out, prefix, &relative(Path::new(os_str(v))));
             }
             (b"out" | b"pdb" | b"implib" | b"map" | b"manifestfile", Some(v)) => {
                 let prefix = &arg.as_encoded_bytes()[..arg.len() - v.len()];
-                let path = host_path(v);
-                let name = path.file_name().unwrap_or_default();
+                let name = Path::new(os_str(v)).file_name().unwrap_or_default();
                 path_arg(&mut out, prefix, Path::new(name));
             }
             _ => append_argument(&mut out, arg.as_encoded_bytes()),
@@ -247,15 +215,9 @@ impl Archive {
 
 pub fn start(args: &Args, output: &Path, files: impl Iterator<Item = Input>) {
     let Some(argv) = &args.repro else { return };
-    let path = if let Some(dir) = &args.linkrepro_dir {
-        std::fs::create_dir_all(dir)
-            .unwrap_or_else(|e| fatal!("cannot create {}: {e}", dir.display()));
-        dir.join("repro.tar")
-    } else {
-        let mut path = output.as_os_str().to_owned();
-        path.push(".repro.tar");
-        PathBuf::from(path)
-    };
+    let mut path = output.as_os_str().to_owned();
+    path.push(".repro.tar");
+    let path = PathBuf::from(path);
     let base = path.file_stem().unwrap();
     let tar = TarWriter::open(&path, base)
         .unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()));
@@ -263,7 +225,7 @@ pub fn start(args: &Args, output: &Path, files: impl Iterator<Item = Input>) {
     ar.append(Path::new("response.txt"), &response(args, argv, output, files));
     ar.append(Path::new("version.txt"), format!("{}\n", version_string()).as_bytes());
 
-    // The manifest tool and the PDB writer read these files separately.
+    // Include auxiliary inputs even if the link fails before we use them.
     for path in args.manifest_inputs.iter().chain(&args.natvis) {
         if let Ok(data) = crate::input_files::read(path) {
             record(path, data);
@@ -278,13 +240,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_paths() {
+    fn archive_paths() {
         let root = Path::new("files");
         for (path, name) in [
             (r"c:\work\x.obj", "C/work/x.obj"),
             ("C:/obj/../x.obj", "C/x.obj"),
             (r"\\?\C:\build\x.obj", "C/build/x.obj"),
             (r"\\server\share\dir\x.obj", "UNC/server/share/dir/x.obj"),
+            ("//server/share/x.obj", "UNC/server/share/x.obj"),
+            (r"\\?\UNC\server\share\..\x.obj", "UNC/server/share/x.obj"),
+            (r"C:\..\x.obj", "C/x.obj"),
+            ("/work/dir/../x.obj", "work/x.obj"),
         ] {
             assert_eq!(archive_path(root, Path::new(path)).unwrap(), root.join(name));
         }

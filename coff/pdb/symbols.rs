@@ -15,12 +15,13 @@ use std::path::Path;
 
 use hashbrown::HashSet;
 use mold_common::bytes::split_once;
+use mold_common::cityhash;
 use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
+use rayon::prelude::*;
 
-use crate::coff::Reloc;
+use crate::coff::{FrameData, Reloc, records_from_bytes};
 use crate::input_sections::SectionId;
 
-use super::names::Names;
 use super::type_records::numeric_size;
 use super::types::TypeMap;
 use super::{Relocate, append_path};
@@ -30,6 +31,7 @@ const SYMBOLS: u32 = 0xf1;
 const LINES: u32 = 0xf2;
 const STRING_TABLE: u32 = 0xf3;
 const FILE_CHECKSUMS: u32 = 0xf4;
+const FRAME_DATA: u32 = 0xf5;
 const INLINEE_LINES: u32 = 0xf6;
 
 const S_END: u16 = 0x0006;
@@ -128,7 +130,8 @@ pub(super) struct ModuleData<'a> {
     globals: Vec<Global<'a>>,
     segments: Vec<u16>,
     strings: StringFixups,
-    num_files: usize,
+    pub num_files: usize,
+    pub frames: Vec<(FrameData, &'a [u8])>,
 }
 
 // Large C++ programs reference millions of source files across all their
@@ -146,13 +149,6 @@ impl StringFixups {
         append_path(&mut self.bytes, name, root);
         self.fixups.push((offset(pos)?, offset(self.bytes.len())?));
         Ok(())
-    }
-
-    fn iter(&self) -> impl ExactSizeIterator<Item = (u32, &[u8])> {
-        self.fixups.iter().enumerate().map(|(i, &(pos, end))| {
-            let start = if i == 0 { 0 } else { self.fixups[i - 1].1 };
-            (pos, &self.bytes[start as usize..end as usize])
-        })
     }
 }
 
@@ -296,29 +292,134 @@ fn global_record(records: &[u8], offset: u32) -> &[u8] {
     &data[..2 + read_ul16(data) as usize]
 }
 
-impl ModuleData<'_> {
-    pub fn fix_strings<'a>(&'a mut self, names: &mut Names<'a>) {
-        // DBI has consumed files(). Reuse each end offset for the final
-        // /names offset, to be patched when the module is written.
+impl<'input> ModuleData<'input> {
+    // A single relocated RVA precedes the array of frame records. Each
+    // record starts at an offset from that RVA and describes how to
+    // unwind the stack until the next change to the frame.
+    fn read_frames(
+        &mut self,
+        data: &[u8],
+        strings: &'input [u8],
+        mut relocs: Relocations,
+    ) -> Result<()> {
+        let (base, records) = data.split_first_chunk::<4>().ok_or("short frame data")?;
+        if !records.len().is_multiple_of(size_of::<FrameData>()) {
+            return Err("incomplete frame record");
+        }
+        let mut rva = *base;
+        relocs.take(4).write(&mut rva, None);
+        let rva = read_ul32(&rva);
+        if rva == 0 {
+            return Ok(());
+        }
+        for mut frame in records_from_bytes::<FrameData>(records).iter().copied() {
+            frame.rva.set(rva.wrapping_add(frame.rva.get()));
+            let program = string(strings, frame.frame_func.get() as usize)?;
+            self.frames.push((frame, program));
+        }
+        Ok(())
+    }
+
+    // Reuse each end offset for the final /names offset. Only the
+    // checksum subsection, which comes last, also refers to DBI files.
+    pub fn fix_strings<'a>(
+        &'a mut self,
+        mut insert: impl FnMut(&'a [u8], bool) -> u32,
+    ) -> &'a mut [(u32, u32)] {
+        let first_file = self.strings.fixups.len() - self.num_files;
         let mut start = 0;
-        for (_, end) in &mut self.strings.fixups {
+        for (i, (_, end)) in self.strings.fixups.iter_mut().enumerate() {
             let name = &self.strings.bytes[start..*end as usize];
             start = *end as usize;
-            *end = names.insert(name);
+            *end = insert(name, i >= first_file);
         }
+        &mut self.strings.fixups
+    }
+
+    // Divide the work by number of records, keeping whole modules
+    // in input order. Small inputs use one batch to avoid a merge.
+    pub fn batches(
+        modules: &mut [Self],
+        minimum: usize,
+        count: impl Fn(&Self) -> usize,
+    ) -> Vec<&mut [Self]> {
+        let mut remaining: usize = modules.iter().map(&count).sum();
+        let target = remaining.div_ceil(rayon::current_num_threads()).max(minimum);
+        let mut batches = Vec::new();
+        let mut rest = modules;
+        while remaining > target {
+            let mut n = 0;
+            let mut len = 0;
+            while n < target {
+                n += count(&rest[len]);
+                len += 1;
+            }
+            if n == remaining {
+                break;
+            }
+            batches.push(rest.split_off_mut(..len).unwrap());
+            remaining -= n;
+        }
+        batches.push(rest);
+        batches
     }
 
     // Compare the entire record after relocation and type remapping.
     // The same name can denote different types or constant values.
     pub fn deduplicate(modules: &mut [Self]) {
-        let mut seen = HashSet::new();
-        for m in modules {
-            m.globals.retain(|g| {
-                let Global::Record { offset, .. } = *g else { return true };
-                let data = global_record(&m.global_records, offset);
-                !matches!(read_ul16(&data[2..]), S_UDT | S_CONSTANT) || seen.insert(data)
+        const SHARDS: usize = 64;
+
+        let batches = Self::batches(modules, 16384, |m| m.globals.len());
+        let multiple = batches.len() > 1;
+
+        // Remove common records within each batch before distributing
+        // the survivors by hash. A name always follows the record header,
+        // so a zero name offset can mark a duplicate until we compact.
+        let batches: Vec<_> = batches
+            .into_par_iter()
+            .map(|batch| {
+                let mut bins = [const { Vec::new() }; SHARDS];
+                let mut seen = HashSet::new();
+                for m in batch {
+                    for g in &mut m.globals {
+                        let Global::Record { offset, name_offset, .. } = g else { continue };
+                        let data = global_record(&m.global_records, *offset);
+                        if !matches!(read_ul16(&data[2..]), S_UDT | S_CONSTANT) {
+                            continue;
+                        }
+                        if !seen.insert(data) {
+                            *name_offset = 0;
+                        } else if multiple {
+                            bins[cityhash::hash(data) as usize % SHARDS].push((data, name_offset));
+                        }
+                    }
+                }
+                bins
+            })
+            .collect();
+
+        // Move just the vector headers. Each shard visits its batches in
+        // input order, so the first copy wins regardless of thread count.
+        if multiple {
+            let mut shards: [_; SHARDS] =
+                std::array::from_fn(|_| Vec::with_capacity(batches.len()));
+            for batch in batches {
+                for (shard, bin) in shards.iter_mut().zip(batch) {
+                    shard.push(bin);
+                }
+            }
+            shards.into_par_iter().for_each(|shard| {
+                let mut seen = HashSet::new();
+                for (data, name_offset) in shard.into_iter().flatten() {
+                    if !seen.insert(data) {
+                        *name_offset = 0;
+                    }
+                }
             });
         }
+        modules.par_iter_mut().for_each(|m| {
+            m.globals.retain(|g| !matches!(g, Global::Record { name_offset: 0, .. }));
+        });
     }
 
     pub fn globals(&self) -> impl ExactSizeIterator<Item = (&[u8], GlobalRecord<'_>)> {
@@ -332,13 +433,6 @@ impl ModuleData<'_> {
                 (&data[start..start + name_len as usize], GlobalRecord::Bytes(data))
             }
         })
-    }
-
-    pub fn files(&self) -> impl ExactSizeIterator<Item = &[u8]> {
-        // The checksum subsection comes last, so its filename references
-        // occupy the tail of the string fixups in DBI file order.
-        let first = self.strings.fixups.len() - self.num_files;
-        self.strings.iter().skip(first).map(|(_, name)| name)
     }
 
     pub fn size(&self) -> usize {
@@ -452,7 +546,7 @@ impl<'input> Pass<'_, 'input> {
                 return Err("short symbol header");
             }
             let size = read_ul16(data) as usize + 2;
-            if size < 4 || size > data.len() {
+            if size < 4 || data.len() < size {
                 return Err("invalid symbol length");
             }
             let (sym, rest) = data.split_at(size);
@@ -606,7 +700,9 @@ impl<'input> Pass<'_, 'input> {
                 match kind {
                     STRING_TABLE => strings = body,
                     FILE_CHECKSUMS => checksums = Some((kind, body, range)),
-                    SYMBOLS | LINES | INLINEE_LINES => sections.push((kind, body, range)),
+                    SYMBOLS | LINES | FRAME_DATA | INLINEE_LINES => {
+                        sections.push((kind, body, range))
+                    }
                     _ => (),
                 }
             }
@@ -630,6 +726,12 @@ impl<'input> Pass<'_, 'input> {
         let sym_bytes = offset(pos)?;
         for (kind, data, relocs) in sections.into_iter().chain(checksums) {
             if kind == SYMBOLS {
+                continue;
+            }
+            if kind == FRAME_DATA {
+                if let Self::Measure { data: plan, .. } = self {
+                    plan.read_frames(data, strings, relocs)?;
+                }
                 continue;
             }
             let segment = if kind == LINES {
@@ -702,6 +804,7 @@ fn remap_inlinees(data: &mut [u8], types: &TypeMap) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::super::WriteBytes;
+    use super::super::names::Names;
     use super::*;
 
     fn sections(input: &[Vec<u8>]) -> Vec<DebugSection<'_>> {
@@ -732,6 +835,36 @@ mod tests {
         buf.extend_from_slice(bytes);
         buf.align4();
         buf
+    }
+
+    #[test]
+    fn frame_offsets_share_one_relocation() {
+        use crate::coff::{FileRecord, U32};
+
+        let mut body = vec![0; 4];
+        for off in [0, 3] {
+            let frame =
+                FrameData { rva: U32::new(off), frame_func: U32::new(1), ..Default::default() };
+            body.extend_from_slice(frame.as_bytes());
+        }
+        let data = section(FRAME_DATA, &body);
+        let strings = section(STRING_TABLE, b"\0$T0 .raSearch =\0");
+        let id = SectionId::new(crate::input_files::FileId(0), 0);
+        let relocs = [Reloc { offset: U32::new(12), ..Default::default() }];
+        let input = [
+            DebugSection::new(id, &data, &relocs),
+            DebugSection::new(id, &data, &[]), // discarded function
+            DebugSection::new(id, &strings, &[]),
+        ];
+        let plan = super::plan(&input, 1, &TypeMap::default(), None, &|_, _, dst| {
+            write_ul32(dst, 0x1000);
+        })
+        .unwrap();
+        assert_eq!(plan.frames.len(), 2);
+        assert_eq!(plan.frames[0].0.rva.get(), 0x1000);
+        assert_eq!(plan.frames[1].0.rva.get(), 0x1003);
+        assert_eq!(plan.frames[1].1, b"$T0 .raSearch =");
+        assert_eq!(plan.c13_bytes, 0);
     }
 
     #[test]
@@ -848,16 +981,15 @@ mod tests {
             syms.u32(ty);
             syms.cstring(b"foo");
         }
-        let input = [section(SYMBOLS, &syms)];
-        let mut modules = vec![plan(&input, 1, &TypeMap::default(), None).unwrap()];
-        modules.resize_with(1024, ModuleData::default);
-        modules.push(plan(&input, 1025, &TypeMap::default(), None).unwrap());
+        let input = [section(SYMBOLS, &syms.repeat(128))];
+        let mut modules: Vec<_> =
+            (1..=64).map(|i| plan(&input, i, &TypeMap::default(), None).unwrap()).collect();
 
         use super::super::gsi;
         let (_, publics) = gsi::publics(Vec::new()).unwrap();
         let (_, records) = gsi::globals(&mut modules, publics).unwrap();
         assert_eq!(modules[0].globals().len(), 2);
-        assert_eq!(modules[1024].globals().len(), 0);
+        assert!(modules[1..].iter().all(|m| m.globals.is_empty()));
         let mut buf = vec![0; records.size()];
         records.write(&modules, &mut buf);
         assert_eq!(buf, syms[..24]);
@@ -878,17 +1010,49 @@ mod tests {
             section(STRING_TABLE, b"\0skip\0src.c\0"),
         ];
         let root = Some(Path::new(r"Z:\src"));
-        let mut data = plan(&input, 1, &TypeMap::default(), root).unwrap();
-        assert_eq!(data.files().collect::<Vec<_>>(), [br"Z:\src\src.c"]);
-
+        // The relative path occurs first in S_FILESTATIC and only
+        // later as a checksum. The two tables have opposite orders.
+        let mut data =
+            [root, None, root].map(|dir| plan(&input, 1, &TypeMap::default(), dir).unwrap());
         let mut names = Names::new();
-        data.fix_strings(&mut names);
+        let files = names.file_info(&mut data);
+        assert_eq!(read_ul16(&files[2..]), 2);
+        let path = |i| string(&files[28..], read_ul32(&files[i..]) as usize).unwrap();
+        assert_eq!(read_ul32(&files[16..]), 0);
+        assert_eq!(path(16), br"Z:\src\src.c");
+        assert_eq!(path(20), b"src.c");
+        assert_eq!(read_ul32(&files[24..]), 0);
         let strings = names.finish();
         let names = &strings[12..];
-        let stream = emit(&data, &input).unwrap();
+        let stream = emit(&data[0], &input).unwrap();
         let lookup = |i| string(names, read_ul32(&stream[i..]) as usize).unwrap();
         assert_eq!(lookup(12), b"src.c");
         assert_eq!(lookup(28), br"Z:\src\src.c");
+    }
+
+    #[test]
+    fn file_offsets_across_batches() {
+        // The same names have different local IDs in adjacent batches.
+        // Each module starts with a non-file reference to the other name.
+        let mut modules = [b"ab", b"ab", b"ba", b"ba"].map(|pair| {
+            let mut m = ModuleData::default();
+            m.strings.push(0, &pair[..1], None).unwrap();
+            for i in 0..50000 {
+                m.strings.push(4 + 4 * i, &pair[1..], None).unwrap();
+            }
+            m.num_files = 50000;
+            m
+        });
+        let mut names = Names::new();
+        let files = names.file_info(&mut modules);
+        assert_eq!(&names.finish()[12..17], b"\0a\0b\0");
+        assert_eq!(&files[20 + 4 * 200000..], b"b\0a\0");
+        for (i, m) in modules.iter().enumerate() {
+            let offset = if i < 2 { 0 } else { 2 };
+            assert_eq!(read_ul32(&files[20 + 4 * 50000 * i..]), offset);
+            assert_eq!(m.strings.fixups[0].1, 1 + offset);
+            assert!(m.strings.fixups[1..].iter().all(|f| f.1 == 3 - offset));
+        }
     }
 
     #[test]
@@ -908,13 +1072,19 @@ mod tests {
             section(FILE_CHECKSUMS, &[1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]),
             section(STRING_TABLE, b"\0/x.rs\0/y.rs\0"),
         ];
-        let data = plan(&input, 1, &TypeMap::default(), None).unwrap();
+        let mut data = plan(&input, 1, &TypeMap::default(), None).unwrap();
         let stream = emit(&data, &input).unwrap();
         assert_eq!(data.sym_bytes, 4);
         assert_eq!(data.c13_bytes, 64);
         assert_eq!(&stream[12..44], lines);
-        assert_eq!(data.files().collect::<Vec<_>>(), [b"/x.rs", b"/y.rs"]);
-        assert_eq!(data.strings.iter().collect::<Vec<_>>(), [(52, &b"/x.rs"[..]), (60, b"/y.rs")]);
+        assert_eq!(data.num_files, 2);
+        let mut names = Names::new();
+        names.file_info(std::slice::from_mut(&mut data));
+        let strings = names.finish();
+        let stream = emit(&data, &input).unwrap();
+        let path = |i| string(&strings[12..], read_ul32(&stream[i..]) as usize).unwrap();
+        assert_eq!(path(52), b"/x.rs");
+        assert_eq!(path(60), b"/y.rs");
     }
 
     #[test]

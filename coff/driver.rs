@@ -1,135 +1,144 @@
 //! The PE/COFF linker driver.
 
-use std::ffi::OsString;
+use std::borrow::Cow;
+use std::ffi::{OsStr, OsString};
 
+use mold_common::perf::{Timer, Timers};
 use mold_common::{error, fatal};
 
 use crate::arch::Target;
-use crate::chunks::{output_section, reloc};
-use crate::cmdline::{Args, OutputKind};
-use crate::context::Context;
-use crate::reader::Reader;
-use crate::{archive, cmdline, gc_sections, icf, passes, repro, writer};
-
-fn thread_count(args: &Args) -> usize {
-    // As in ELF, limit the default to 32 threads.
-    let threads = args
-        .thread_count
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(32));
-
-    // Build systems often start many librarians in parallel, each
-    // making a thin archive of just a handful of object files.
-    match args.output_kind {
-        OutputKind::Archive { thin: true } => threads.min(args.inputs.len().max(1)),
-        _ => threads,
-    }
-}
-
+use crate::chunks::output_section;
+use crate::cmdline::Args;
 use crate::coff::{
-    ANON_OBJECT, FileType, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
-    IMAGE_FILE_MACHINE_I386, get_file_type,
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386,
+    IMAGE_FILE_MACHINE_UNKNOWN,
 };
-use mold_common::endian::read_ul16;
+use crate::context::Context;
+use crate::input_files::InputFile;
+use crate::reader::{self, Reader};
+use crate::{cmdline, gc_sections, icf, mingw, mold_lib, passes, repro, writer};
 
-fn infer_machine(args: &Args) -> &'static str {
-    use std::io::Read;
-    if let Some(m) = args.machine {
-        return m;
-    }
-    let mut buf = [0u8; 64];
-    for path in &args.inputs {
-        let Ok(mut file) = std::fs::File::open(path) else { continue };
-        let Ok(n) = file.read(&mut buf) else { continue };
-        let data = &buf[..n];
-        let machine = match get_file_type(data) {
-            FileType::Object if data.starts_with(ANON_OBJECT) => data.get(6..8).map(read_ul16),
-            FileType::Object => data.get(0..2).map(read_ul16),
-            FileType::Import => data.get(6..8).map(read_ul16),
-            FileType::Bitcode => crate::lto::peek_machine_file(&mut file),
-            _ => None,
-        };
-        match machine {
-            Some(IMAGE_FILE_MACHINE_I386) => return "i386",
-            Some(IMAGE_FILE_MACHINE_ARM64) => return "arm64",
-            Some(IMAGE_FILE_MACHINE_AMD64) => return "x86_64",
-            _ => continue,
-        }
-    }
-    "x86_64"
+pub(crate) fn default_thread_count() -> usize {
+    // As in ELF, limit the default to 32 threads.
+    std::thread::available_parallelism().map_or(1, |n| n.get()).min(32)
 }
 
-pub fn main(argv: Vec<OsString>, dispatch: impl FnOnce(&str, Args)) {
-    let args = cmdline::parse_args(&argv);
-    error::checkpoint();
-    let machine = infer_machine(&args);
-    dispatch(machine, args);
-}
-
-pub fn main_mingw(argv: Vec<OsString>, dispatch: impl FnOnce(&str, Args)) {
-    let args = crate::mingw::parse_args(&argv);
-    error::checkpoint();
-    let machine = infer_machine(&args);
-    dispatch(machine, args);
-}
-
-pub fn link<E: Target>(argv: Vec<OsString>) {
-    let args = cmdline::parse_args(&argv);
-    error::checkpoint();
-    link_args::<E>(args);
-}
-
-pub fn link_args<E: Target>(mut args: Args) {
-    if !E::IS_64 && !args.large_address_aware_set {
-        args.large_address_aware = false;
-    }
-    crate::lto::set_library(args.lto_library.as_deref());
-    let mut ctx = Context::<E>::new(args);
-    let t_all = ctx.timer("all");
+pub(crate) fn init(threads: usize) {
     mold_common::subprocess::install_signal_handler();
     error::install_panic_hook();
     mold_common::jobs::acquire_global_lock();
 
-    let args = &ctx.args;
-    let threads = thread_count(args);
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .use_current_thread()
         .build_global()
-        .unwrap_or_else(|err| fatal!("failed to build linker thread pool: {err}"));
+        .unwrap_or_else(|err| fatal!("failed to build thread pool: {err}"));
+}
 
-    match args.output_kind {
-        OutputKind::Image => link_image(&mut ctx),
-        OutputKind::Archive { thin } => {
-            if args.archive_list {
-                archive::list(args).unwrap_or_else(|e| fatal!("{e}"));
-            } else if !args.archive_extract.is_empty() {
-                archive::extract(args).unwrap_or_else(|e| fatal!("{e}"));
-            } else {
-                let _t = ctx.timer("write_archive");
-                archive::write(args, thin).unwrap_or_else(|e| fatal!("{e}"));
-            }
-        }
-        // A .def file on its own describes an import library. Sorting
-        // the exports also uses the thread pool configured above.
-        OutputKind::ImportLibrary => {
-            let _t = ctx.timer("write_import_library");
-            let path = args.implib.as_ref().unwrap();
-            repro::start(args, path, std::iter::empty());
-            writer::exports(args)
-                .write_implib(path)
-                .unwrap_or_else(|err| fatal!("{}: {err}", path.display()));
-        }
+/// The command line and the inputs whose headers we read to select a target.
+pub struct LinkInput {
+    args: Args,
+    files: Vec<InputFile>,
+    reader: Reader,
+    timers: Timers,
+    all: Timer,
+}
+
+pub fn main(argv: &[OsString], link_for_target: impl Fn(&str, LinkInput)) {
+    // /lib can appear in a response file. Dispatch before reading LINK
+    // and _LINK_, which apply only to the linker.
+    let argv = cmdline::expand_args(&argv[1..]);
+    if cmdline::has_flag(&argv, b"lib") {
+        return mold_lib::run(&argv);
     }
+    run(cmdline::parse_args(argv), link_for_target);
+}
+
+pub use crate::mingw::{mingw_emulation, mingw_linker};
+
+pub fn main_mingw(
+    argv: Vec<Cow<'_, OsStr>>,
+    machine: u16,
+    link_for_target: impl Fn(&str, LinkInput),
+) {
+    run(mingw::parse_args(argv, machine), link_for_target);
+}
+
+fn run(mut args: Args, link_for_target: impl Fn(&str, LinkInput)) {
+    error::checkpoint();
+    let timers = if args.perf { Timers::new() } else { Timers::disabled() };
+    let all = timers.start("all");
+    init(args.thread_count.unwrap_or_else(default_thread_count));
+
+    // Type merging can read large sections directly from the input handles.
+    #[cfg(windows)]
+    if args.pdb.is_some() && args.repro.is_none() {
+        crate::input_files::keep_files_open();
+    }
+    let mut reader = Reader::default();
+    let files = if args.implib_only {
+        vec![]
+    } else {
+        let _t = timers.start("read_input_files");
+        reader.read_inputs(&mut args)
+    };
+
+    // Only standalone objects determine the target. A library can
+    // contain members for several machines, or none that we will use.
+    if args.machine == IMAGE_FILE_MACHINE_UNKNOWN {
+        args.machine = files
+            .iter()
+            .filter(|f| f.input.archive.is_none())
+            .map(InputFile::machine)
+            .find(|&m| m != IMAGE_FILE_MACHINE_UNKNOWN)
+            .unwrap_or_else(|| fatal!("cannot infer target machine, specify /machine"));
+    }
+    let target = match args.machine {
+        IMAGE_FILE_MACHINE_I386 => "i386",
+        IMAGE_FILE_MACHINE_AMD64 => "x86_64",
+        IMAGE_FILE_MACHINE_ARM64 => "arm64",
+        m => fatal!("unsupported machine type {m:#x}"),
+    };
+    link_for_target(target, LinkInput { args, files, reader, timers, all });
+}
+
+pub fn link<E: Target>(input: LinkInput) {
+    let LinkInput { mut args, files, reader, timers, all } = input;
+    if E::MACHINE == IMAGE_FILE_MACHINE_I386 {
+        crate::i386::decorate_exports(&mut args.directives.exports, args.mingw);
+    }
+    let mut ctx = Context::<E>::from_inputs(args, files, timers);
+    let args = &ctx.args;
+    let image = if args.implib_only {
+        let _t = ctx.timer("write_import_library");
+        let path = args.implib.as_ref().unwrap();
+        repro::start(args, path, std::iter::empty());
+        writer::exports(args)
+            .write_implib::<E>(path)
+            .unwrap_or_else(|err| fatal!("{}: {err}", path.display()));
+        None
+    } else {
+        Some(link_image(&mut ctx, reader))
+    };
     // Type server PDBs are opened while writing the output PDB.
     repro::flush();
     error::checkpoint();
-    mold_common::jobs::release_global_lock();
 
-    {
-        let _t = ctx.timer("drop_mappings");
-        mold_common::mapped_file::drop_mappings();
-    }
-    drop(t_all);
+    // Unmapping a large PDB can take hundreds of milliseconds on
+    // Windows. The outputs no longer need the input file contents.
+    rayon::join(
+        || {
+            if let Some(image) = image {
+                image.close(&ctx);
+            }
+            mold_common::jobs::release_global_lock();
+        },
+        || {
+            let _t = ctx.timer("drop_mappings");
+            mold_common::mapped_file::drop_mappings();
+        },
+    );
+    drop(all);
     if ctx.args.perf {
         ctx.timers.print(&mut std::io::stdout());
     }
@@ -139,10 +148,9 @@ pub fn link_args<E: Target>(mut args: Args) {
     error::exit_after_cleanup(0)
 }
 
-fn link_image<E: Target>(ctx: &mut Context<E>) {
-    let mut reader = Reader::default();
-    reader.read_inputs(ctx);
-
+fn link_image<E: Target>(ctx: &mut Context<E>, reader: Reader) -> writer::Image {
+    E::check_options(&mut ctx.args);
+    reader::gather_symbols(ctx, 0);
     let t_before_copy = ctx.timer("before_copy");
 
     // Discard unselected archive members and duplicate COMDATs before
@@ -150,6 +158,10 @@ fn link_image<E: Target>(ctx: &mut Context<E>) {
     // sections alive or participate in identical code folding.
     passes::resolve_symbols(ctx, reader);
     passes::convert_common_symbols(ctx);
+    // Automatic exports include common symbols and act as GC roots.
+    if ctx.args.mingw {
+        mingw::prepare_exports(ctx);
+    }
     gc_sections::gc_sections(ctx);
     if ctx.args.icf {
         icf::fold_identical_sections(ctx);
@@ -162,14 +174,11 @@ fn link_image<E: Target>(ctx: &mut Context<E>) {
     // Imports and the guard tables are the last users of the per-file
     // globals. Live objects still need their symbol IDs for relocations.
     ctx.symbols.release_input_symbols(&mut ctx.files);
-    output_section::create_output_sections(ctx);
-    output_section::assign_addresses(ctx);
+    let sections = output_section::create_output_sections(ctx);
+    output_section::assign_addresses(ctx, sections);
     writer::assign_symbol_addresses(ctx);
-    ctx.relocs = reloc::collect(ctx);
-    output_section::add_relocs(ctx);
-    output_section::finalize_coff_strtab(ctx);
     error::checkpoint();
     drop(t_before_copy);
 
-    writer::write(ctx);
+    writer::write(ctx)
 }

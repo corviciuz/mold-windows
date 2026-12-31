@@ -20,8 +20,8 @@ pub fn clean_path(path: &std::path::Path) -> std::path::PathBuf {
         match component {
             Component::CurDir => {}
             Component::ParentDir => match out.components().next_back() {
-                Some(Component::RootDir | Component::Prefix(_)) => {}
-                None | Some(Component::ParentDir) => out.push(".."),
+                Some(Component::RootDir) => {}
+                None | Some(Component::ParentDir | Component::Prefix(_)) => out.push(".."),
                 _ => {
                     out.pop();
                 }
@@ -40,12 +40,6 @@ pub fn strip_root_prefix(path: &std::path::Path) -> &std::path::Path {
         comps.next();
     }
     comps.as_path()
-}
-
-/// Returns true if `b` is a path separator on the host OS.
-#[inline]
-pub fn is_path_sep(b: u8) -> bool {
-    b == b'/' || (cfg!(windows) && b == b'\\')
 }
 
 #[cfg(test)]
@@ -72,11 +66,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn clean_windows_paths() {
-        assert_eq!(path_clean(r"C:\a\.\b\..\c"), r"C:\a\c");
-        assert_eq!(path_clean(r"C:\a\..\.."), r"C:\");
-        assert_eq!(
-            strip_root_prefix(std::path::Path::new(r"C:\foo\bar")),
-            std::path::Path::new(r"foo\bar")
-        );
+        for (input, expected) in [
+            (r"C:..\foo", r"C:..\foo"),
+            (r"C:a\..\..\b", r"C:..\b"),
+            (r"C:..", r"C:.."),
+            (r"C:\..", r"C:\"),
+            (r"C:\a\..\..", r"C:\"),
+            (r"\\server\share\a\..\..", r"\\server\share\"),
+        ] {
+            assert_eq!(path_clean(input), expected, "{input}");
+        }
     }
 }

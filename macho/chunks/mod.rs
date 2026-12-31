@@ -55,6 +55,7 @@ pub mod unwind_info;
 pub mod weak_bind_info;
 
 use std::num::NonZeroU32;
+use std::ops::Range;
 
 use rayon::prelude::*;
 
@@ -120,6 +121,14 @@ impl ChunkHeader {
         let mut hdr = Self::new(b"__LINKEDIT", b"");
         hdr.is_sect = false;
         hdr
+    }
+
+    pub fn file_range(&self) -> Range<u64> {
+        self.fileoff..self.fileoff + self.size
+    }
+
+    pub fn is_code(&self) -> bool {
+        self.flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS) != 0
     }
 
     pub fn is_zerofill(&self) -> bool {
@@ -348,20 +357,14 @@ pub fn populate_symtab<E: Target>(ctx: &Context<E>, id: ChunkId, out: &mut Vec<N
     }
 }
 
-/// Writes a chunk's bytes into its own slice of the output. The mach
-/// header, the symbol and string tables, the relocations (the local
-/// ones read the pointers they describe, the external ones the symbol
-/// indices) and the code signature are written
-/// serially after the parallel copy (see copy_chunks), so they have
-/// nothing to do here.
+/// Writes a chunk's bytes into its own slice of the output. The driver
+/// gives the symbol table two slices and defers the local relocations
+/// and code signature until the sections have been written.
 pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
     match id {
-        ChunkId::MachHeader
-        | ChunkId::Symtab
-        | ChunkId::Strtab
-        | ChunkId::LocalRelocs
-        | ChunkId::ExternRelocs
-        | ChunkId::CodeSignature => {}
+        ChunkId::Symtab | ChunkId::Strtab | ChunkId::LocalRelocs | ChunkId::CodeSignature => {}
+        ChunkId::MachHeader => write_mach_header(ctx, buf),
+        ChunkId::ExternRelocs => extern_relocs::copy_buf(ctx, buf),
         ChunkId::Output(id) => output_section::copy_buf(ctx, id, buf),
         ChunkId::Stubs => stubs::copy_buf(ctx, buf),
         ChunkId::StubHelper => stub_helper::copy_buf(ctx, buf),
@@ -595,7 +598,7 @@ pub fn create_version_cmd<E: Target>(platform: u32, minos: u32, sdk: u32) -> Vec
     };
     let arm64_on_mac =
         E::CPUTYPE == CPU_TYPE_ARM64 && (platform == PLATFORM_MACOS || is_simulator(platform));
-    let old = !arm64_on_mac && !crate::cmdline::VERSION_2018_FALL.reached_by(platform, minos);
+    let old = !arm64_on_mac && !crate::cmdline::VERSION_2018_FALL.is_reached_by(platform, minos);
     if let Some(cmd) = legacy.filter(|_| old) {
         return to_vec(&VersionMinCommand {
             cmd: U32::new(cmd),
@@ -864,7 +867,7 @@ fn create_load_commands<E: Target>(ctx: &Context<E>) -> Vec<Vec<u8>> {
     // table after the segments, but ld-prime writes no command naming
     // the table: its loader must know where to find it. Under
     // -fixup_chains_section the starts are in __TEXT instead.)
-    if ctx.use_chained_fixups() {
+    if ctx.uses_chained_fixups() {
         if !ctx.args.preload && !ctx.args.fixup_chains_section {
             vec.push(create_linkedit_data_cmd(LC_DYLD_CHAINED_FIXUPS, &ctx.chained_fixups.hdr));
         }
@@ -1024,7 +1027,7 @@ fn header_pad<E: Target>(ctx: &Context<E>) -> u64 {
 }
 
 /// Writes the mach header and the load commands.
-pub fn write_mach_header<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
+fn write_mach_header<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     let cmds = create_load_commands(ctx);
     let hdr = MachHeader {
         magic: U32::new(MH_MAGIC_64),

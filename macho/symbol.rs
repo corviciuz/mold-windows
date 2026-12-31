@@ -284,7 +284,7 @@ impl Symbol {
         self.flags.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Records a live reference while sweeping subsections in parallel.
+    /// Records a live reference from any worker thread.
     #[inline]
     pub fn mark_used(&self) {
         if !self.is_used() {
@@ -579,7 +579,7 @@ impl Symbol {
         // an arm64 kext. An arm64e kext uses weak lookup in its
         // chained fixups regardless of -not_for_dyld_shared_cache.
         if ctx.args.static_link
-            || (ctx.args.is_kext() && !ctx.args.shared_region && !ctx.use_chained_fixups())
+            || (ctx.args.is_kext() && !ctx.args.shared_region && !ctx.uses_chained_fixups())
         {
             return false;
         }
@@ -602,7 +602,7 @@ impl Symbol {
     pub fn binds_to_self<E: Target>(&self, ctx: &Context<E>) -> bool {
         ctx.args.shared_region
             && ctx.args.output_type == crate::macho::MH_DYLIB
-            && ctx.use_chained_fixups()
+            && ctx.uses_chained_fixups()
             && matches!(self.file(), Some(FileId::Obj(_)))
             && self.is_extern()
             && !self.is_private_extern()
@@ -725,14 +725,22 @@ impl Symbol {
         ctx.stubs.hdr.addr + crate::chunks::stubs::entry_offset::<E>(idx)
     }
 
-    /// The address a branch to the symbol targets: its stub when it
-    /// has one and dyld may redirect it, else the symbol itself.
-    pub fn branch_target_addr<E: Target>(&self, ctx: &Context<E>) -> u64 {
-        if self.is_interposable(ctx) && self.stub_idx(&ctx.symbols).is_some() {
-            self.stub_addr(ctx)
+    /// The output chunk and address a branch targets. Thunk creation
+    /// and relocation must agree on when to branch through a stub.
+    pub fn branch_target<E: Target>(&self, ctx: &Context<E>) -> Option<(ChunkId, u64)> {
+        if self.stub_idx(&ctx.symbols).is_some() && self.is_interposable(ctx) {
+            Some((ChunkId::Stubs, self.stub_addr(ctx)))
+        } else if let Some(i) = self.input_section() {
+            let (chunk, off) = ctx.isecs[i].output_location(ctx)?;
+            Some((chunk, ctx.chunk_header(chunk).addr + off + self.value))
         } else {
-            self.addr(ctx)
+            self.stub_entry(ctx)
         }
+    }
+
+    /// A sectionless definition such as an absolute symbol has only a value.
+    pub fn branch_target_addr<E: Target>(&self, ctx: &Context<E>) -> u64 {
+        self.branch_target(ctx).map_or_else(|| self.addr(ctx), |(_, addr)| addr)
     }
 
     /// The address of a thunk entry for the symbol that a branch at `pc`
@@ -789,7 +797,7 @@ pub fn display_name(name: &[u8]) -> DisplayName<'_> {
 
 impl std::fmt::Display for DisplayName<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if mold_common::error::demangle_enabled()
+        if mold_common::error::should_demangle()
             && let Some(demangled) =
                 self.0.strip_prefix(b"_").and_then(mold_common::demangle::demangle_cpp)
         {
