@@ -388,8 +388,19 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<SectionGroup> {
 
     // Rayon preserves input order and each map has only one bin per
     // full name. A stable sort therefore gives us the order of '$'
-    // suffixes, with input order breaking ties.
-    parts.par_sort_by_key(|p| p.0);
+    // suffixes, with input order breaking ties. Put .text.startup and
+    // .text.exit ahead of regular .text sections.
+    parts.par_sort_by_key(|p| {
+        let name = p.0;
+        let rank = if name == b".text.startup" || name.starts_with(b".text.startup.") {
+            0u8
+        } else if name == b".text.exit" || name.starts_with(b".text.exit.") {
+            1
+        } else {
+            2
+        };
+        (rank, name)
+    });
     let mut indices = HashMap::new();
     let mut sections = Vec::new();
     for (_, (name, flags, members)) in parts {
@@ -455,9 +466,9 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) -> Vec<OutputSect
         add(C::CtorsEnd, b".ctors", word, word, RDATA);
         add(C::Dtors, b".dtors", word, word, RDATA);
         add(C::DtorsEnd, b".dtors", word, word, RDATA);
-        // The ARM64 CRT uses ADRP to address the list. An absolute
-        // zero for an empty list would be out of range.
-        if E::MACHINE == IMAGE_FILE_MACHINE_ARM64 || !ctx.pseudo_relocs.is_empty() {
+        // Both x86-64 (REL32 from ImageBase 0x140000000) and ARM64 (ADRP)
+        // address the list PC-relatively; an absolute zero is out of range.
+        if E::MACHINE != IMAGE_FILE_MACHINE_I386 || !ctx.pseudo_relocs.is_empty() {
             let size = 12 * (1 + ctx.pseudo_relocs.len() as u32);
             add(C::PseudoRelocs, b".rdata", size, 4, RDATA);
         }

@@ -228,6 +228,71 @@ pub(super) fn append_path(out: &mut Vec<u8>, name: &[u8], source_path: Option<&P
     }
 }
 
+/// Deterministic parallel 32-byte BLAKE3 hash of the PE image bytes.
+pub fn image_hash(image: &[u8]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&(image.len() as u64).to_le_bytes());
+    let chunks: Vec<&[u8]> = image.chunks(4 << 20).collect();
+    let hashes: Vec<_> =
+        chunks.into_par_iter().with_max_len(1).map(|data| *blake3::hash(data).as_bytes()).collect();
+    hash.update(hashes.as_flattened());
+    *hash.finalize().as_bytes()
+}
+
+pub fn write_stripped(
+    path: &Path,
+    machine: u16,
+    guid: [u8; 16],
+    page_size: Option<u32>,
+    section_headers: &[u8],
+    publics: Vec<Public<'_>>,
+) -> Result<mold_common::output_file::OutputFile, String> {
+    let sections = records_from_bytes::<SectionHeader>(section_headers);
+    let (psi, pubs) = gsi::publics(publics)?;
+    let (gsi, records) = gsi::globals(&mut [], pubs)?;
+    let dbi = dbi::build_stripped(machine, sections)?;
+    let info = names::stripped_info(&guid);
+    let empty_type = || {
+        let mut h = vec![0u8; 56];
+        mold_common::endian::write_ul32(&mut h[..4], 20040203); // TPI v80
+        mold_common::endian::write_ul32(&mut h[4..8], 56);
+        mold_common::endian::write_ul32(&mut h[8..12], 0x1000);
+        mold_common::endian::write_ul32(&mut h[12..16], 0x1000);
+        h[20..22].copy_from_slice(&u16::MAX.to_le_bytes()); // no hash stream
+        h[22..24].copy_from_slice(&u16::MAX.to_le_bytes()); // no aux hash stream
+        mold_common::endian::write_ul32(&mut h[24..28], 4); // HashKeySize
+        mold_common::endian::write_ul32(&mut h[28..32], 0x3ffff); // NumHashBuckets
+        h
+    };
+    let tpi_hdr = empty_type();
+    let ipi_hdr = empty_type();
+    let mut lengths = vec![0usize; MODULES as usize];
+    lengths[INFO] = info.len();
+    lengths[TPI] = tpi_hdr.len();
+    lengths[DBI] = dbi.size();
+    lengths[IPI] = ipi_hdr.len();
+    lengths[GLOBALS as usize] = gsi.size();
+    lengths[PUBLICS as usize] = psi.size();
+    lengths[SYMBOLS as usize] = records.size();
+    lengths[SECTIONS as usize] = section_headers.len();
+
+    let layout = msf::layout(&lengths, page_size)?;
+    let mut output =
+        mold_common::output_file::OutputFile::open(path, layout.file_size(), 0o666, false, true);
+    let out = output.buf();
+    let mut buffers = layout.streams(out);
+    buffers[INFO].copy_from_slice(&info);
+    buffers[TPI].copy_from_slice(&tpi_hdr);
+    buffers[IPI].copy_from_slice(&ipi_hdr);
+    dbi.write(buffers[DBI], u16::MAX, u16::MAX);
+    gsi.write(buffers[GLOBALS as usize]);
+    psi.write(buffers[PUBLICS as usize]);
+    records.write(&[], buffers[SYMBOLS as usize]);
+    buffers[SECTIONS as usize].copy_from_slice(section_headers);
+    layout.finish(out);
+    Ok(output)
+}
+
 /// Plan a complete PDB. Collect symbols and section contributions
 /// after type merging has released its per-record digests and hash
 /// table. The relocation callback applies one relocation to the field

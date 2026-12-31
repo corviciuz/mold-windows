@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use hashbrown::HashMap;
 use mold_common::bytes::display;
-use mold_common::{error, fatal, notice};
+use mold_common::{error, fatal, notice, warn};
 use rayon::prelude::*;
 
 use crate::arch::Target;
@@ -262,7 +262,11 @@ pub fn gc_sections<E: Target>(ctx: &mut Context<E>) {
             if err.omitted != 0 {
                 write!(msg, "\n>>> referenced {} more times", err.omitted).unwrap();
             }
-            error!("{msg}");
+            if ctx.args.force_unresolved {
+                warn!("{msg}");
+            } else {
+                error!("{msg}");
+            }
         }
     }
     error::checkpoint();

@@ -212,6 +212,17 @@ pub struct Args {
 
     pub gc: bool,
     pub icf: bool,
+    pub icf_safe: bool,
+    pub force_unresolved: bool,
+    pub force_multiple: bool,
+    pub fat_lto_objects: bool,
+    pub kill_at: bool,
+    pub lto_library: Option<PathBuf>,
+    pub lto_cache_policy: Option<String>,
+    pub linkrepro_dir: Option<PathBuf>,
+    pub pdb_stripped: Option<PathBuf>,
+    pub brepro: bool,
+    pub wraps: Vec<String>,
     pub lto_opt_level: u8,
     pub lto_jobs: usize,
     pub mllvm: Vec<String>,
@@ -915,6 +926,18 @@ impl Overrides {
                 "noref" => self.gc = Some(false),
                 "icf" => self.icf = Some(true),
                 "noicf" => self.icf = Some(false),
+                "icf=safe" => {
+                    self.icf = Some(true);
+                    args.icf_safe = true;
+                }
+                "icf=all" => {
+                    self.icf = Some(true);
+                    args.icf_safe = false;
+                }
+                "icf=none" => {
+                    self.icf = Some(false);
+                    args.icf_safe = false;
+                }
                 "lbr" | "nolbr" | "nolldtailmerge" => (),
                 "lldltojobs=all" => args.lto_jobs = 0,
                 _ if opt.starts_with("lldltojobs=") => {
@@ -1009,9 +1032,12 @@ impl Args {
             "manifestfile" => self.manifest_file = Some(path()?),
             "manifestinput" => self.manifest_inputs.push(path()?),
             "pdb" => self.pdb = Some(path()?),
+            "pdbstripped" => self.pdb_stripped = Some(path()?),
             "pdbsourcepath" => self.pdb_source_path = Some(path()?),
             "natvis" => self.natvis.push(path()?),
-            "lldltocache" => self.thin_lto_cache = Some(path()?),
+            "lto-library" => self.lto_library = Some(path()?),
+            "lldltocache" | "lld-lto-cache" | "lto-cache" => self.thin_lto_cache = Some(path()?),
+            "linkrepro" => self.linkrepro_dir = Some(path()?),
             "map" => self.map = Some(if raw.is_none() { PathBuf::new() } else { path()? }),
             _ => {
                 let value = raw
@@ -1054,7 +1080,10 @@ impl Args {
             "base" => self.image_base = Some(sizes(required(value)?)?.0),
             "heap" => self.heap = sizes(required(value)?)?,
             "timestamp" => self.timestamp = sized_number(required(value)?)?,
-            "brepro" => self.timestamp = 0,
+            "brepro" => {
+                self.timestamp = 0;
+                self.brepro = true;
+            }
             "repro" if value.is_none() => opts.repro = true,
             "fixed" => self.fixed = boolean(value)?,
             "dynamicbase" => opts.dynamic_base = Some(boolean(value)?),
@@ -1121,9 +1150,27 @@ impl Args {
             "incremental" | "ilk" | "ltcg" | "ltcgout" => (),
             // Accepted compiler compatibility flags.
             "ignore" | "errorreport" | "pdbcompress" | "novcfeature" | "tlbid" | "tlbout" => (),
-            "errorlimit" | "functionpadmin" | "lldltocachepolicy" | "mapinfo" | "swaprun" => {
+            "errorlimit" | "functionpadmin" | "mapinfo" | "swaprun" => {
                 opts.warnings.push(format!("ignoring unsupported /{key}"));
             }
+            "lldltocachepolicy" => self.lto_cache_policy = Some(required(value)?.to_owned()),
+            "fat-lto-objects" if value.is_none() => self.fat_lto_objects = true,
+            "no-fat-lto-objects" if value.is_none() => self.fat_lto_objects = false,
+            "kill-at" if value.is_none() => self.kill_at = true,
+            "force" => match value.unwrap_or("").to_ascii_lowercase().as_str() {
+                "" => {
+                    self.force_unresolved = true;
+                    self.force_multiple = true;
+                }
+                "unresolved" => self.force_unresolved = true,
+                "multiple" => self.force_multiple = true,
+                "no" => {
+                    self.force_unresolved = false;
+                    self.force_multiple = false;
+                }
+                "unify" => opts.warnings.push("ignoring unsupported /force:unify".into()),
+                s => return Err(format!("unsupported /force option: {s}")),
+            },
             "safeseh" => self.safe_seh = Some(boolean(value)?),
             "guard" => {
                 for flag in required(value)?.to_ascii_lowercase().split(',') {
@@ -1209,6 +1256,15 @@ impl Args {
             } else {
                 let abs =
                     std::path::absolute(&*pdb).map_err(|e| format!("{}: {e}", pdb.display()))?;
+                mold_common::path::clean_path(&abs).to_string_lossy().into_owned()
+            });
+        } else if let Some(stripped) = &self.pdb_stripped {
+            self.pdb = None;
+            self.pdb_alt_path = Some(if let Some(alt) = &self.pdb_alt_path {
+                expand_pdb_path(alt, stripped, &self.output)
+            } else {
+                let abs = std::path::absolute(stripped)
+                    .map_err(|e| format!("{}: {e}", stripped.display()))?;
                 mold_common::path::clean_path(&abs).to_string_lossy().into_owned()
             });
         } else {
@@ -1541,7 +1597,7 @@ mod tests {
             "/merge:.reloc=.custom",
             "/driver",
             "/kernel",
-            "/force:unresolved",
+            "/force:bogus",
             "/dependentloadflag",
             "/dependentloadflag:0x10000",
             "/exclude-symbols:foo",

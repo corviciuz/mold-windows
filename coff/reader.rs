@@ -268,6 +268,7 @@ fn parse_headers(
     jobs: impl ParallelIterator<Item = (Input, bool)>,
 ) {
     let has_gcc_plugin = !args.plugin.as_os_str().is_empty();
+    let fat_lto = args.fat_lto_objects;
     // Give each file a stable slot in input order before borrowing the
     // destinations for its symbol IDs.
     let headers = jobs.flat_map_iter(|(input, whole)| {
@@ -276,7 +277,7 @@ fn parse_headers(
                 .unwrap_or_else(|err| fatal!("{input}: {err}"));
             return rayon::iter::Either::Left(imports.into_iter());
         }
-        let file = InputFile::parse_headers(input, whole, has_gcc_plugin)
+        let file = InputFile::parse_headers_with_fat_lto(input, whole, has_gcc_plugin, fat_lto)
             .unwrap_or_else(|err| fatal!("{input}: {err}"));
         rayon::iter::Either::Right(file.into_iter())
     });
@@ -321,6 +322,29 @@ pub fn gather_symbols<E: Target>(ctx: &mut Context<E>, first: usize) {
 
     ctx.symbols.gather(bins.into_values().collect(), weak.len());
     ctx.symbols.add_weak_references(&mut ctx.files, weak);
+    if !ctx.args.wraps.is_empty() {
+        apply_wraps(ctx, first);
+    }
+}
+
+fn apply_wraps<E: Target>(ctx: &mut Context<E>, first: usize) {
+    let mut map = HashMap::with_capacity(ctx.args.wraps.len() * 2);
+    for name in &ctx.args.wraps {
+        let sym = ctx.symbols.intern_c::<E>(name.as_bytes());
+        let wrap = ctx.symbols.intern_c::<E>([b"__wrap_", name.as_bytes()].concat().as_slice());
+        let real = ctx.symbols.intern_c::<E>([b"__real_", name.as_bytes()].concat().as_slice());
+        map.insert(sym, wrap);
+        map.insert(real, sym);
+    }
+    for file in &mut ctx.files[first..] {
+        for g in &file.globals {
+            if matches!(g.kind, crate::symbol::Kind::Undefined | crate::symbol::Kind::Optional)
+                && let Some(&target) = map.get(&file.symbols[g.raw as usize])
+            {
+                file.symbols[g.raw as usize] = target;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

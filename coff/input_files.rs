@@ -240,6 +240,15 @@ impl InputFile {
         whole_archive: bool,
         has_gcc_plugin: bool,
     ) -> Result<Option<Self>, String> {
+        Self::parse_headers_with_fat_lto(input, whole_archive, has_gcc_plugin, false)
+    }
+
+    pub fn parse_headers_with_fat_lto(
+        mut input: Input,
+        whole_archive: bool,
+        has_gcc_plugin: bool,
+        fat_lto_objects: bool,
+    ) -> Result<Option<Self>, String> {
         let mut directives: &[u8] = &[];
         let kind = match get_file_type(input.data) {
             FileType::Object => {
@@ -254,6 +263,18 @@ impl InputFile {
                 {
                     obj.symbols.check_aux_records()?;
                     FileKind::ResourceObject(obj)
+                } else if fat_lto_objects
+                    && let Some(bc_hdr) = obj.sections.iter().find(|s| {
+                        matches!(obj.section_name(s), Ok(b".llvm.lto" | b".llvmbc"))
+                    })
+                {
+                    let bc_data = obj.section_data(bc_hdr)?;
+                    if matches!(get_file_type(bc_data), FileType::Bitcode) {
+                        input.data = bc_data;
+                        FileKind::Bitcode(&[])
+                    } else {
+                        return Err("invalid LLVM bitcode in fat LTO section".into());
+                    }
                 } else {
                     // Look for GCC IR in parallel here. The .gnu.lto_ prefix
                     // alone is too long to fit in the section header.

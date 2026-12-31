@@ -237,6 +237,96 @@ static HOOKS: Mutex<Hooks> = Mutex::new(Hooks {
 static OUTPUTS: Mutex<Vec<&'static MappedFile>> = Mutex::new(Vec::new());
 static LINKER_VERSION: OnceLock<CString> = OnceLock::new();
 
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct CrtIo {
+    wopen: unsafe extern "C" fn(*const u16, c_int) -> c_int,
+    close: unsafe extern "C" fn(c_int) -> c_int,
+}
+
+// MSYS2 mingw64's liblto_plugin.dll links msvcrt.dll while mold links UCRT,
+// so their file descriptor tables are separate. Match the plugin's CRT.
+#[cfg(windows)]
+static PLUGIN_CRT_IO: OnceLock<Option<CrtIo>> = OnceLock::new();
+
+#[cfg(windows)]
+unsafe fn module_imports_msvcrt(handle: *mut c_void) -> bool {
+    let base = handle.cast::<u8>();
+    if base.is_null() {
+        return false;
+    }
+    let read_u16 = |off: usize| unsafe { u16::from_le_bytes(base.add(off).cast::<[u8; 2]>().read()) };
+    let read_u32 = |off: usize| unsafe { u32::from_le_bytes(base.add(off).cast::<[u8; 4]>().read()) };
+    if unsafe { std::slice::from_raw_parts(base, 2) } != b"MZ" {
+        return false;
+    }
+    let pe = read_u32(0x3c) as usize;
+    if unsafe { std::slice::from_raw_parts(base.add(pe), 4) } != b"PE\0\0" {
+        return false;
+    }
+    let opt = pe + 24;
+    let dd_off = match read_u16(opt) {
+        0x10b => opt + 96,  // PE32
+        0x20b => opt + 112, // PE32+
+        _ => return false,
+    };
+    let size_of_image = read_u32(opt + 56) as usize;
+    let import_rva = read_u32(dd_off + 8) as usize;
+    let import_size = read_u32(dd_off + 12) as usize;
+    if import_rva == 0 || import_size < 20 || import_rva.saturating_add(20) > size_of_image {
+        return false;
+    }
+    let mut off = import_rva;
+    while off.saturating_add(20) <= size_of_image && off - import_rva + 20 <= import_size {
+        let name_rva = read_u32(off + 12) as usize;
+        if name_rva == 0 {
+            break;
+        }
+        if name_rva < size_of_image {
+            let mut len = 0;
+            while name_rva + len < size_of_image && unsafe { *base.add(name_rva + len) } != 0 {
+                len += 1;
+            }
+            let name = unsafe { std::slice::from_raw_parts(base.add(name_rva), len) };
+            if name.eq_ignore_ascii_case(b"msvcrt.dll") {
+                return true;
+            }
+        }
+        off += 20;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn resolve_plugin_crt_io(lib: &Library) -> Option<CrtIo> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    // SAFETY: lib holds a valid loaded PE image handle from LoadLibraryExW.
+    if !unsafe { module_imports_msvcrt(lib.handle()) } {
+        return None;
+    }
+    // SAFETY: the plugin directly imports msvcrt.dll, so it is already loaded.
+    let msvcrt = unsafe { GetModuleHandleA(c"msvcrt.dll".as_ptr()) };
+    if msvcrt.is_null() {
+        return None;
+    }
+    let wopen = unsafe { GetProcAddress(msvcrt, c"_wopen".as_ptr()) };
+    let close = unsafe { GetProcAddress(msvcrt, c"_close".as_ptr()) };
+    if wopen.is_null() || close.is_null() {
+        return None;
+    }
+    // SAFETY: msvcrt.dll exports _wopen(const wchar_t*, int, ...) and _close(int).
+    Some(unsafe {
+        CrtIo {
+            wopen: std::mem::transmute_copy(&wopen),
+            close: std::mem::transmute_copy(&close),
+        }
+    })
+}
+
 /// The linker plugin's printf-like diagnostics callback.
 unsafe extern "C" fn message(level: c_int, fmt: *const c_char, args: ...) -> c_int {
     #[cfg_attr(all(windows, target_env = "msvc"), link(name = "legacy_stdio_definitions"))]
@@ -449,6 +539,8 @@ pub fn load(path: &Path, options: &[Vec<u8>], output: &Path, kind: c_int, versio
         return;
     }
     let lib = Library::open(path).unwrap_or_else(|e| fatal!("could not open plugin file: {e}"));
+    #[cfg(windows)]
+    let _ = PLUGIN_CRT_IO.set(resolve_plugin_crt_io(&lib));
     // SAFETY: the GNU linker plugin API specifies the onload signature.
     let onload: OnloadFn = unsafe { lib.lookup(c"onload") }
         .unwrap_or_else(|| fatal!("failed to load plugin {}: missing onload", path.display()));
@@ -527,7 +619,27 @@ fn open_file(path: &Path) -> c_int {
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let flags = libc::O_RDONLY | libc::O_BINARY | libc::O_NOINHERIT;
     // SAFETY: name is NUL-terminated and O_CREAT isn't set.
-    unsafe { libc::wopen(name.as_ptr(), flags) }
+    if let Some(Some(io)) = PLUGIN_CRT_IO.get() {
+        unsafe { (io.wopen)(name.as_ptr(), flags) }
+    } else {
+        unsafe { libc::wopen(name.as_ptr(), flags) }
+    }
+}
+
+#[cfg(windows)]
+fn close_file(fd: c_int) {
+    // SAFETY: we own the file descriptor opened by open_file with the same CRT.
+    if let Some(Some(io)) = PLUGIN_CRT_IO.get() {
+        unsafe { (io.close)(fd) };
+    } else {
+        unsafe { libc::close(fd) };
+    }
+}
+
+#[cfg(not(windows))]
+fn close_file(fd: c_int) {
+    // SAFETY: we own the file descriptor.
+    unsafe { libc::close(fd) };
 }
 
 #[cfg(not(windows))]
@@ -563,8 +675,7 @@ pub fn claim_file(path: &Path, offset: u64, data: &'static [u8]) -> Option<&'sta
     // SAFETY: file describes an open file. The plugin calls add_symbols
     // synchronously before returning.
     let status = unsafe { claim(&raw const file, &raw mut claimed) };
-    // SAFETY: we own the file descriptor.
-    unsafe { libc::close(fd) };
+    close_file(fd);
     if status != LDPS_OK {
         fatal!("{}: LTO plugin's claim_file failed: {status}", path.display());
     }

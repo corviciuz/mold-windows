@@ -395,7 +395,16 @@ fn check_duplicate_symbols<E: Target>(ctx: &Context<E>) {
             fatal!("{}: weak external refers to an auxiliary record", file.input);
         }
         let sym = &ctx.symbols[id];
-        sym.report_duplicate(&ctx.files[sym.owner().unwrap().file.index()], file);
+        if ctx.args.force_multiple {
+            mold_common::warn!(
+                "duplicate symbol: {}\n>>> defined in {}\n>>> defined by {}",
+                sym,
+                ctx.files[sym.owner().unwrap().file.index()].input,
+                file.input
+            );
+        } else {
+            sym.report_duplicate(&ctx.files[sym.owner().unwrap().file.index()], file);
+        }
     }
 }
 
@@ -508,7 +517,25 @@ fn process_directives<E: Target>(ctx: &mut Context<E>, first: usize) {
         let (mut d, errors) = result.unwrap_or_else(|err| fatal!("{err}"));
         if E::MACHINE == IMAGE_FILE_MACHINE_I386 {
             if ctx.args.mingw {
-                crate::i386::decorate_exports(&mut d.exports, true);
+                for e in &mut d.exports {
+                    // Objects compiled with MSVC/clang-msvc already store the
+                    // leading underscore in .drectve (/EXPORT:_sym).
+                    if e.forward_to.is_none()
+                        && e.target.starts_with('_')
+                        && !crate::i386::is_decorated(e.target.as_bytes(), true)
+                        && ctx.symbols.lookup(e.target.as_bytes()).is_some()
+                        && ctx.symbols.lookup(format!("_{}", e.target).as_bytes()).is_none()
+                    {
+                        if e.import_symbol.is_none() {
+                            e.import_symbol = Some(e.name.clone());
+                        }
+                        if let Some(stripped) = e.name.strip_prefix('_') {
+                            e.name = stripped.to_owned();
+                        }
+                    } else {
+                        crate::i386::decorate_exports(std::slice::from_mut(e), true);
+                    }
+                }
             } else {
                 crate::i386::undecorate_exports(&mut d.exports);
             }
@@ -924,6 +951,21 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     }
     for (e, id) in ctx.args.directives.exports.iter_mut().zip(state.exports) {
         e.symbol = id;
+    }
+    if ctx.args.kill_at && E::MACHINE == IMAGE_FILE_MACHINE_I386 {
+        for e in &mut ctx.args.directives.exports {
+            if let Some(pos) = e.name.rfind('@')
+                && pos > 0
+                && !e.name[pos + 1..].is_empty()
+                && e.name[pos + 1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                let orig = e.name.clone();
+                e.name.truncate(pos);
+                if e.target == orig || e.target.strip_prefix('_') == Some(orig.as_str()) {
+                    e.target = e.name.clone();
+                }
+            }
+        }
     }
     if ctx.args.verbose {
         notice!(

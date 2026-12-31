@@ -25,27 +25,65 @@ use crate::symbol::{Kind, NamedSymbol, SymbolTable};
 type Handle = *mut c_void;
 const LTO_CODEGEN_PIC_MODEL_DYNAMIC: u32 = 1;
 
+static EXPLICIT_LIB: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+pub fn set_library(path: Option<&std::path::Path>) {
+    if let Some(p) = path {
+        let _ = EXPLICIT_LIB.set(p.to_path_buf());
+    }
+}
+
 #[cfg(not(windows))]
 fn load_library() -> Result<Library, String> {
     let default = if cfg!(target_os = "macos") { "libLTO.dylib" } else { "libLTO.so" };
-    let path = std::env::var_os("MOLD_LTO_LIBRARY").unwrap_or_else(|| default.into());
+    let path = EXPLICIT_LIB
+        .get()
+        .map(|p| p.as_os_str().to_owned())
+        .or_else(|| std::env::var_os("MOLD_LTO_LIBRARY"))
+        .unwrap_or_else(|| default.into());
     Library::open(std::path::Path::new(&path))
         .map_err(|e| format!("LTO: {e}. Set MOLD_LTO_LIBRARY to the path to {default}"))
 }
 
 #[cfg(windows)]
 fn load_library() -> Result<Library, String> {
-    use std::env::{split_paths, var_os};
+    use std::env::{current_exe, split_paths, var_os};
+    use std::path::PathBuf;
 
-    let path = if let Some(path) = var_os("MOLD_LTO_LIBRARY") {
-        path.into()
+    let path = if let Some(path) = EXPLICIT_LIB.get() {
+        std::path::absolute(path).map_err(|e| format!("LTO: {e}"))?
+    } else if let Some(path) = var_os("MOLD_LTO_LIBRARY") {
+        std::path::absolute(path).map_err(|e| format!("LTO: {e}"))?
     } else {
-        let path = var_os("PATH").unwrap_or_default();
-        split_paths(&path)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join("LTO.dll"))
-            .find(|file| file.is_file())
-            .ok_or("LTO: cannot find LTO.dll. Add LLVM's bin directory to PATH or set MOLD_LTO_LIBRARY")?
+        let mut dirs = Vec::new();
+        if let Ok(exe) = current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            dirs.push(dir.to_owned());
+            if let Some(parent) = dir.parent() {
+                dirs.push(parent.join("lib"));
+            }
+        }
+        if let Some(path) = var_os("PATH") {
+            dirs.extend(split_paths(&path).filter(|p| p.is_absolute()));
+        }
+        if let Some(vc) = var_os("VCINSTALLDIR") {
+            let arch = if cfg!(target_arch = "aarch64") {
+                "arm64"
+            } else if cfg!(target_arch = "x86") {
+                "x86"
+            } else {
+                "x64"
+            };
+            dirs.push(PathBuf::from(vc).join(format!("Tools/Llvm/{arch}/bin")));
+        }
+        if let Some(dir) = var_os("ProgramFiles") {
+            dirs.push(PathBuf::from(dir).join("LLVM/bin"));
+        }
+        dirs.iter()
+            .flat_map(|dir| [dir.join("LTO.dll"), dir.join("libLTO.dll")])
+            .find(|file| file.is_absolute() && file.is_file())
+            .ok_or("LTO: cannot find LTO.dll or libLTO.dll. Add LLVM's bin directory to PATH or set MOLD_LTO_LIBRARY")?
     };
     Library::open(&path).map_err(|e| format!("LTO: {e}"))
 }
@@ -55,8 +93,14 @@ fn load_library() -> Result<Library, String> {
 // together.
 macro_rules! api {
     ($($name:ident($($arg:ty),*) $(-> $ret:ty)?;)*) => {
+        #[cfg_attr(windows, allow(dead_code))]
         struct Plugin {
             $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
+            set_cache_pruning_interval: Option<unsafe extern "C" fn(Handle, c_int)>,
+            set_cache_entry_expiration: Option<unsafe extern "C" fn(Handle, u32)>,
+            set_cache_size_percent: Option<unsafe extern "C" fn(Handle, u32)>,
+            set_cache_size_bytes: Option<unsafe extern "C" fn(Handle, u64)>,
+            set_cache_size_files: Option<unsafe extern "C" fn(Handle, u32)>,
         }
 
         impl Plugin {
@@ -69,6 +113,11 @@ macro_rules! api {
                         $($name: handle.lookup(CStr::from_bytes_with_nul(
                             concat!(stringify!($name), "\0").as_bytes()
                         ).unwrap()).ok_or(concat!("LTO: libLTO does not provide ", stringify!($name)))?,)*
+                        set_cache_pruning_interval: handle.lookup(c"thinlto_codegen_set_cache_pruning_interval"),
+                        set_cache_entry_expiration: handle.lookup(c"thinlto_codegen_set_cache_entry_expiration"),
+                        set_cache_size_percent: handle.lookup(c"thinlto_codegen_set_final_cache_size_relative_to_available_space"),
+                        set_cache_size_bytes: handle.lookup(c"thinlto_codegen_set_cache_size_bytes"),
+                        set_cache_size_files: handle.lookup(c"thinlto_codegen_set_cache_size_files"),
                     })
                 }
             }
@@ -200,8 +249,14 @@ struct Generator {
 
 impl Drop for Generator {
     fn drop(&mut self) {
+        // shortcut: MSYS2/LLVM 23 libLTO.dll crashes (0xC0000005) inside
+        // lto_codegen_dispose after lto_codegen_compile; mold exits via
+        // exit_after_cleanup(0), so skip disposal on Windows until LLVM fixes it.
+        #[cfg(not(windows))]
         // SAFETY: we own a non-null generator and all modules are disposed.
-        unsafe { (self.plugin.lto_codegen_dispose)(self.handle) }
+        unsafe {
+            (self.plugin.lto_codegen_dispose)(self.handle)
+        }
     }
 }
 
@@ -526,6 +581,83 @@ impl Drop for ThinGenerator<'_> {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CachePolicy {
+    prune_interval: Option<c_int>,
+    prune_after: Option<u32>,
+    cache_size_percent: Option<u32>,
+    cache_size_bytes: Option<u64>,
+    cache_size_files: Option<u32>,
+}
+
+fn parse_duration_secs(val: &str) -> Result<u64, String> {
+    let (num, mult) = match val.as_bytes().last() {
+        Some(b's' | b'S') => (&val[..val.len() - 1], 1u64),
+        Some(b'm' | b'M') => (&val[..val.len() - 1], 60u64),
+        Some(b'h' | b'H') => (&val[..val.len() - 1], 3600u64),
+        _ => (val, 1u64),
+    };
+    let n: u64 = num.parse().map_err(|_| format!("LTO: invalid cache duration '{val}'"))?;
+    n.checked_mul(mult).ok_or_else(|| format!("LTO: cache duration overflow '{val}'"))
+}
+
+fn parse_size_bytes(val: &str) -> Result<u64, String> {
+    let (num, mult) = match val.as_bytes().last() {
+        Some(b'k' | b'K') => (&val[..val.len() - 1], 1024u64),
+        Some(b'm' | b'M') => (&val[..val.len() - 1], 1024u64 * 1024),
+        Some(b'g' | b'G') => (&val[..val.len() - 1], 1024u64 * 1024 * 1024),
+        _ => (val, 1u64),
+    };
+    let n: u64 = num.parse().map_err(|_| format!("LTO: invalid cache size '{val}'"))?;
+    n.checked_mul(mult).ok_or_else(|| format!("LTO: cache size overflow '{val}'"))
+}
+
+fn parse_cache_policy(raw: &str) -> Result<CachePolicy, String> {
+    let mut policy = CachePolicy::default();
+    for part in raw.split(':').filter(|s| !s.is_empty()) {
+        let (key, val) = part
+            .split_once('=')
+            .ok_or_else(|| format!("LTO: invalid cache policy entry '{part}'"))?;
+        match key {
+            "prune_interval" => {
+                policy.prune_interval = Some(if val.starts_with('-') {
+                    val.parse::<c_int>()
+                        .map_err(|_| format!("LTO: invalid prune_interval '{val}'"))?
+                } else {
+                    c_int::try_from(parse_duration_secs(val)?)
+                        .map_err(|_| format!("LTO: prune_interval overflow '{val}'"))?
+                });
+            }
+            "prune_after" => {
+                policy.prune_after = Some(
+                    u32::try_from(parse_duration_secs(val)?)
+                        .map_err(|_| format!("LTO: prune_after overflow '{val}'"))?,
+                );
+            }
+            "cache_size" => {
+                let pct = val
+                    .strip_suffix('%')
+                    .ok_or_else(|| format!("LTO: cache_size must end with '%': '{val}'"))?
+                    .parse::<u32>()
+                    .map_err(|_| format!("LTO: invalid cache_size '{val}'"))?;
+                if pct > 100 {
+                    return Err(format!("LTO: cache_size percentage out of range: '{val}'"));
+                }
+                policy.cache_size_percent = Some(pct);
+            }
+            "cache_size_bytes" => policy.cache_size_bytes = Some(parse_size_bytes(val)?),
+            "cache_size_files" => {
+                policy.cache_size_files = Some(
+                    val.parse::<u32>()
+                        .map_err(|_| format!("LTO: invalid cache_size_files '{val}'"))?,
+                );
+            }
+            _ => return Err(format!("LTO: unknown cache policy key '{key}'")),
+        }
+    }
+    Ok(policy)
+}
+
 fn compile_thin(
     p: &Plugin,
     inputs: &[BitcodeInput],
@@ -540,6 +672,15 @@ fn compile_thin(
         ids.push(CString::new(format!("{i}:{path}")).map_err(|e| e.to_string())?);
     }
     let mut cache = None;
+    let mut cache_policy = None;
+    if let Some(raw) = &args.lto_cache_policy {
+        let parsed = parse_cache_policy(raw)?;
+        if args.thin_lto_cache.is_none() {
+            mold_common::warn!("ignoring LTO cache policy without cache directory");
+        } else {
+            cache_policy = Some(parsed);
+        }
+    }
     if let Some(path) = &args.thin_lto_cache {
         std::fs::create_dir_all(path)
             .map_err(|e| format!("LTO: cannot create cache {}: {e}", path.display()))?;
@@ -560,6 +701,38 @@ fn compile_thin(
         }
         if let Some(dir) = &cache {
             (p.thinlto_codegen_set_cache_dir)(handle, dir.as_ptr());
+            if let Some(policy) = cache_policy {
+                if let Some(interval) = policy.prune_interval {
+                    let f = p.set_cache_pruning_interval.ok_or(
+                        "LTO: loaded libLTO does not support thinlto_codegen_set_cache_pruning_interval",
+                    )?;
+                    f(handle, interval);
+                }
+                if let Some(expiration) = policy.prune_after {
+                    let f = p.set_cache_entry_expiration.ok_or(
+                        "LTO: loaded libLTO does not support thinlto_codegen_set_cache_entry_expiration",
+                    )?;
+                    f(handle, expiration);
+                }
+                if let Some(percent) = policy.cache_size_percent {
+                    let f = p.set_cache_size_percent.ok_or(
+                        "LTO: loaded libLTO does not support thinlto_codegen_set_final_cache_size_relative_to_available_space",
+                    )?;
+                    f(handle, percent);
+                }
+                if let Some(bytes) = policy.cache_size_bytes {
+                    let f = p.set_cache_size_bytes.ok_or(
+                        "LTO: loaded libLTO does not support thinlto_codegen_set_cache_size_bytes",
+                    )?;
+                    f(handle, bytes);
+                }
+                if let Some(files) = policy.cache_size_files {
+                    let f = p.set_cache_size_files.ok_or(
+                        "LTO: loaded libLTO does not support thinlto_codegen_set_cache_size_files",
+                    )?;
+                    f(handle, files);
+                }
+            }
         }
         for &sym in preserve {
             let size = c_int::try_from(sym.len()).map_err(|_| "ThinLTO: symbol name too long")?;

@@ -214,6 +214,12 @@ impl<'a> Names<'a> {
     }
 }
 
+pub(super) fn stripped_info(guid: &[u8; 16]) -> Vec<u8> {
+    let mut out = info(&[]);
+    set_guid(&mut out, guid);
+    out
+}
+
 // Once all string offsets have been assigned, only the strings themselves
 // are needed. Build the on-disk hash table in place in the zero-filled MSF.
 struct StringTable {

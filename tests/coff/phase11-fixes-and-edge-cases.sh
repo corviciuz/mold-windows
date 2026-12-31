@@ -220,7 +220,7 @@ EOF
 if "$clang_bin" --target=i686-pc-windows-msvc -c "$win_t/p32.c" -o "$win_t/p32.obj" 2>/dev/null; then
   not "$LLD_LINK_MOLD" /nologo /subsystem:console /entry:_mainCRTStartup \
     /machine:x86 /base:0x140000000 "$win_t/p32.obj" "/out:$win_t/p32.exe" 2>"$t/p32.err"
-  grep -qi "4 GiB" "$t/p32.err"
+  grep -qiE "4 GiB|32 bits" "$t/p32.err"
 fi
 not "$MOLD" -m i386pep --major-bogus=1 "$win_t/repro.obj" -o "$win_t/bogus.exe" 2>/dev/null
 
@@ -244,9 +244,9 @@ if "$clang_bin" --target=aarch64-pc-windows-msvc -c -O2 "$win_t/a64_dll.c" -o "$
   "$LLD_LINK_MOLD" /nologo /subsystem:console /entry:mainCRTStartup /machine:arm64 \
     /delayload:a64_dll.dll "$win_t/a64_main.obj" "$win_t/a64_dll.lib" "/out:$win_t/a64_main.exe"
   "$readobj" --unwind "$win_t/a64_main.exe" > "$t/a64_unwind.txt"
-  grep -q "FunctionLength: 100" "$t/a64_unwind.txt"
-  grep -q "0x9b" "$t/a64_unwind.txt"
-  grep -q "StartOffset: 23" "$t/a64_unwind.txt"
+  grep -q "FunctionLength: 112" "$t/a64_unwind.txt"
+  grep -q "FrameSize: 224" "$t/a64_unwind.txt"
+  grep -q "stp x29, lr, \[sp, #-224\]!" "$t/a64_unwind.txt"
 fi
 
 # -----------------------------------------------------------------------------

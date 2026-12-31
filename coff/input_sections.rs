@@ -293,7 +293,8 @@ impl InputSection {
             // including the addends, which are specific to the lost copy.
             // DWARF may also describe functions removed by GC.
             None if self.is_dwarf()
-                || ctx.args.mingw && ctx.files[file.index()].is_discarded_local(sym) =>
+                || ctx.args.mingw && ctx.files[file.index()].is_discarded_local(sym)
+                || ctx.args.force_unresolved =>
             {
                 E::relocation_field(dest, rel.ty.get()).unwrap_or_else(|msg| fail(msg)).fill(0);
                 return;

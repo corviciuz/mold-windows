@@ -36,7 +36,16 @@ impl Library {
     pub fn open(path: &Path) -> Result<Self, String> {
         use std::os::windows::ffi::OsStrExt;
 
-        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+        let resolved = if !path.is_absolute() && path.components().count() == 1 {
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(path))
+                .find(|cand| cand.is_file())
+                .unwrap_or_else(|| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        };
+        let path = crate::sys::to_long_path(&std::path::absolute(&resolved).map_err(|e| e.to_string())?);
         let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         // Search for dependencies in the plugin directory and the standard
         // safe search directories, never implicitly in the working directory.
@@ -68,5 +77,10 @@ impl Library {
         assert_eq!(size_of::<F>(), size_of::<*mut c_void>());
         // SAFETY: the caller supplies the correct function signature.
         Some(unsafe { std::mem::transmute_copy(&addr) })
+    }
+
+    #[cfg(windows)]
+    pub fn handle(&self) -> *mut c_void {
+        self.0
     }
 }

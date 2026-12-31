@@ -77,7 +77,7 @@ grep -q 'Type: RCDATA (ID 10)' "$t/rsrc_readobj.txt"
 grep -q 'Type: MANIFEST (ID 24)' "$t/rsrc_readobj.txt"
 grep -q 'Name: MYCUSTOM' "$t/rsrc_readobj.txt"
 grep -q 'IMAGE_DLL_CHARACTERISTICS_EX_CET_COMPAT' "$t/rsrc_readobj.txt"
-grep -q 'Administrator' "$t/rsrc_readobj.txt"
+awk -F'|' 'NF >= 3 { printf "%s", $2 }' "$t/rsrc_readobj.txt" | grep -q 'requireAdministrator'
 
 # Sidecar /MANIFEST + /MANIFESTFILE
 "$LLD_LINK_MOLD" /nologo /subsystem:console /entry:mainCRTStartup /manifest "/manifestfile:$t/sidecar.manifest" "$t/rsrc_app.obj" "$k32_dir/libkernel32.a" "/out:$t/sidecar.exe"

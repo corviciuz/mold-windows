@@ -66,6 +66,7 @@ pub fn main_mingw(
 
 fn run(mut args: Args, link_for_target: impl Fn(&str, LinkInput)) {
     error::checkpoint();
+    crate::llvm_lto::set_library(args.lto_library.as_deref());
     let timers = if args.perf { Timers::new() } else { Timers::disabled() };
     let all = timers.start("all");
     init(args.thread_count.unwrap_or_else(default_thread_count));

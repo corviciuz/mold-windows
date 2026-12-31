@@ -117,8 +117,114 @@ fn link_fn<F: Copy>(targets: &[(&str, F)], target: &str) -> F {
     std::process::exit(1);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flavor {
+    Elf,
+    Macho,
+    Coff,
+    CoffGnu,
+    Ar,
+}
+
+fn parse_flavor(val: &str) -> Flavor {
+    if val.eq_ignore_ascii_case("link") || val.eq_ignore_ascii_case("coff") {
+        Flavor::Coff
+    } else if val.eq_ignore_ascii_case("mingw") || val.eq_ignore_ascii_case("coff-gnu") {
+        Flavor::CoffGnu
+    } else if val.eq_ignore_ascii_case("ar") {
+        Flavor::Ar
+    } else if val.eq_ignore_ascii_case("darwin") || val.eq_ignore_ascii_case("ld64") {
+        Flavor::Macho
+    } else if val.eq_ignore_ascii_case("gnu") || val.eq_ignore_ascii_case("elf") {
+        Flavor::Elf
+    } else {
+        eprintln!("mold: unknown flavor: {val}");
+        std::process::exit(1);
+    }
+}
+
+fn extract_flavor(args: &mut Vec<std::ffi::OsString>) -> Option<Flavor> {
+    let mut flavor = None;
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = std::mem::take(args).into_iter();
+    if let Some(argv0) = iter.next() {
+        out.push(argv0);
+    }
+    let mut first = true;
+    while let Some(arg) = iter.next() {
+        if let Some(s) = arg.to_str() {
+            if s == "--" || (first && (s == "-run" || s == "--run")) {
+                out.push(arg);
+                out.extend(iter);
+                break;
+            }
+            if s.eq_ignore_ascii_case("-flavor") || s.eq_ignore_ascii_case("--flavor") {
+                let Some(next) = iter.next() else {
+                    eprintln!("mold: missing argument to {s}");
+                    std::process::exit(1);
+                };
+                flavor = Some(parse_flavor(&next.to_string_lossy()));
+                first = false;
+                continue;
+            }
+            let b = s.as_bytes();
+            let val = if b.get(..9).is_some_and(|p| p.eq_ignore_ascii_case(b"--flavor=")) {
+                Some(&s[9..])
+            } else if b.get(..8).is_some_and(|p| {
+                p.eq_ignore_ascii_case(b"-flavor=") || p.eq_ignore_ascii_case(b"/flavor:")
+            }) {
+                Some(&s[8..])
+            } else {
+                None
+            };
+            if let Some(val) = val {
+                flavor = Some(parse_flavor(val));
+                first = false;
+                continue;
+            }
+        }
+        first = false;
+        out.push(arg);
+    }
+    *args = out;
+    flavor
+}
+
 fn main() {
-    let args: Vec<_> = std::env::args_os().collect();
+    let mut args: Vec<_> = std::env::args_os().collect();
+    let explicit_flavor = extract_flavor(&mut args);
+    let link_coff = |target: &str, input| link_fn(COFF_TARGETS, target)(input);
+
+    if let Some(flavor) = explicit_flavor {
+        match flavor {
+            Flavor::Macho => {
+                let archs = MACHO_TARGETS.iter().map(|&(name, _)| name);
+                let link = |target: &str, parsed| link_fn(MACHO_TARGETS, target)(parsed);
+                mold_macho::driver::main(args, archs, link);
+            }
+            Flavor::Coff => return mold_coff::driver::main(&args, link_coff),
+            Flavor::CoffGnu => {
+                let args = mold_common::response_file::expand_response_files(args, false);
+                let machine = mold_coff::driver::mingw_emulation(&args)
+                    .unwrap_or(mold_coff::coff::IMAGE_FILE_MACHINE_AMD64);
+                return mold_coff::driver::main_mingw(args, machine, link_coff);
+            }
+            Flavor::Ar => return mold_coff::archive::main_ar(args),
+            Flavor::Elf => {
+                let Some(&(initial_target, _)) = ELF_TARGETS.first() else {
+                    eprintln!(
+                        "mold: no targets enabled; rebuild mold with the appropriate target support"
+                    );
+                    std::process::exit(1);
+                };
+                let args = mold_common::response_file::expand_response_files(args, false);
+                let link = |target: &str, cmdline| link_fn(ELF_TARGETS, target)(cmdline);
+                mold_elf::driver::main(args.into(), initial_target, link);
+            }
+        }
+        std::process::exit(0);
+    }
+
     let name = args.first().and_then(|s| Path::new(s).file_name()).unwrap_or_default();
     let name = name.as_encoded_bytes();
 
@@ -131,14 +237,24 @@ fn main() {
     }
 
     // MSBuild invokes link.exe and lib.exe separately. Accept the names
-    // mold-link and mold-lib too so we can install them alongside MSVC.
+    // mold-link, lld-link, mold-lib, and ar aliases too.
     let name = name.to_ascii_lowercase();
     let name = name.strip_suffix(b".exe").unwrap_or(&name);
     let name = name.strip_prefix(b"mold-").unwrap_or(name);
-    let link_coff = |target: &str, input| link_fn(COFF_TARGETS, target)(input);
     match name {
         b"lib" => return mold_coff::mold_lib::main(&args),
-        b"link" => return mold_coff::driver::main(&args, link_coff),
+        b"link" | b"lld-link" => return mold_coff::driver::main(&args, link_coff),
+        b"ar" | b"llvm-ar" => return mold_coff::archive::main_ar(args),
+        _ if name.starts_with(b"lld-link.") || name.starts_with(b"link.") => {
+            return mold_coff::driver::main(&args, link_coff);
+        }
+        _ if name.starts_with(b"lib.") => return mold_coff::mold_lib::main(&args),
+        _ if name.starts_with(b"ar.")
+            || name.starts_with(b"llvm-ar.")
+            || (name.windows(7).any(|w| w == b"mingw32") && name.ends_with(b"-ar")) =>
+        {
+            return mold_coff::archive::main_ar(args);
+        }
         _ => (),
     }
 

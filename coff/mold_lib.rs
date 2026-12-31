@@ -37,6 +37,9 @@ Usage: mold-lib [options] file...
   /machine:{x86|x64|arm64}  Set the import library target
   /def:FILE                 Create an import library from FILE
   /export:NAME[=SYMBOL]     Add an export to the import library
+  /list                     List archive members
+  /remove:NAME              Remove a member from the archive
+  /extract:NAME             Extract a member from the archive
   /threads:N                Use N threads
   /time                     Print timing information";
 
@@ -47,6 +50,9 @@ struct Args {
     libpaths: Vec<PathBuf>,
     output: PathBuf,
     thin: bool,
+    list: bool,
+    remove: Vec<String>,
+    extract: Vec<String>,
     def: Option<PathBuf>,
     exports: Vec<Export>,
     threads: Option<usize>,
@@ -71,6 +77,10 @@ pub(crate) fn run(argv: &[OsString]) {
     if let Some(path) = &args.def {
         let _t = timers.start("write_import_library");
         write_import_library(&args, path).unwrap_or_else(|e| fatal!("{e}"));
+    } else if args.list {
+        list_archive(&args).unwrap_or_else(|e| fatal!("{e}"));
+    } else if !args.extract.is_empty() {
+        extract_archive(&args).unwrap_or_else(|e| fatal!("{e}"));
     } else {
         let _t = timers.start("write_archive");
         write_archive(&args).unwrap_or_else(|e| fatal!("{e}"));
@@ -115,6 +125,9 @@ fn parse_args(argv: &[OsString]) -> Result<Args, String> {
             b"libpath" => args.libpaths.push(os_str(value()?).into()),
             b"llvmlibthin" if raw.is_none() => args.thin = true,
             b"llvmlibempty" if raw.is_none() => empty = true,
+            b"list" if raw.is_none() => args.list = true,
+            b"remove" => args.remove.push(text()?.to_owned()),
+            b"extract" => args.extract.push(text()?.to_owned()),
             b"lldignoreenv" if raw.is_none() => use_env = false,
             b"def" => args.def = Some(os_str(value()?).into()),
             b"export" => args.exports.push(Export::parse(text()?)?),
@@ -143,7 +156,7 @@ fn parse_args(argv: &[OsString]) -> Result<Args, String> {
             return Err("/export requires /def".into());
         }
         if args.inputs.is_empty() {
-            if !empty {
+            if !empty || args.list || !args.extract.is_empty() {
                 return Err("no input files".into());
             }
             if args.output.as_os_str().is_empty() {
@@ -211,6 +224,66 @@ impl Member {
     }
 }
 
+fn member_matches(name: &[u8], pattern: &str) -> bool {
+    let norm = |s: &str| s.replace('\\', "/");
+    let n = norm(&String::from_utf8_lossy(name));
+    let p = norm(pattern);
+    n.eq_ignore_ascii_case(&p)
+        || n.rsplit('/').next().is_some_and(|base| base.eq_ignore_ascii_case(&p))
+}
+
+fn list_archive(args: &Args) -> Result<(), String> {
+    for p in &args.inputs {
+        let file = reader::find_file(&args.libpaths, p, true, Member::open);
+        let data = file.data.filter(|d| d.starts_with(b"!<arch>\n") || d.starts_with(b"!<thin>\n"))
+            .ok_or_else(|| format!("{}: not a COFF archive", file.path.display()))?;
+        for m in archive_file::members(&file.path, data) {
+            out!("{}", String::from_utf8_lossy(m.name));
+        }
+    }
+    Ok(())
+}
+
+fn extract_archive(args: &Args) -> Result<(), String> {
+    let mut matched = vec![false; args.extract.len()];
+    let single_out = args.extract.len() == 1 && !args.output.as_os_str().is_empty();
+    for p in &args.inputs {
+        let file = reader::find_file(&args.libpaths, p, true, Member::open);
+        let thin = file.data.is_some_and(|d| d.starts_with(b"!<thin>\n"));
+        let data = file.data.filter(|d| d.starts_with(b"!<arch>\n") || thin)
+            .ok_or_else(|| format!("{}: not a COFF archive", file.path.display()))?;
+        for m in archive_file::members(&file.path, data) {
+            for (i, pat) in args.extract.iter().enumerate() {
+                if !matched[i] && member_matches(m.name, pat) {
+                    matched[i] = true;
+                    let dest = if single_out {
+                        args.output.clone()
+                    } else {
+                        let s = String::from_utf8_lossy(m.name);
+                        let base = s.rsplit(['/', '\\']).next().unwrap_or(&s);
+                        PathBuf::from(base)
+                    };
+                    if thin {
+                        let src = file.path.with_file_name(os_str(m.name));
+                        fs::copy(&src, &dest)
+                            .map_err(|e| format!("{}: {e}", src.display()))?;
+                    } else {
+                        fs::write(&dest, m.data)
+                            .map_err(|e| format!("{}: {e}", dest.display()))?;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    for (pat, ok) in args.extract.iter().zip(matched) {
+        if !ok {
+            return Err(format!("member not found in archive: {pat}"));
+        }
+    }
+    Ok(())
+}
+
 fn write_archive(args: &Args) -> Result<(), String> {
     let files: Vec<_> = args
         .inputs
@@ -263,6 +336,12 @@ fn write_archive(args: &Args) -> Result<(), String> {
 
     // MSVC stores members in reverse command-line order. When several
     // objects define the same symbol, the first one stored wins.
+    if !args.remove.is_empty() {
+        members.retain(|m| {
+            let name = m.path.as_os_str().as_encoded_bytes();
+            !args.remove.iter().any(|pat| member_matches(name, pat))
+        });
+    }
     members.reverse();
     write_members(&output, &members, args.thin).map_err(|e| format!("{}: {e}", output.display()))
 }

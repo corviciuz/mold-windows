@@ -213,6 +213,7 @@ fn parse(argv: &[Cow<'_, OsStr>], default_machine: u16) -> Result<Args, String> 
     let mut low_image_base = false;
     let mut os_version = (4, 0);
     let mut subsystem_version = (5, 2);
+    let mut sysroot: Option<PathBuf> = None;
     let mut whole = false;
     let mut static_only = false;
     let mut states = Vec::new();
@@ -264,6 +265,7 @@ fn parse(argv: &[Cow<'_, OsStr>], default_machine: u16) -> Result<Args, String> 
             "--entry" | "-entry" => args.directives.entry = Some(take()?.into()),
             "--undefined" | "-undefined" => args.directives.includes.push(take()?.into()),
             "-shared" | "--shared" | "--dll" => args.dll = true,
+            "--no-entry" | "-no-entry" => args.no_entry = true,
             "--export-all-symbols"
             | "-export-all-symbols"
             | "--export-dynamic"
@@ -289,9 +291,10 @@ fn parse(argv: &[Cow<'_, OsStr>], default_machine: u16) -> Result<Args, String> 
             "--minor-os-version" => os_version.1 = sized_number(take()?)?,
             "--major-subsystem-version" => subsystem_version.0 = sized_number(take()?)?,
             "--minor-subsystem-version" => subsystem_version.1 = sized_number(take()?)?,
-            // Accepted for compatibility. We don't rewrite stdcall names.
-            "--kill-at"
-            | "--add-stdcall-alias"
+            // Accepted for compatibility. On i386 we strip stdcall @N suffixes
+            // when --kill-at is set; Win64 has no stdcall decoration.
+            "--kill-at" => args.kill_at = true,
+            "--add-stdcall-alias"
             | "--enable-stdcall-fixup"
             | "-enable-stdcall-fixup"
             | "--disable-stdcall-fixup" => (),
@@ -333,6 +336,50 @@ fn parse(argv: &[Cow<'_, OsStr>], default_machine: u16) -> Result<Args, String> 
             "--file-alignment" => args.file_align = alignment(take()?)?,
             "--section-alignment" => args.section_align = alignment(take()?)?,
             "--gc-sections" | "--no-gc-sections" => opts.gc = Some(key == "--gc-sections"),
+            "--icf" => match take()?.to_ascii_lowercase().as_str() {
+                "none" => {
+                    opts.icf = Some(false);
+                    args.icf_safe = false;
+                }
+                "safe" => {
+                    opts.icf = Some(true);
+                    args.icf_safe = true;
+                }
+                "all" => {
+                    opts.icf = Some(true);
+                    args.icf_safe = false;
+                }
+                other => return Err(format!("unknown --icf value: {other}")),
+            },
+            "--threads" => {
+                let n: usize =
+                    take()?.parse().map_err(|_| format!("invalid --threads value: {arg}"))?;
+                if n == 0 {
+                    return Err("thread count must be positive".into());
+                }
+                args.thread_count = Some(n);
+            }
+            "--allow-multiple-definition" => args.force_multiple = true,
+            "--wrap" => args.wraps.push(take()?.to_owned()),
+            "--defsym" => {
+                let v = take()?;
+                let (lhs, rhs) =
+                    v.split_once('=').ok_or_else(|| format!("invalid --defsym: {v}"))?;
+                if rhs.contains(['+', '-', '*', '/', '(', ')']) {
+                    return Err(format!(
+                        "unsupported --defsym expression (only symbol aliases are supported): {v}"
+                    ));
+                }
+                mold_common::warn!("treating --defsym:{lhs}={rhs} as weak fallback (/alternatename)");
+                args.directives.alternate_names.push((lhs.to_owned(), rhs.to_owned()));
+            }
+            "--fat-lto-objects" => args.fat_lto_objects = true,
+            "--no-fat-lto-objects" => args.fat_lto_objects = false,
+            "--lto-library" | "-lto_library" => args.lto_library = Some(take()?.into()),
+            "--thinlto-cache-dir" => args.thin_lto_cache = Some(take()?.into()),
+            "--thinlto-cache-policy" => args.lto_cache_policy = Some(take()?.to_owned()),
+            // PE uses .reloc base relocations rather than retaining input COFF relocations.
+            "--emit-relocs" | "-q" => (),
             // High-entropy ASLR requires dynamic base, which in turn
             // requires relocations. Apply the implications in option order.
             "--enable-reloc-section" | "-enable-reloc-section" => args.fixed = false,
@@ -375,10 +422,8 @@ fn parse(argv: &[Cow<'_, OsStr>], default_machine: u16) -> Result<Args, String> 
             "--support-old-code" => (),
             "-plugin" | "--plugin" => args.plugin = take()?.into(),
             "-plugin-opt" | "--plugin-opt" => args.plugin_opt.push(take()?.as_bytes().to_vec()),
-            // The driver supplies complete -L paths.
-            "--sysroot" => {
-                take()?;
-            }
+            // Expand -L=/path against --sysroot when provided.
+            "--sysroot" => sysroot = Some(take()?.into()),
             // Only referenced imports appear in the PE import table.
             "--as-needed" | "--no-as-needed" if value.is_none() => (),
             // As in the ELF linker, ignore this layout hint.
@@ -415,6 +460,15 @@ fn parse(argv: &[Cow<'_, OsStr>], default_machine: u16) -> Result<Args, String> 
                     }
                     _ => return Err(format!("unsupported MinGW option: {arg}")),
                 }
+            }
+        }
+    }
+    if let Some(root) = &sysroot {
+        for dir in &mut args.libpaths {
+            if let Some(s) = dir.to_str()
+                && let Some(rest) = s.strip_prefix('=')
+            {
+                *dir = root.join(rest.trim_start_matches(['/', '\\']));
             }
         }
     }
@@ -727,6 +781,21 @@ pub fn prepare_exports<E: Target>(ctx: &mut Context<E>) {
     let filter = ExportFilter::new(&ctx.args);
     if should_auto_export(&ctx.args) {
         auto_export(ctx, &filter);
+    }
+    if ctx.args.kill_at && E::MACHINE == IMAGE_FILE_MACHINE_I386 {
+        for e in &mut ctx.args.directives.exports {
+            if let Some(pos) = e.name.rfind('@')
+                && pos > 0
+                && !e.name[pos + 1..].is_empty()
+                && e.name[pos + 1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                let orig = e.name.clone();
+                e.name.truncate(pos);
+                if e.target == orig || e.target.strip_prefix('_') == Some(orig.as_str()) {
+                    e.target = e.name.clone();
+                }
+            }
+        }
     }
 }
 
