@@ -266,6 +266,11 @@ fn parse(argv: &[Cow<'_, OsStr>], default_machine: u16) -> Result<Args, String> 
             "--undefined" | "-undefined" => args.directives.includes.push(take()?.into()),
             "-shared" | "--shared" | "--dll" => args.dll = true,
             "--no-entry" | "-no-entry" => args.no_entry = true,
+            "--no-defaultlib" | "-no-defaultlib" => match value {
+                Some(lib) if !lib.is_empty() => args.directives.excluded_libs.push(lib.into()),
+                Some(_) => return Err(format!("missing argument to {key}")),
+                None => args.directives.no_default_libs = true,
+            },
             "--export-all-symbols"
             | "-export-all-symbols"
             | "--export-dynamic"
@@ -1113,6 +1118,10 @@ mod tests {
         assert_eq!(a.subsystem_version, Some((5, 2)));
         assert!(!a.ts_aware);
         assert!(!a.dll && !a.gc && !a.icf && a.no_implib);
+        let a = args(&["--no-defaultlib", "a.o"]).unwrap();
+        assert!(a.directives.no_default_libs);
+        let a = args(&["--no-defaultlib=uuid.lib", "a.o"]).unwrap();
+        assert_eq!(a.directives.excluded_libs, ["uuid.lib"]);
         let a = args(&["--subsystem=windows:6.1", "a.o"]).unwrap();
         assert_eq!(a.entry.as_deref(), Some("WinMainCRTStartup"));
         assert_eq!(a.subsystem_version, Some((6, 1)));

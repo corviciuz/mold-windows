@@ -135,7 +135,8 @@ impl Reader {
 
     pub fn read_defaults<E: Target>(&mut self, ctx: &mut Context<E>) -> bool {
         let dirs = &ctx.args.directives;
-        if dirs.no_default_libs || dirs.default_libs.len() == self.default_index {
+        // GNU/MinGW ld passes all libraries explicitly and ignores MSVC .drectve /defaultlib entries.
+        if ctx.args.mingw || dirs.no_default_libs || dirs.default_libs.len() == self.default_index {
             return false;
         }
         let excluded: HashSet<_> =
@@ -419,6 +420,11 @@ mod tests {
             ctx.files[1].input.archive_name(),
             Some(a.join(name).as_os_str().as_encoded_bytes())
         );
+        // MinGW passes libraries explicitly and ignores MSVC /defaultlib directives.
+        let mut mingw_ctx = Context::<X86_64>::new(Args { mingw: true, ..Args::default() });
+        mingw_ctx.args.directives.default_libs.push("nonexistent-msvc-lib".to_owned());
+        assert!(!Reader::default().read_defaults(&mut mingw_ctx));
+        assert!(mingw_ctx.files.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 
